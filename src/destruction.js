@@ -85,6 +85,7 @@ export class Destruction {
     this.eye = new THREE.Vector3();
     this.unlisten = settings?.onChange?.((key, value) => {
       if (key === "destructionEffects" && value !== "enhanced") this.clear();
+      if (key === "debrisEffects" && !value) this.pieces.clear();
     });
   }
 
@@ -343,6 +344,7 @@ export class Destruction {
 
   // One piece out of a blast at `centre`.
   throw(name, matrix, centre, inherited, speed, heat) {
+    if (this.settings?.get?.("debrisEffects") === false) return null;
     const shape = this.pieces.shape(name);
     if (!shape) return null;
     const com = this.v[2].copy(shape.center).applyMatrix4(matrix);

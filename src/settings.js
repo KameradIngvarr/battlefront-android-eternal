@@ -7,10 +7,11 @@ const KEY = "battlefront-eternal.settings";
 const LEGACY_KEY = "battlefront-classic.settings";
 
 export const DEFAULTS = {
-  // Gameplay always advances at 60 Hz, independently of display refresh.
+  // Local battles choose their simulation rate independently of the display.
   physicsRate: "60",
   performancePreset: "custom",
   frameLimit: "0",
+  autoFrameLimit: true,
   dynamicResolution: "0",
   renderScale: 1,
   // How the 3D frame reaches the window when the render scale (or adaptive
@@ -34,8 +35,13 @@ export const DEFAULTS = {
   vehicleMotionBlur: true,
   softParticles: true,
   lampLighting: true,
+  dynamicLights: true,
   waterQuality: "high",
   treeDetail: "enhanced",
+  foliageDetail: "high",
+  particleDetail: "high",
+  atmosphereEffects: "high",
+  debrisEffects: true,
   droidekaEffects: "enhanced",
   // Enhanced: droids short out and blow apart into tumbling hot pieces, and
   // wrecked power-up droids smoulder (destruction.js); classic: the 2004
@@ -62,10 +68,11 @@ export const DEFAULTS = {
   // Enhanced: a replay of the kill, with the killing shot's trace, that
   // ends on the killer; classic: the 2004 game's framing and timing.
   deathCamera: "enhanced",
-  flightSensitivity: 1,
+  flightSensitivity: 0.8,
   flightInvertY: false,
-  flightResponseCurve: 1.35,
+  flightResponseCurve: 1.5,
   flightFirstPerson: false,
+  vehicleSensitivity: 0.7,
   // The CONTROL page's keys the player changed: on foot and in vehicles
   // (src/input.js playerBindings) and in a starfighter (flightBindings).
   keyBindings: {},
@@ -76,7 +83,7 @@ export const DEFAULTS = {
   // The far scene's terrain: every triangle ("full"), or a quarter of them
   // ("reduced", terrain-patches.js) for very weak GPUs.
   farTerrain: "full",
-  // The PC options' mouse sensitivity slider: 0.5 to 10 in tenths, default 5.
+  // Camera sensitivity slider: 0.5 to 15 in tenths, default 5.
   mouseSensitivity: 5,
   invertMouse: false,
   showStats: true,
@@ -121,7 +128,8 @@ export const BATTLE_SIZES = {
   small: { scale: 0.5, label: "Small (1/2, for old PCs)" },
 };
 
-export const PHYSICS_RATES = [["60", "60 Hz"]];
+export const PHYSICS_RATES = [["30", "30 Hz"], ["60", "60 Hz"]];
+const normalizePhysicsRate = value => String(value) === "30" ? "30" : "60";
 
 // The lowest render scale the options offer (a quarter of the window's
 // width): weak GPUs at full screen draw a small frame and stretch it.
@@ -141,23 +149,37 @@ export const WORLD_SETTINGS = Object.freeze(["friendlyFire"]);
 // screen on an old GPU they cost more than the smaller frame saves
 // (docs/performance.md, "Old GPUs at full screen").
 export const PERFORMANCE_PRESETS = {
+  // For weak mobile/integrated GPUs: lowest draw distance, foliage/weather/
+  // atmosphere/debris/point-lights off, minimal particles, low render scale.
+  ultraLow: { label: "Ultra Low (weak GPUs)", values: {
+    renderScale: .4, upscaler: "off", antialiasing: "off", shadows: "off", anisotropy: 1,
+    waterQuality: "low", treeDetail: "original", foliageDetail: "off", particleDetail: "veryLow",
+    atmosphereEffects: "off", debrisEffects: false, dynamicLights: false, droidekaEffects: "classic",
+    jetpackEffects: "classic", environmentEffects: "off", rainEffects: "off",
+    oceanEffects: "classic", bumpMapping: false, softFocus: false, bloom: false,
+    vehicleMotionBlur: false, softParticles: false, lampLighting: false,
+    viewDistance: "low", dynamicResolution: "30", boltEffects: "classic", terrainDetail: "original",
+    destructionEffects: "classic", farTerrain: "reduced", arcCasterEffects: "classic", sniperEffects: "classic",
+  } },
   // For integrated GPUs of about 2011 (Intel HD 2000/3000, AMD Kabini): half
   // resolution, stretched by the browser (no upscaler or antialiasing pass,
   // and no float targets), and the cheapest form of everything else.
   minimum: { label: "Minimum (very old PCs)", values: {
     renderScale: .5, upscaler: "off", antialiasing: "off", shadows: "off", anisotropy: 1,
-    waterQuality: "low", treeDetail: "original", droidekaEffects: "classic",
+    waterQuality: "low", treeDetail: "original", foliageDetail: "low", particleDetail: "low",
+    atmosphereEffects: "low", debrisEffects: false, dynamicLights: false, droidekaEffects: "classic",
     jetpackEffects: "classic", environmentEffects: "classic", rainEffects: "classic",
     oceanEffects: "classic", bumpMapping: false, softFocus: false, bloom: false,
     vehicleMotionBlur: false, softParticles: false, lampLighting: false,
-    viewDistance: "original", dynamicResolution: "30", boltEffects: "classic", terrainDetail: "original",
+    viewDistance: "medium", dynamicResolution: "30", boltEffects: "classic", terrainDetail: "original",
     destructionEffects: "classic", farTerrain: "reduced", arcCasterEffects: "classic", sniperEffects: "classic",
   } },
   // Three-quarter resolution stretched by the bilinear upscaler (one read a
   // pixel, the HUD sharp over it), with the fast FXAA.
   performance: { label: "Performance (older PCs)", values: {
     renderScale: .75, upscaler: "bilinear", antialiasing: "fxaa-fast", shadows: "off", anisotropy: 2,
-    waterQuality: "low", treeDetail: "original", droidekaEffects: "classic",
+    waterQuality: "low", treeDetail: "original", foliageDetail: "medium", particleDetail: "medium",
+    atmosphereEffects: "low", debrisEffects: true, dynamicLights: true, droidekaEffects: "classic",
     jetpackEffects: "classic", environmentEffects: "classic", rainEffects: "classic",
     oceanEffects: "classic", bumpMapping: false, softFocus: false, bloom: false,
     vehicleMotionBlur: false, softParticles: false, lampLighting: false,
@@ -166,7 +188,8 @@ export const PERFORMANCE_PRESETS = {
   } },
   balanced: { label: "Balanced", values: {
     renderScale: 1, upscaler: "temporal", antialiasing: "fxaa", shadows: "low", anisotropy: 8,
-    waterQuality: "low", treeDetail: "original", droidekaEffects: "enhanced",
+    waterQuality: "low", treeDetail: "original", foliageDetail: "high", particleDetail: "high",
+    atmosphereEffects: "high", debrisEffects: true, dynamicLights: true, droidekaEffects: "enhanced",
     jetpackEffects: "enhanced", environmentEffects: "classic", rainEffects: "classic",
     oceanEffects: "classic", bumpMapping: true, softFocus: true, bloom: true,
     vehicleMotionBlur: false, softParticles: true, lampLighting: true,
@@ -175,6 +198,7 @@ export const PERFORMANCE_PRESETS = {
   } },
   quality: { label: "High quality", values: Object.fromEntries([
     "renderScale", "upscaler", "antialiasing", "shadows", "anisotropy", "waterQuality", "treeDetail",
+    "foliageDetail", "particleDetail", "atmosphereEffects", "debrisEffects", "dynamicLights",
     "droidekaEffects", "jetpackEffects", "environmentEffects", "rainEffects", "oceanEffects",
     "bumpMapping", "softFocus", "bloom", "vehicleMotionBlur", "softParticles", "lampLighting",
     "viewDistance", "dynamicResolution", "boltEffects", "terrainDetail", "destructionEffects", "farTerrain",
@@ -197,17 +221,45 @@ export const WATER_QUALITIES = {
 };
 
 // How far the near scene (full detail) reaches, as a multiple of the map's
-// own range; past it, the far scene's low-detail models take over.
+// own longest range; lower levels cut draw calls and fillrate on weak GPUs,
+// while past it the far scene's low-detail models take over.
 export const VIEW_DISTANCES = {
+  veryLow: { scale: 0.35, label: "Very Low (35%)" },
+  low: { scale: 0.5, label: "Low (50%)" },
+  medium: { scale: 0.75, label: "Medium (75%)" },
   original: { scale: 1, label: "Original" },
   far: { scale: 2, label: "Far (2x)" },
   max: { scale: 4, label: "Maximum (4x)" },
+};
+
+// Placed grass and leaf patches (foliage.js): density and draw-distance scale.
+export const FOLIAGE_QUALITIES = {
+  off: { label: "Off", density: 0, distance: 0 },
+  low: { label: "Low", density: 0.35, distance: 0.5 },
+  medium: { label: "Medium", density: 0.65, distance: 0.75 },
+  high: { label: "High", density: 1, distance: 1 },
+};
+
+// Particle burst density and effect draw distance (effects.js).
+export const PARTICLE_QUALITIES = {
+  veryLow: { label: "Minimal", scale: 0.25, distance: 0.45 },
+  low: { label: "Low", scale: 0.5, distance: 0.65 },
+  medium: { label: "Medium", scale: 0.75, distance: 0.85 },
+  high: { label: "High", scale: 1, distance: 1 },
+};
+
+// Map-wide haze (FogCloud, dust clouds) and snow density (atmosphere.js, snow.js).
+export const ATMOSPHERE_QUALITIES = {
+  off: { label: "Off", scale: 0 },
+  low: { label: "Low", scale: 0.5 },
+  high: { label: "High", scale: 1 },
 };
 
 // Cascaded shadow maps: map size per cascade, cascade count, and how far out
 // shadows reach.
 export const SHADOW_PRESETS = {
   off: null,
+  veryLow: { size: 512, cascades: 1, far: 60 },
   low: { size: 1024, cascades: 2, far: 120 },
   medium: { size: 2048, cascades: 3, far: 200 },
   high: { size: 2048, cascades: 4, far: 300 },
@@ -263,8 +315,8 @@ export class Settings {
     // are never saved, unless the player sets that setting himself.
     // No settings stored at all: a first session (adoptGpuPreset).
     this.fresh = !Object.keys(stored).some((key) => key in DEFAULTS);
-    this.saved = { ...DEFAULTS, ...Object.fromEntries(Object.entries(stored).filter(([key]) => key in DEFAULTS)), physicsRate: "60" };
-    this.values = { ...this.saved, ...overrides, physicsRate: "60" };
+    this.saved = { ...DEFAULTS, ...Object.fromEntries(Object.entries(stored).filter(([key]) => key in DEFAULTS)), physicsRate: normalizePhysicsRate(stored.physicsRate) };
+    this.values = { ...this.saved, ...overrides, physicsRate: normalizePhysicsRate(overrides.physicsRate ?? this.saved.physicsRate) };
     this.listeners = new Set();
     // The first desktop session with the file: localStorage's settings move in.
     if (store && this.complete && !record?.complete) this.persist();
@@ -286,7 +338,7 @@ export class Settings {
   }
 
   set(key, value) {
-    if (key === "physicsRate") value = "60";
+    if (key === "physicsRate") value = normalizePhysicsRate(value);
     if (key === "performancePreset" && PERFORMANCE_PRESETS[value]) {
       for (const [name, setting] of Object.entries(PERFORMANCE_PRESETS[value].values)) this.set(name, setting);
     } else if (PRESET_KEYS.has(key) && this.values[key] !== value && this.values.performancePreset !== "custom") {
@@ -331,7 +383,13 @@ export class Settings {
 
   // The game's slider turns into a mouse multiplier of 2^((slider - 5) / 5).
   get mouseScale() {
-    const slider = Math.min(Math.max(Number(this.values.mouseSensitivity) || 5, 0.5), 10);
+    const slider = Math.min(Math.max(Number(this.values.mouseSensitivity) || 5, 0.5), 15);
     return 2 ** ((slider - 5) / 5);
+  }
+
+  // Multiplier applied on top of mouseScale in ground vehicles and turrets.
+  get vehicleScale() {
+    const value = Number(this.values.vehicleSensitivity);
+    return Math.min(Math.max(Number.isFinite(value) && value > 0 ? value : 0.7, 0.2), 2.5);
   }
 }

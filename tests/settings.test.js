@@ -90,10 +90,12 @@ test("a preset sets its values and saves them; the overrides still aren't saved"
   assert.equal(saved().performancePreset, "custom");
 });
 
-test("the simulation rate stays 60 Hz", () => {
+test("30 and 60 Hz are valid local simulation rates", () => {
   store.clear();
   const settings = new Settings({ physicsRate: "30" });
-  assert.equal(settings.get("physicsRate"), "60");
+  assert.equal(settings.get("physicsRate"), "30");
+  settings.set("physicsRate", 30);
+  assert.equal(saved().physicsRate, "30");
   settings.set("physicsRate", "120");
   assert.equal(settings.get("physicsRate"), "60");
 });

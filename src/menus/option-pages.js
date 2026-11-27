@@ -117,12 +117,20 @@ export function audioPage({ settings, strings, inBattle, audioPanel }) {
 // row asks for its new key (keyPopup), saved at once: the INFANTRY and
 // VEHICLE tabs' in keyBindings, the STARFIGHTER tab's in flightBindings.
 export function controlsPage({ settings, strings, inBattle }) {
-  const flying = () => TABS[tabs.active].id === "starfighter";
-  // The rows over the list: the mouse's, or the starfighter's. The bindings
-  // are the list itself.
-  const rows = () => optionsFor("controls")
-    .filter((e) => (flying() ? ["flightSensitivity", "flightInvertY", "flightResponseCurve"].includes(e.key) : !e.key.startsWith("flight") && e.key !== "keyBindings"))
-    .map((entry) => optionRow(entry, settings, { strings, inBattle }));
+  const activeTab = () => TABS[tabs.active].id;
+  const flying = () => activeTab() === "starfighter";
+  // The rows over the list: infantry mouse, ground vehicle / turret, or starfighter.
+  const rows = () => {
+    const tab = activeTab();
+    const allowed = tab === "starfighter"
+      ? ["flightSensitivity", "flightInvertY", "flightResponseCurve"]
+      : tab === "vehicle"
+        ? ["vehicleSensitivity", "invertMouse"]
+        : ["mouseSensitivity", "invertMouse"];
+    return optionsFor("controls")
+      .filter((e) => allowed.includes(e.key))
+      .map((entry) => optionRow(entry, settings, { strings, inBattle }));
+  };
   const bindings = () => hotkeyRows(TABS[tabs.active].id, { strings, bindings: playerBindings(settings.get("keyBindings")), flight: settings.get("flightBindings") });
   const assign = (binding, code) => (flying()
     ? settings.set("flightBindings", rebind(FLIGHT_BINDINGS, settings.get("flightBindings"), binding, code))

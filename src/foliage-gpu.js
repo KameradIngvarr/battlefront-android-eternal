@@ -118,29 +118,42 @@ export class FoliageGpuBatch {
     scene.add(mesh);
   }
 
-  update(instances, time, camera, right, up, back, frustum, nearEnd) {
+  hide() {
+    this.selected.length = 0;
+    this.geometry.instanceCount = 0;
+    this.count = 0;
+    this.mesh.visible = false;
+  }
+
+  update(instances, time, camera, right, up, back, frustum, nearEnd, density = 1, distanceScale = 1) {
+    if (!(density > 0 && distanceScale > 0)) { this.hide(); return; }
     const u = this.uniforms;
-    u.foliageTime.value=time; u.foliageEnd.value=nearEnd;
+    u.foliageTime.value=time; u.foliageEnd.value=nearEnd*distanceScale;
     u.foliageEye.value.copy(camera.position); u.foliageRight.value.copy(right);
     u.foliageUp.value.copy(up); u.foliageBack.value.copy(back);
     const selected=this.nextSelected; selected.length=0;
+    const thin = density < 1;
+    const threshold = density * 100;
     for(let i=0;i<instances.length;i++) {
+      if (thin && ((i * 17) % 100) >= threshold) continue;
       const inst=instances[i];
-      const maxDist=inst.maxDistance || nearEnd;
+      const maxDist=(inst.maxDistance || nearEnd)*distanceScale;
       if(inst.sphere && !frustum.intersectsSphere(inst.sphere))continue;
-      if(Math.hypot(inst.position.x-camera.position.x,inst.position.z-camera.position.z)>inst.cullDistance)continue;
+      if(Math.hypot(inst.position.x-camera.position.x,inst.position.z-camera.position.z)>inst.cullDistance*distanceScale)continue;
       const depth=-this.delta.subVectors(inst.position,camera.position).dot(back);
       if(this.grass ? depth>maxDist || depth< -5 : depth>maxDist+20 || depth< -25)continue;
       selected.push(i);
     }
-    const changed=selected.length!==this.selected.length || selected.some((id,i)=>id!==this.selected[i]);
+    const distanceChanged = this.lastDistanceScale !== distanceScale;
+    const changed=distanceChanged || selected.length!==this.selected.length || selected.some((id,i)=>id!==this.selected[i]);
     if(changed) {
+      this.lastDistanceScale = distanceScale;
       for(let i=0;i<selected.length;i++) {
         const inst=instances[selected[i]];
         inst.position.toArray(this.patch.array,i*3); this.tint.array.set(inst.tint,i*3);
         const matrix = inst.matrix.elements;
         for (let axis = 0; axis < 3; axis++) this.axes[axis].array.set(matrix.slice(axis * 4, axis * 4 + 3), i * 3);
-        this.distance.array[i] = inst.maxDistance || 0;
+        this.distance.array[i] = inst.maxDistance ? inst.maxDistance * distanceScale : 0;
       }
       for(const attr of [this.patch,this.tint,...this.axes,this.distance]) {
         attr.clearUpdateRanges();

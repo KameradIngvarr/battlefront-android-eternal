@@ -43,9 +43,10 @@ const wrap = (value, period) => { const m = value % period; return m < 0 ? m + p
 // stood `height` over the ground. A point draws inside the box around the
 // view's slab from `range` near to far, its alpha 1 - t^2 of the colour's, t
 // running -1..1 as the squared distance runs between the range's squares.
-export function fogCloudParticles(def, time, view, heightAt, emit) {
+export function fogCloudParticles(def, time, view, heightAt, emit, densityScale = 1) {
   const [near, far] = def.range, cell = def.cell || 256, size = def.size;
-  if (!(far > near) || !(def.density > 0)) return 0;
+  const density = densityScale < 1 ? Math.max(1, Math.round(def.density * densityScale)) : def.density;
+  if (!(far > near) || !(density > 0)) return 0;
   const { eye, right, up, forward, tanX, tanY } = view;
   const norm = 1 / Math.sqrt(1 + tanX * tanX + tanY * tanY);
   let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
@@ -74,7 +75,7 @@ export function fogCloudParticles(def, time, view, heightAt, emit) {
   const alpha = (def.color[3] ?? 255) / 255;
   const random = new EngineRandom(1);
   let count = 0;
-  for (let i = 0; i < def.density; i++) {
+  for (let i = 0; i < density; i++) {
     let x = random.float() * cell + offsetX;
     let z = random.float() * cell + offsetZ;
     const phase = random.float() * 2;
@@ -302,8 +303,8 @@ const RIGHT = new THREE.Vector3(), UP = new THREE.Vector3(), FORWARD = new THREE
 const FRUSTUM = new THREE.Frustum(), VIEW_PROJECTION = new THREE.Matrix4(), SPHERE = new THREE.Sphere();
 
 export class Atmosphere {
-  constructor({ data, scene, collision, texture }) {
-    this.time = 0; this.batches = [];
+  constructor({ data, scene, collision, texture, quality = null }) {
+    this.time = 0; this.batches = []; this.quality = quality;
     this.view = { eye: EYE, right: RIGHT, up: UP, forward: FORWARD, tanX: 1, tanY: 1 };
     this.heights = new GroundHeights(collision);
     const fog = data?.fogCloud;
@@ -328,6 +329,12 @@ export class Atmosphere {
   update(dt, camera) {
     dt = Math.min(Math.max(dt, 0), 0.25);
     this.time += dt;
+    const scale = this.quality?.()?.scale ?? 1;
+    if (!(scale > 0)) {
+      for (const batch of this.batches) { batch.begin(); batch.end(); }
+      this.stats.fog = this.stats.dust = this.stats.objects = 0;
+      return;
+    }
     camera.updateMatrixWorld();
     const e = camera.matrixWorld.elements;
     EYE.set(e[12], e[13], e[14]);
@@ -346,22 +353,24 @@ export class Atmosphere {
       batch.material.uniforms.axisU.value.copy(RIGHT);
       batch.material.uniforms.axisV.value.copy(UP);
       this.stats.fog = fogCloudParticles(def, this.time, this.view, (x, z) => this.heights.at(x, z), (x, y, z, angle, alpha) =>
-        batch.push((x - EYE.x) * FORWARD.x + (y - EYE.y) * FORWARD.y + (z - EYE.z) * FORWARD.z, x, y, z, def.size, angle, alpha));
+        batch.push((x - EYE.x) * FORWARD.x + (y - EYE.y) * FORWARD.y + (z - EYE.z) * FORWARD.z, x, y, z, def.size, angle, alpha), scale);
     }
+    const dustStride = scale < 1 ? Math.max(1, Math.round(1 / scale)) : 1;
     for (const { def, instances, cloud, batch } of this.dust) {
       cloud.update(dt);
-      const scale = def.heightScale;
+      const scaleY = def.heightScale;
       // The camera's axes in the objects' frame: the world's, the height
       // scaled. u runs down the square, v across, as the engine maps them.
-      batch.material.uniforms.axisU.value.set(-UP.x, -UP.y * scale, -UP.z);
-      batch.material.uniforms.axisV.value.set(RIGHT.x, RIGHT.y * scale, RIGHT.z);
+      batch.material.uniforms.axisU.value.set(-UP.x, -UP.y * scaleY, -UP.z);
+      batch.material.uniforms.axisV.value.set(RIGHT.x, RIGHT.y * scaleY, RIGHT.z);
       for (const at of instances) {
         const fade = dustFade(def, (at.x - EYE.x) * FORWARD.x + (at.y - EYE.y) * FORWARD.y + (at.z - EYE.z) * FORWARD.z);
         if (fade <= 0 || !FRUSTUM.intersectsSphere(SPHERE.set(at, def.radius))) continue;
         this.stats.objects++;
-        for (const p of cloud.particles) {
+        for (let pi = 0; pi < cloud.particles.length; pi += dustStride) {
+          const p = cloud.particles[pi];
           if (!(p[9] > 0)) continue;
-          const x = at.x + p[0], y = at.y + p[1] * scale, z = at.z + p[2];
+          const x = at.x + p[0], y = at.y + p[1] * scaleY, z = at.z + p[2];
           batch.push((x - EYE.x) * FORWARD.x + (y - EYE.y) * FORWARD.y + (z - EYE.z) * FORWARD.z, x, y, z, p[6], 0, p[9] * fade);
           this.stats.dust++;
         }

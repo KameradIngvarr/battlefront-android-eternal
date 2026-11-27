@@ -260,10 +260,12 @@ const WHOLE = [0, 0, 1, 1];
 
 export class Foliage {
   // data: map.json's foliage; texture(name) a texture; nearEnd() the near
-  // scene's far end (leaves are drawn that far).
-  constructor(scene, data, { texture, nearEnd, gpu = false }) {
+  // scene's far end (leaves are drawn that far); quality() returns
+  // { density, distance } in 0..1.
+  constructor(scene, data, { texture, nearEnd, gpu = false, quality = null }) {
     this.gpu = gpu;
     this.nearEnd = nearEnd;
+    this.quality = quality;
     this.kinds = new Map();
     this.time = 0;
     const counts = new Map();
@@ -324,6 +326,16 @@ export class Foliage {
 
   update(dt, camera) {
     this.time += dt;
+    const q = this.quality?.();
+    const density = q ? q.density : 1;
+    const distanceScale = q ? q.distance : 1;
+    if (!(density > 0 && distanceScale > 0)) {
+      for (const kind of this.kinds.values()) {
+        if (this.gpu) kind.batch.hide();
+        else { kind.batch.begin(); kind.batch.end(); }
+      }
+      return;
+    }
     camera.updateMatrixWorld();
     this.frustum.setFromProjectionMatrix(this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
     const e = camera.matrixWorld.elements;
@@ -332,17 +344,17 @@ export class Foliage {
     const back = this.v[2].set(e[8], e[9], e[10]); // toward the camera
     for (const kind of this.kinds.values()) {
       if (this.gpu) {
-        kind.batch.update(kind.instances, this.time, camera, right, up, back, this.frustum, this.nearEnd());
+        kind.batch.update(kind.instances, this.time, camera, right, up, back, this.frustum, this.nearEnd(), density, distanceScale);
         continue;
       }
       kind.batch.begin();
-      if (kind.grass) this.drawGrass(kind, dt, camera, right, back);
-      else this.drawLeaves(kind, dt, camera, right, up, back);
+      if (kind.grass) this.drawGrass(kind, dt, camera, right, back, density, distanceScale);
+      else this.drawLeaves(kind, dt, camera, right, up, back, density, distanceScale);
       kind.batch.end();
     }
   }
 
-  drawGrass(kind, dt, camera, right, back) {
+  drawGrass(kind, dt, camera, right, back, density = 1, distanceScale = 1) {
     const def = kind.def;
     const atlas = (def.NumParts ?? 4) !== 1;
     const alpha = def.Alpha ?? 0.5;
@@ -358,9 +370,13 @@ export class Foliage {
     const bl = this.v[5], br = this.v[6], tl = this.v[7], tr = this.v[8], at = this.v[10];
     const camPos = camera.position;
     const view = this.v[2];
-    for (const inst of kind.instances) {
-      const maxDist = inst.maxDistance || this.nearEnd();
-      if (Math.hypot(inst.position.x - camPos.x, inst.position.z - camPos.z) > inst.cullDistance) continue;
+    const thin = density < 1;
+    const threshold = density * 100;
+    for (let idx = 0; idx < kind.instances.length; idx++) {
+      if (thin && ((idx * 17) % 100) >= threshold) continue;
+      const inst = kind.instances[idx];
+      const maxDist = (inst.maxDistance || this.nearEnd()) * distanceScale;
+      if (Math.hypot(inst.position.x - camPos.x, inst.position.z - camPos.z) > inst.cullDistance * distanceScale) continue;
       if (inst.sphere && !this.frustum.intersectsSphere(inst.sphere)) continue;
       // Depth along the view.
       const depth = -at.subVectors(inst.position, camPos).dot(view);
@@ -390,7 +406,7 @@ export class Foliage {
     }
   }
 
-  drawLeaves(kind, dt, camera, right, up, back) {
+  drawLeaves(kind, dt, camera, right, up, back, density = 1, distanceScale = 1) {
     const def = kind.def;
     const alpha = def.Alpha ?? 0.5;
     const speed = def.WiggleSpeed ?? 1.2;
@@ -411,9 +427,13 @@ export class Foliage {
       lb.copy(frame.center).addScaledVector(us, -0.5).addScaledVector(ws, -0.5);
       rb.copy(lb).add(ws);
     }
-    for (const inst of kind.instances) {
-      const maxDist = inst.maxDistance || this.nearEnd();
-      if (Math.hypot(inst.position.x - camPos.x, inst.position.z - camPos.z) > inst.cullDistance) continue;
+    const thin = density < 1;
+    const threshold = density * 100;
+    for (let idx = 0; idx < kind.instances.length; idx++) {
+      if (thin && ((idx * 17) % 100) >= threshold) continue;
+      const inst = kind.instances[idx];
+      const maxDist = (inst.maxDistance || this.nearEnd()) * distanceScale;
+      if (Math.hypot(inst.position.x - camPos.x, inst.position.z - camPos.z) > inst.cullDistance * distanceScale) continue;
       if (inst.sphere && !this.frustum.intersectsSphere(inst.sphere)) continue;
       const depth = -center.subVectors(inst.position, camPos).dot(back);
       if (depth > maxDist + 20 || depth < -25) continue;

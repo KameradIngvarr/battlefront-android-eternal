@@ -156,16 +156,26 @@ export class Weather {
     this.applyMode();this.unsubscribe=settings?.onChange(key=>{if(key==='rainEffects')this.applyMode();});
   }
   applyMode(){
-    this.enhanced=this.settings?.get('rainEffects')==='enhanced';
+    const mode=this.settings?.get('rainEffects');
+    this.disabled=mode==='off';
+    this.enhanced=mode==='enhanced';
     this.range=this.enhanced?Math.min(40,this.nativeRange*3.2):this.nativeRange;
-    this.count=this.enhanced?this.capacity:this.nativeCount;
+    this.count=this.disabled?0:this.enhanced?this.capacity:this.nativeCount;
     this.mesh.geometry.instanceCount=this.count;
+    if(this.disabled){
+      this.mesh.visible=this.mist.visible=this.sheets.mesh.visible=this.impacts.mesh.visible=false;
+      return;
+    }
     this.cover?.dispose();this.cover=new RainCover(this.collision,this.range,this.water,this.enhanced?32:16);
     const u=this.material.uniforms;u.enhanced.value=this.enhanced?1:0;u.range.value=this.range;
     u.cover.value=this.cover.texture;u.coverCell.value=this.cover.cell;u.coverSize.value=this.cover.size;
     this.mist.visible=false;this.impacts.mesh.visible=false;this.initial=true;
   }
   update(dt,camera){
+    if(this.disabled){
+      this.mesh.visible=this.mist.visible=this.sheets.mesh.visible=this.impacts.mesh.visible=false;
+      return;
+    }
     const u=this.material.uniforms;u.time.value+=dt;u.eye.value.copy(camera.position);
     if(!this.initial&&dt>0&&this.previousEye.distanceToSquared(camera.position)<100)u.cameraMotion.value.subVectors(camera.position,this.previousEye).divideScalar(dt).clampLength(0,30);
     else u.cameraMotion.value.set(0,0,0);
@@ -175,5 +185,5 @@ export class Weather {
     this.sheets.mesh.visible=this.mesh.visible&&this.enhanced;
     this.impacts.update(dt,camera,this.mesh.visible&&this.enhanced);this.initial=false;
   }
-  dispose(){this.unsubscribe?.();for(const mesh of [this.mesh,this.mist]){mesh.removeFromParent();mesh.geometry.dispose();mesh.material.dispose();}this.impacts.dispose();this.sheets.dispose();this.cover.dispose();}
+  dispose(){this.unsubscribe?.();for(const mesh of [this.mesh,this.mist]){mesh.removeFromParent();mesh.geometry.dispose();mesh.material.dispose();}this.impacts.dispose();this.sheets.dispose();this.cover?.dispose();}
 }

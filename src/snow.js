@@ -192,8 +192,9 @@ const floatTexture = (width, height) => {
 const FRUSTUM = new THREE.Frustum(), VIEW_PROJECTION = new THREE.Matrix4();
 
 export class Snow {
-  constructor({ data, scene, collision, water, texture }) {
+  constructor({ data, scene, collision, water, texture, quality = null }) {
     const p = data.precipitation;
+    this.quality = quality;
     this.flakes = new SnowFlakes(p);
     this.wind = new Wind({ velocity: data.wind || [0, 0], ...(data.gusts || {}) });
     this.range = THREE.MathUtils.clamp(p.Range?.[0] ?? 10, 2, 60);
@@ -230,6 +231,13 @@ export class Snow {
     this.stats = { boxes: 0, flakes: 0 };
   }
   update(dt, camera) {
+    const scale = this.quality?.()?.scale ?? 1;
+    if (!(scale > 0)) {
+      this.mesh.visible = false;
+      this.geometry.instanceCount = 0;
+      this.stats.boxes = 0; this.stats.flakes = 0;
+      return;
+    }
     dt = Math.min(Math.max(dt, 0), 0.25);
     this.flakes.update(dt, this.wind.update(dt));
     camera.updateMatrixWorld();
@@ -248,11 +256,15 @@ export class Snow {
     FRUSTUM.setFromProjectionMatrix(VIEW_PROJECTION.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
     const b = this.boxData.image.data;
     let boxes = 0;
-    snowBoxes(camera, this.range, FRUSTUM, (x, y, z, alpha) => { b.set([x, y, z, alpha], boxes * 4); boxes++; }, this.boxLimit);
+    const range = scale < 1 ? this.range * (0.5 + 0.5 * scale) : this.range;
+    const limit = scale < 1 ? Math.max(1, Math.round(this.boxLimit * scale)) : this.boxLimit;
+    snowBoxes(camera, range, FRUSTUM, (x, y, z, alpha) => { b.set([x, y, z, alpha], boxes * 4); boxes++; }, limit);
     this.boxData.needsUpdate = true;
-    this.geometry.instanceCount = boxes * n;
+    const drawnFlakes = scale < 1 ? Math.max(1, Math.round(n * scale)) : n;
+    u.flakeCount.value = drawnFlakes;
+    this.geometry.instanceCount = boxes * drawnFlakes;
     this.mesh.visible = covered && boxes > 0;
-    this.stats.boxes = boxes; this.stats.flakes = boxes * n;
+    this.stats.boxes = boxes; this.stats.flakes = boxes * drawnFlakes;
   }
   dispose() {
     this.mesh.removeFromParent(); this.geometry.dispose(); this.material.dispose();

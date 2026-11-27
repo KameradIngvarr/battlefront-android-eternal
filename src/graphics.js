@@ -7,7 +7,7 @@ import { CascadeWindow, planCascades } from "./shadow-cascades.js";
 import { drawFramebuffer } from "./render-targets.js";
 import { RenderProfiler } from "./render-profiler.js";
 import { LocalLights } from "./local-lights.js";
-import { installPointLights } from "./point-lights.js";
+import { installPointLights, setPointLightsEnabled } from "./point-lights.js";
 import { boltLook } from "./blaster-bolts.js";
 import { sniperLook } from "./sniper-trace.js";
 import { UPSCALERS, Upscaler } from "./upscaler.js";
@@ -592,8 +592,9 @@ export class Graphics {
     lighting.bump.value = this.settings.get("bumpMapping") ? 1 : 0;
   }
 
-  // How far the near scene reaches: the original's longest view distance,
-  // or this port's longer ones.
+  // How far the near scene reaches: shorter ranges for weak GPUs, the
+  // original's longest view distance, or this port's longer ones. Keep the far
+  // camera at least at the map's original far reach so the sky dome never clips.
   applyDistance() {
     const scale = VIEW_DISTANCES[this.settings.get("viewDistance")]?.scale ?? 1;
     const [, start, , end] = this.nearScene;
@@ -601,7 +602,7 @@ export class Graphics {
     this.camera.far = end * scale;
     this.camera.updateProjectionMatrix();
     this.farCamera.near = 2;
-    this.farCamera.far = this.farReach[1] * scale;
+    this.farCamera.far = this.farReach[1] * Math.max(1, scale);
     this.farProjectionDirty = true;
     this.projection = "";
   }
@@ -833,10 +834,11 @@ export class Graphics {
         this.viewLights.push({ source, view });
       }
     }
+    const dynamicLights = this.settings.get("dynamicLights") !== false;
     for (const { source, view } of this.viewLights) {
       view.position.setFromMatrixPosition(source.matrixWorld);
       view.color.copy(source.color);
-      view.intensity = source.visible ? source.intensity : 0;
+      view.intensity = dynamicLights && source.visible ? source.intensity : 0;
       view.distance = source.distance;
       view.decay = source.decay;
     }
@@ -855,6 +857,7 @@ export class Graphics {
     const temporal = this.upscaling === "temporal";
     const upscale = temporal || (this.upscaling !== "off" && !this.renderSize.equals(this.outputSize));
     lighting.time.value = time;
+    setPointLightsEnabled(this.settings.get("dynamicLights") !== false);
     this.localLights.begin(Boolean(this.settings.get("lampLighting")));
     // Ordnance pushes next frame's bolts in this look.
     boltLook.enhanced = this.settings.get("boltEffects") !== "classic";

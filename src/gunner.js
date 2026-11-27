@@ -80,6 +80,7 @@ export class Gunner {
     this.eye = new THREE.Vector3();
     this.firstPerson = false; // the world's view: where its aim starts (updateCamera)
     this.viewFirstPerson = false; // the page's view: where its reticle's aim starts
+    this.zoomed = false;
     this.reticlePoint = new THREE.Vector3();
     this.lookX = 0;
     this.lookY = 0;
@@ -105,12 +106,19 @@ export class Gunner {
   set turret(turret) {
     if (turret === this._turret) return;
     this._turret = turret;
+    this.zoomed = false;
     this.hideRig(null);
     this.previewYaw = this.previewPitch = 0;
     // Off the gun on a page (the seat packet let it go), his body leaves
     // the gunner's pose poseBody gave it.
     if (!turret && this.bodyPosed) this.animator?.gunner?.(null);
     this.bodyPosed = false;
+  }
+
+  toggleZoom() {
+    if (!this.turret) { this.zoomed = false; return false; }
+    this.zoomed = !this.zoomed;
+    return this.zoomed;
   }
 
   // Mouse counts while manning go to the drum.
@@ -209,6 +217,7 @@ export class Gunner {
     // Mouse rates as the soldier reads them: counts x sensitivity / (2048 dt),
     // clamped to 16.
     const rate = (counts) => THREE.MathUtils.clamp(counts / (LOOK_SCALE * Math.max(dt, 1e-4)), -LOOK_CLAMP, LOOK_CLAMP);
+    if (controls.take("zoom")) this.toggleZoom();
     turret.steer(dt, -rate(this.lookX), rate(this.lookY), zoom);
     this.lookX = 0;
     this.lookY = 0;

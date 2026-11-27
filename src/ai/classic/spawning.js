@@ -427,14 +427,17 @@ export class ClassicSpawning {
   }
 
   // Match start for one Character: class 0, the final heroCount slots take
-  // the hero classes, a bot draws its objective, then it prepares.
+  // the hero classes (never duplicating one another bot already holds), a bot
+  // draws its objective, then it prepares.
   activate(character) {
     const team = this.teams[character.team];
     this.setClass(character, 0);
     if (!character.human) {
       for (let k = team.heroCount; k > 0; k--) {
-        if (team.characters[team.characters.length - k] === character) {
-          this.setClass(character, team.classes.length - k);
+        const heroClass = team.classes.length - k;
+        if (team.characters[team.characters.length - k] === character &&
+            !team.characters.some((other) => other !== character && !other.human && other.classIndex === heroClass)) {
+          this.setClass(character, heroClass);
           break;
         }
       }

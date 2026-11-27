@@ -33,9 +33,8 @@ test("every setting is on exactly one of the four pages (the profile's and the l
 
 test("when a change applies: live, on the next map, on the next battle, or never", () => {
   assert.equal(applies("textureCompression"), "map");
-  for (const key of ["aiMode", "aiDifficulty", "aiHeroes", "battleSize"]) assert.equal(applies(key), "battle", key);
-  assert.equal(applies("physicsRate"), "fixed");
-  for (const key of ["renderScale", "shadows", "masterVolume", "friendlyFire", "mouseSensitivity", "audioOutput"]) assert.equal(applies(key), "live", key);
+  for (const key of ["aiMode", "aiDifficulty", "aiHeroes", "battleSize", "physicsRate"]) assert.equal(applies(key), "battle", key);
+  for (const key of ["renderScale", "shadows", "masterVolume", "friendlyFire", "mouseSensitivity", "audioOutput", "autoFrameLimit"]) assert.equal(applies(key), "live", key);
   for (const entry of OPTIONS) assert.ok(["live", "map", "battle", "fixed"].includes(entry.apply), `${entry.key} says when it applies`);
   // The rows say so while focused.
   const settings = settingsStub();
@@ -122,7 +121,7 @@ test("mouse sensitivity moves in tenths, by key or along its track", () => {
   sens.stepBy(-1);
   sens.stepBy(-1);
   assert.deepEqual(settings.sets.at(-1), ["mouseSensitivity", 4.9]);
-  sens.setFraction((7.34 - 0.5) / 9.5);
+  sens.setFraction((7.34 - 0.5) / 14.5);
   assert.deepEqual(settings.sets.at(-1), ["mouseSensitivity", 7.3], "a drag snaps to the nearest tenth");
   // A value saved under the old half steps still reads and steps.
   settings.set("mouseSensitivity", 5.5);

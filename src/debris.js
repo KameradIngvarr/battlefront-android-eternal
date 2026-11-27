@@ -45,11 +45,12 @@ const _middle = new THREE.Vector3();
 const _size = new THREE.Vector3();
 
 export class Debris {
-  constructor({ scene, collision, effects, model }) {
+  constructor({ scene, collision, effects, model, enabled = null }) {
     this.scene = scene;
     this.collision = collision;
     this.effects = effects;
     this.model = model;
+    this.enabled = enabled;
     this.pieces = [];
     this.hit = { distance: 0, point: new THREE.Vector3(), normal: new THREE.Vector3() };
     this.ray = new THREE.Vector3();
@@ -64,6 +65,7 @@ export class Debris {
   // its own middle (a hull's, above); floor: the height no piece starts
   // below (a hull's ground), its middle raised to half its height over it.
   blowApart(chunks, bones, origin, velocity, health, ignore = null, { centre = false, floor = -Infinity } = {}) {
+    if (this.enabled && !this.enabled()) return;
     const f = health <= -50 ? 1 : Math.min(0.1 - (0.9 * health) / 50, 1);
     // Node names match whatever their case (the droideka's say "dummyroot").
     const byName = new Map(Object.entries(bones).map(([name, bone]) => [name.toLowerCase(), bone]));

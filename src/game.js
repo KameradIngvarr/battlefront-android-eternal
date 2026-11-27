@@ -53,7 +53,7 @@ import { CrowdShadows } from "./crowd-shadows.js";
 import { findReticleTarget, radarRelation } from "./hud-units.js";
 import { modelGroup, modelPack, partMaterial } from "./models.js";
 import { LightPool, Ordnance } from "./ordnance.js";
-import { BATTLE_SIZES, Settings, WORLD_SETTINGS } from "./settings.js";
+import { ATMOSPHERE_QUALITIES, BATTLE_SIZES, FOLIAGE_QUALITIES, PARTICLE_QUALITIES, Settings, WORLD_SETTINGS } from "./settings.js";
 import { contentLabels } from "./battle-stats.js";
 import { Battle } from "./battle.js";
 import { makeHit } from "./collision.js";
@@ -74,7 +74,7 @@ import { droidekaWaterDepth, waterDamageRule, waterDamageStep } from "./vehicle-
 import { spawnPlacedItems } from "./placed-items.js";
 import { FixedClock } from "./runtime/fixed-clock.js";
 import { PlayoutClock } from "./runtime/playout.js";
-import { FramePacer, ResolutionController } from "./runtime/frame-pacing.js";
+import { FramePacer, LocalRenderBudget, ResolutionController } from "./runtime/frame-pacing.js";
 import { RuntimeProfiler } from "./runtime-profiler.js";
 import { attachPostAI, factionOf, friendlySpawn } from "./ai/classic/goals.js";
 import { callsFromMapMission, missionTeams, teamTable } from "./ai/classic/spawning.js";
@@ -86,14 +86,16 @@ import { selectAIMission, selectMission } from "./mission.js";
 import { commonModel } from "./interface/common-models.js";
 import { nextUrl } from "./launch.js";
 import { pageGpu } from "./gpu-info.js";
+import { adoptAndroidDefaults, androidSuspended, isAndroid } from "./android/platform.js";
 
 // onProgress(step, loaded, total): the load's progress, for the loading
 // screen (src/shell/loading.js): "data", "world", "shaders", and
 // "textures" with how many of how many have arrived.
-export async function createGame({ query = "", headless = false, savedSettings = {}, onProgress = null } = {}) {
+export async function createGame({ query = "", headless = false, localWorld = false, savedSettings = {}, onProgress = null } = {}) {
 const { TextureLibrary } = headless ? {} : await import("./textures.js");
 const { DroidekaTrail, JetpackEffects, JetpackNozzles, Foliage, EnvironmentEffects, DROIDEKA_OFFSET, FirstPersonView, Graphics, BattleHud, Controls, HtmlOptionsMenu, createPauseMenu, PageTheme, Water, Weather, Atmosphere, SkyFlyers, Snow, GameAudio, WaterShore, buildWorld } = headless ? {} : await import("./browser-ports.js");
 const params = new URLSearchParams(query);
+const mobile = !headless && isAndroid;
 const runtimeProfile = params.get("profileRuntime") === "1" ? new RuntimeProfiler() : null;
 const inputTrace = params.get("traceInput") === "1" ? new InputLatencyTrace() : null;
 const app = headless ? null : document.querySelector("#app");
@@ -116,7 +118,8 @@ const settings = new Settings({ ...savedSettings, ...overrides });
 const graphics = headless ? new HeadlessGraphics(settings) : new Graphics(app, settings);
 // A first session started straight from a battle URL: the preset its GPU
 // needs (the front end does this as it opens otherwise).
-if (!headless) settings.adoptGpuPreset(pageGpu().renderer);
+if (mobile) adoptAndroidDefaults(settings);
+else if (!headless) settings.adoptGpuPreset(pageGpu().renderer);
 // The bots' shadows, bodies and guns, in one draw per cascade.
 if (!headless) graphics.crowdShadows = new CrowdShadows(graphics);
 const { scene, camera, renderer } = graphics;
@@ -146,17 +149,27 @@ async function start() {
   // cannot hold 60 Hz plays the battle slower than real time, still
   // responsive, rather than at a few frames a second; every tick still runs,
   // at full length. Frames driven by tools and replays run every tick.
-  const worldClock = new FixedClock({ budget: 0.035, maxDebt: 8 });
+  const stride = !params.has("network") && (!headless || localWorld) && settings.get("physicsRate") === "30" ? 2 : 1;
+  const worldClock = new FixedClock({ stride, budget: 0.035, maxDebt: 8 });
   const framePacer = new FramePacer(settings.get("frameLimit"));
+  const renderBudget = mobile && !params.has("network") ? new LocalRenderBudget() : null;
   const resolution = new ResolutionController();
-  function configurePacing() {
-    framePacer.setLimit(settings.get("frameLimit"));
+  function configurePacing(resetScale = true) {
+    const requested = settings.get("frameLimit");
+    framePacer.setLimit(renderBudget && settings.get("autoFrameLimit") ? renderBudget.limit(requested) : requested);
     const target = Number(settings.get("dynamicResolution")) || 0;
+    const scale = resolution.scale;
     resolution.setTarget(framePacer.limit ? Math.min(target, framePacer.limit) : target);
-    graphics.setAdaptiveScale?.(1);
+    if (resetScale) graphics.setAdaptiveScale?.(1);
+    else resolution.scale = scale;
   }
   configurePacing();
   settings.onChange(key => {
+    if (key === "autoFrameLimit" && renderBudget) {
+      renderBudget.limited = false;
+      renderBudget.resetSample();
+      configurePacing(false);
+    }
     if (key === "frameLimit" || key === "dynamicResolution" || key === "renderScale") configurePacing();
   });
   const streams = new RandomStreams(SEED);
@@ -379,7 +392,12 @@ async function start() {
   if (!headless) buildWorld(graphics, world, geomBuf, indexBuf, mapTexture);
   onProgress?.("world");
   // Theed's flower beds and creepers.
-  const foliage = !headless && world.foliage ? new Foliage(scene, world.foliage, { texture: mapTexture, nearEnd: () => lighting.fade.value.y, gpu: true }) : null;
+  const foliage = !headless && world.foliage ? new Foliage(scene, world.foliage, {
+    texture: mapTexture,
+    nearEnd: () => lighting.fade.value.y,
+    gpu: true,
+    quality: () => FOLIAGE_QUALITIES[settings.get("foliageDetail")] ?? FOLIAGE_QUALITIES.high,
+  }) : null;
   // The terrain's water, where the map has some.
   const water = world.water ? (headless ? new WaterState(world.water) : new Water({ data: world.water, texture: mapTexture, graphics, weather: world.weather })) : null;
   const waterContact = {};
@@ -406,9 +424,15 @@ async function start() {
   // Precipitation: rain (Type Streaks) or, as on Hoth, snow (Type Quads).
   const snowing = world.weather?.precipitation?.Type?.[0]?.toLowerCase() === "quads";
   const weather = !headless && world.weather?.precipitation && !snowing ? new Weather({data: world.weather, scene, collision, water, settings}) : null;
-  const snow = !headless && snowing ? new Snow({ data: world.weather, scene, collision, water, texture: mapTexture }) : null;
+  const snow = !headless && snowing ? new Snow({
+    data: world.weather, scene, collision, water, texture: mapTexture,
+    quality: () => ATMOSPHERE_QUALITIES[settings.get("atmosphereEffects")] ?? ATMOSPHERE_QUALITIES.high,
+  }) : null;
   // The map's haze: FogCloud and its placed dust and mist (atmosphere.js).
-  const atmosphere = !headless && world.atmosphere ? new Atmosphere({ data: world.atmosphere, scene, collision, texture: mapTexture }) : null;
+  const atmosphere = !headless && world.atmosphere ? new Atmosphere({
+    data: world.atmosphere, scene, collision, texture: mapTexture,
+    quality: () => ATMOSPHERE_QUALITIES[settings.get("atmosphereEffects")] ?? ATMOSPHERE_QUALITIES.high,
+  }) : null;
   // The ships crossing the sky (SkyObject): in the far scene, after the dome
   // and the far terrain, as the original flies them or, with Ocean and sky
   // Enhanced, every class of the battle's era, at any view distance. Each
@@ -468,7 +492,8 @@ async function start() {
   });
   // The key a craft's prompt names (src/hud.js flightPrompt): the flight
   // action's first binding, as the original names keys.
-  hud.keyName = (action) => keyName(flightBindings(settings.get("flightBindings"))[action]?.[0] ?? "");
+  hud.keyName = mobile ? () => "TAP TAKEOFF / LAND"
+    : (action) => keyName(flightBindings(settings.get("flightBindings"))[action]?.[0] ?? "");
   const battle = new Battle({
     teams,
     posts,
@@ -615,8 +640,14 @@ async function start() {
   const otherEffects = Object.assign({}, ...Object.values(otherSides).map((other) => other.fx?.effects || {}));
   // The turrets' effects (props.json) fill in what no other library has.
   const effects = new Effects(scene, { ...(propsDef?.effects || {}), ...effectsDef.effects, ...otherEffects, ...(sideFx?.effects || {}), ...(vehicleDef?.effects || {}) },
-    { texture: anyTexture, model: glowModel, gpu: !headless });
-  if (headless) effects.play = () => null;
+    {
+      texture: anyTexture,
+      model: glowModel,
+      gpu: !headless,
+      quality: () => PARTICLE_QUALITIES[settings.get("particleDetail")] ?? PARTICLE_QUALITIES.high,
+      nearEnd: () => lighting.fade.value.y,
+    });
+  if (headless) { effects.play = () => null; effects.headless = true; }
   else { effects.preload(); await effects.warmup(renderer, camera); }
   const environment = headless ? null : await EnvironmentEffects.load({ map: MAP, graphics, settings, loadTexture });
   const lights = headless ? { add() {}, flash() {}, update() {} } : new LightPool(scene, 8);
@@ -755,7 +786,7 @@ async function start() {
     const weapon = combat?.firstPerson ? combat.arsenal?.current(0) : null;
     return weapon ? combat.firePoint(weapon)?.position ?? null : null;
   };
-  const debris = new Debris({ scene, collision, effects, model: flyingModel });
+  const debris = new Debris({ scene, collision, effects, model: flyingModel, enabled: () => settings.get("debrisEffects") !== false });
   // Enhanced droid deaths and wrecks: drawn only, never in a headless world.
   const destruction = headless ? null : new Destruction({ scene, collision, lights, settings, model: flyingModel, lightAt });
   // Presentation the world starts itself: a droid's pieces flying, an
@@ -1071,8 +1102,21 @@ async function start() {
   lookPreview.aimYaw = soldier.aimYaw; lookPreview.aimPitch = soldier.aimPitch;
   let previewYaw = 0, previewPitch = 0;
   let activeCommand = null;
+  const mountedLookScale = () => {
+    if (driver?.active) {
+      driver.syncZoom?.();
+      const zoom = driver.zoomed ? 2 : 1;
+      const vScale = driver.vehicle?.flying && driver.vehicle.seatIndex === 0 ? 1 : settings.vehicleScale;
+      return Math.max(0.05, Math.min(2, (settings.mouseScale * vScale) / zoom));
+    }
+    if (gunner.active) {
+      const zoom = gunner.zoomed ? 2 : 1;
+      return Math.max(0.05, Math.min(4, (settings.mouseScale * settings.vehicleScale) / zoom));
+    }
+    return settings.mouseScale;
+  };
   const applyLook = (dx, dy) => {
-    const scale = activeCommand?.mouseScale ?? settings.mouseScale, invert = activeCommand?.invertMouse ?? settings.get("invertMouse");
+    const scale = activeCommand?.mouseScale ?? mountedLookScale(), invert = activeCommand?.invertMouse ?? settings.get("invertMouse");
     if (combat.dead) return;
     if (remotes.active) remotes.look(dx, dy, scale, invert);
     else if (driver?.active) driver.look(dx, dy, scale, invert);
@@ -1081,6 +1125,7 @@ async function start() {
   };
   const controls = headless ? new HeadlessControls() : new Controls(renderer.domElement, {
     bindings: settings.get("keyBindings"),
+    pointerLock: !mobile,
     onInput: runtimeProfile || inputTrace ? event => {runtimeProfile?.noteInput(event);inputTrace?.noteInput(event);} : null,
   });
   // The CONTROL page's new keys, from the next key pressed.
@@ -1103,13 +1148,14 @@ async function start() {
   // world reads them with the defaults ({}), the one profile the network
   // has (DEFAULT_BINDING_PROFILES).
   controls.decorateCommand = command => Object.assign(command, {
-    mouseScale: settings.mouseScale, invertMouse: settings.get("invertMouse"), firstPerson,
+    mouseScale: mountedLookScale(), invertMouse: settings.get("invertMouse"), firstPerson,
     aspect: camera.aspect,
     flightTuning: !headless && new URLSearchParams(location.search).has('flightDebug') ? Object.fromEntries(Object.entries(FLIGHT_CLASSES).map(([name,c])=>[name,{...c}])) : undefined,
     flightSettings: { sensitivity: settings.get('flightSensitivity'), invert: settings.get('flightInvertY'), curve: settings.get('flightResponseCurve'), bindings: {} },
     gamepad: !headless && driver?.vehicle?.flying ? (() => { const p = navigator.getGamepads?.()[0]; return p ? { axes: [...p.axes], buttons: p.buttons.map(b => ({pressed:b.pressed})) } : null; })() : null,
   });
-  controls.onClear = () => { worldControls.clear(); previewYaw = previewPitch = 0; };
+  let touch = null;
+  controls.onClear = () => { worldControls.clear(); touch?.reset(); previewYaw = previewPitch = 0; };
   // The pause menu (src/pause): Esc, or the browser letting go of the mouse,
   // hides the HUD and, offline, freezes the world and fades the game's
   // sound; online the battle and its sound play on behind it. RESUME
@@ -1132,8 +1178,9 @@ async function start() {
     onClose: (resume) => {
       controls.enabled = true;
       controls.clear();
-      if (!resume || controls.locked) {
+      if (!resume || controls.locked || mobile) {
         paused = frozen = false;
+        worldClock.rebase();
         audio.setPaused(false);
         return;
       }
@@ -1151,7 +1198,7 @@ async function start() {
   const menu = headless ? { setPointerLocked() {}, enableRespawn() {} } : params.get("menu") === "html"
     ? new HtmlOptionsMenu(settings, pauseHooks)
     : createPauseMenu({
-      hud, settings, controls, strings: common.strings, ...pauseHooks, restart: pauseRestart,
+      hud, settings, controls, strings: common.strings, ...pauseHooks, restart: pauseRestart, showExit: !mobile,
       // The front end's look (src/menus/themes/page) over the battle, unless
       // the URL asks for the original's menus.
       theme: params.get("menus") === "classic" ? undefined : new PageTheme({ overlay: true, settings }),
@@ -1219,7 +1266,7 @@ async function start() {
       })
     : null;
   if (vehicleDef) {
-    vehicles = new Vehicles({ scene, data: vehicleDef, flightEnvironment: world.flight || { ceiling: world.mission?.maxFlyHeight ?? 200 }, buffer: vehicleBuf, indexBuffer: vehicleIndexBuf,
+    vehicles = new Vehicles({ scene, headless, stride, data: vehicleDef, flightEnvironment: world.flight || { ceiling: world.mission?.maxFlyHeight ?? 200 }, buffer: vehicleBuf, indexBuffer: vehicleIndexBuf,
       collision, water, audio, maxFlyHeight: world.mission?.maxFlyHeight ?? 200, animationBuffer: vehicleAnimationBuf || new ArrayBuffer(0), texture: vehicleTexture, caster: object => graphics.caster(object, { far: 110 }), uncaster: object => graphics.casters.delete(object), camera: simulationCamera, ordnance, effects, posts, inDeathRegion,
       // He dies with the hull, credited to whoever destroyed it, as the bots
       // aboard are (the original kills the occupant with the hull's damage
@@ -1311,7 +1358,7 @@ async function start() {
   const unitCenter = new THREE.Vector3();
   factory = new UnitFactory(sides, {
     graphics, scene, collision, animMeta, animBuf, json, bin, ordnance, lights, weaponModels, headless, arcTargets, lightning,
-    flashModel: glowModel("muzzleflash"), anyTexture, effects, settings, items, live, units, destruction,
+    flashModel: headless ? null : glowModel("muzzleflash"), anyTexture, effects, settings, items, live, units, destruction,
     maxFlyHeight: world.mission?.maxFlyHeight ?? 200,
     onBuilt: instrument,
     deathBlast: (unit) => hooks.presented("deathBlast", unit),
@@ -2031,23 +2078,25 @@ async function start() {
     if (!game.serverWorld) stepPlayer(dt);
     playerUnit.tickCount += 1;
 
-    combat.eye(soldier.position, simulationEye);
-    // Dead, the view is never his own eyes. The death camera follows the
-    // body while it lies in the world, and the killer.
-    const eyes = combat.usesEyeView && !combat.dead;
-    simulationZoom = 1;
-    if (deathView.active) {
-      deathView.update(dt, playerUnit.removed ? null : soldier.position, killerEyes());
-      deathView.apply(simulationCamera);
-    } else if (remotes.active) remotes.updateCamera(dt, firstPerson, true);
-    else if (driver?.active) driver.aimView.update(driver.vehicle, dt, firstPerson);
-    else if (gunner.active) gunner.updateCamera(dt, 1, firstPerson, true);
-    else {
-      simulationZoom = combat.zoom;
-      simulationView.update(dt, soldier.position, soldier.aimYaw, soldier.aimPitch,
-        soldier.air ? "stand" : soldier.posture, combat.zoom, eyes, eyes ? simulationEye : null);
+    if (!(headless && game.serverWorld)) {
+      combat.eye(soldier.position, simulationEye);
+      // Dead, the view is never his own eyes. The death camera follows the
+      // body while it lies in the world, and the killer.
+      const eyes = combat.usesEyeView && !combat.dead;
+      simulationZoom = 1;
+      if (deathView.active) {
+        deathView.update(dt, playerUnit.removed ? null : soldier.position, killerEyes());
+        deathView.apply(simulationCamera);
+      } else if (remotes.active) remotes.updateCamera(dt, firstPerson, true);
+      else if (driver?.active) driver.aimView.update(driver.vehicle, dt, firstPerson, driver.zoomed ? 2 : 1);
+      else if (gunner.active) gunner.updateCamera(dt, gunner.zoomed ? 2 : 1, firstPerson, true);
+      else {
+        simulationZoom = combat.zoom;
+        simulationView.update(dt, soldier.position, soldier.aimYaw, soldier.aimPitch,
+          soldier.air ? "stand" : soldier.posture, combat.zoom, eyes, eyes ? simulationEye : null);
+      }
+      simulationCamera.updateMatrixWorld();
     }
-    simulationCamera.updateMatrixWorld();
     vehicles?.restoreTickPose?.();
     ai?.update(dt);
     for (const unit of factory?.built || []) {
@@ -2288,7 +2337,7 @@ async function start() {
     // His body lies where it fell for 4 s, then is gone, as a bot's is
     // (checked after the respawn that a URL's choice makes at that moment).
     if (combat.dead && !playerUnit.removed && combat.deathTime >= CORPSE_LINGER) removeCorpse();
-    presentBattle(dt);
+    if (!headless) presentBattle(dt);
   }
 
   function objectiveDestroyed(event) {
@@ -2360,6 +2409,7 @@ async function start() {
       || Boolean(target?.building && hit.body?.owner === target.building);
   }
   function updateTargetHud(dt) {
+    if (headless) return;
     const flown = remotes.piloted;
     const controlled = flown || driver?.vehicle?.aiTarget || gunner.turret?.aiTarget || playerUnit;
     // What a weapon's reticle is on: its kept lock, else what its cone
@@ -2376,7 +2426,6 @@ async function start() {
     const weapon = flown?.arsenal.current(0) || targetingWeapon(driver?.vehicle) || gunner.turret?.weapon || combat.arsenal.current(0);
     const target = targetOf(weapon);
     humanReticleTarget = target?.unit ?? null;
-    if (headless) return;
     // Seated, each channel's reticle takes the colour of what its own
     // weapon is on, and the enemy panel shows channel 0's (the 2004 game
     // targets each channel's weapon apart).
@@ -2412,7 +2461,7 @@ async function start() {
   // Checks step the world worker in lockstep with this page's frames
   // (lockstepFrame, tests/battle-page.mjs) instead of its own clock, once
   // the worker is up (window.__bf is there before).
-  const lockstep = { on: false, clock: new FixedClock() };
+  const lockstep = { on: false, clock: new FixedClock({ stride }) };
   let markClientReady;
   const clientReady = new Promise((resolve) => { markClientReady = resolve; });
   function restorePrediction() {
@@ -2444,7 +2493,7 @@ async function start() {
     if (remotes.piloted && !combat.dead && !playerUnit.removed) {
       const droid=remotes.piloted,state=captureRemoteReplay(remotes,droid);
       const prediction=predictRemote(remotes,droid,pending,worldClock.tick,playerUnit.generation,
-        client.heldGeneration===playerUnit.generation?client.held:[],client.replayView,client.remoteReplay);
+        client.heldGeneration===playerUnit.generation?client.held:[],client.replayView,client.remoteReplay,stride);
       restoreRemoteReplay(remotes,droid,prediction.state);
       client.remotePrediction={droid,state};client.predictedTick=prediction.tick;
       client.predictionWindow.reset();client.vehicleWindow.reset();client.vehiclePrediction=null;
@@ -2461,7 +2510,7 @@ async function start() {
         authorityTick: worldClock.tick, pending, held: client.heldGeneration === playerUnit.generation ? client.held : [] };
       const continuation = client.vehicleWindow.select(context);
       client.vehiclePrediction = continuation.checkpoint && !continuation.commands.length ? continuation.checkpoint.state
-        : predictVehicle(continuation.checkpoint?.state || driver.vehicle, continuation.commands, continuation.from, playerUnit.generation, continuation.held);
+        : predictVehicle(continuation.checkpoint?.state || driver.vehicle, continuation.commands, continuation.from, playerUnit.generation, continuation.held, stride);
       if (client.vehiclePrediction) {
         const previous = previousVehiclePrediction;
         const current = client.vehiclePrediction;
@@ -2479,7 +2528,7 @@ async function start() {
     if (playerUnit.seat && !combat.dead) {
       client.mountedWeapons ||= new MountedWeaponPrediction();
       client.mountedWeapons.predict(playerUnit, pending, worldClock.tick,
-        client.heldGeneration === playerUnit.generation ? client.held : [], client.replayView);
+        client.heldGeneration === playerUnit.generation ? client.held : [], client.replayView, stride);
     }
     if (combat.dead || playerUnit.removed || driver?.active || gunner.active || remotes.active || playerUnit.seat || playerUnit.held) {
       client.predictionWindow.reset();
@@ -2522,7 +2571,7 @@ async function start() {
       predictInput.crouch = command.actions.includes("crouch");
       predictInput.prone = command.actions.includes("prone");
       predictInput.use = command.actions.includes("use");
-      infantryReplay.step(predictInput, 1 / 60, command.actions.includes("fireSecondary"));
+      infantryReplay.step(predictInput, worldClock.dt, command.actions.includes("fireSecondary"));
       separatePredictedSoldier();
       // This tick's press on each trigger: its rounds draw the press's
       // seeded spread, as the authority's do (weapons.js spreadSeed).
@@ -2534,7 +2583,7 @@ async function start() {
         const source=press?client.pending.find(command=>command.sequence===press.sequence):client.pending.find(command=>command.tick===shotTick);
         const traced={...c,sequence:source?.sequence??press?.sequence,epoch:commandHistory.epoch};
         game.predictedShots?.fire({id:press?.id||0,held:!press,button,pressed:true,tick:shotTick,epoch:commandHistory.epoch,generation:playerUnit.generation,...combat.convergedAim(soldier.aimYaw,soldier.aimPitch)},playerUnit,traced,shot);
-      },presses.map(press=>press?press.id:null));
+      },presses.map(press=>press?press.id:null),worldClock.dt);
       const [low, high] = soldier.pitchRange();
       soldier.aimPitch = THREE.MathUtils.clamp(soldier.aimPitch, low, high);
       // The tick shown last frame, predicted again over newer authoritative
@@ -2544,7 +2593,7 @@ async function start() {
         presentation.previousYaw += lookYaw;
         presentation.afterStep();
       }
-    }, client.replayView);
+    }, client.replayView, stride);
     {
       const state = walker ? captureDroidekaState(soldier) : captureCompactSoldier(soldier);
       client.predictionWindow.save({ ...context, tick: last, commands, held: predictedHeld, state });
@@ -2568,7 +2617,7 @@ async function start() {
       pendingActions: [], ackActions: 0,
       // Online, remote actors are drawn one 20 Hz publication (3 ticks) plus
       // a margin behind the newest packet; measured arrival gaps widen it.
-      latest: 0, clock: 0, playout: new PlayoutClock(params.has("network") ? { minDelay: 4, maxDelay: 10 } : {}), applyMs: 0, pending: [], inputClock: new FixedClock(), saved: null, predicted: false, playerAlpha: 1,
+      latest: 0, clock: 0, playout: new PlayoutClock(params.has("network") ? { minDelay: 4, maxDelay: 10 } : {}), applyMs: 0, pending: [], inputClock: new FixedClock({ stride }), saved: null, predicted: false, playerAlpha: 1,
       // Command stamps follow the worker's estimated clock (reconcile.js);
       // the last acknowledged keys start each replay; small corrections to
       // the predicted body blend away instead of snapping.
@@ -2626,7 +2675,7 @@ async function start() {
             client.host.entityInput.applied(context.tick);
             client.ackActions = 0;
             client.pendingActions = client.pendingActions.filter(command => command.generation === context.generation && (client.host.entityInput.pendingActions(command.sequence).length || client.host.entityInput.pendingHuman(command.sequence)));
-            updateTargetHud(1 / 20);
+            client.targetHudDirty = true;
             // His death and his next life as the local world shows them: the
             // death camera over the corpse, stopped once he has a body again.
             // A creature that seizes him with its class's flag turns his view
@@ -2686,6 +2735,8 @@ async function start() {
           client.leadDropped = ack.dropped;
           client.lead.arrive(ack.serverTick, ack.receivedAt, ack.dropped);
         }
+        if (client.running && settings.get("autoFrameLimit") && (framePacer.limit > 30 || framePacer.limit === 0) &&
+            renderBudget?.observe(ack.receivedAt, ack.serverTick, ack.dropped)) configurePacing(false);
       },
       onError: (error) => { console.error("world worker failed", error); hud.message?.(`World worker failed: ${error.message}`); },
     });
@@ -2710,17 +2761,18 @@ async function start() {
     client.ready = true;
     // A background tab can finish loading without ever getting a frame or
     // another visibility event. Apply its frozen state at readiness too.
-    if (!driving || frozen || held || document.hidden) clientFrame(0);
+    if (!driving || frozen || held || document.hidden || mobile && androidSuspended()) clientFrame(0);
     markClientReady();
   }
   // Each frame: his input to the worker, the worker's ticks onto this world.
   function clientFrame(dt) {
     if (!client.ready) return;
-    const run = driving && !frozen && !held && !document.hidden;
+    const run = driving && !frozen && !held && !document.hidden && !(mobile && androidSuspended());
     if (run !== client.running) {
       client.running = run;
       client.host.call(run ? "start" : "suspend").catch(() => {});
       if (!run) {
+        renderBudget?.resetSample();
         restorePrediction();
         game.predictedShots?.clear();
         client.predictionWindow.reset(); client.vehicleWindow.reset(); client.remoteReplay.reset();
@@ -2738,6 +2790,12 @@ async function start() {
     // Entity packets that arrived since last frame go on here, inside the
     // frame, before the playout clock and prediction consume them.
     client.host.drainEntities?.();
+    // Corrections can arrive in batches when a frame is late. Only the last
+    // correction's targeting feedback will be drawn, so run the raycasts once.
+    if (client.targetHudDirty) {
+      client.targetHudDirty = false;
+      updateTargetHud(1 / 20);
+    }
     client.pending = expireMovement(client.pending, client.latest, playerUnit.generation);
     // His input, a command per 60 Hz tick on a clock of its own, stamped
     // for the tick the worker will be at when each arrives plus a margin
@@ -2768,7 +2826,7 @@ async function start() {
       client.pending.push(command);
       client.pending = retainPredictionCommands(client.pending, tick, playerUnit.generation, commandHistory.epoch);
       batch.push(command);
-    }, client.target + 7, { lock: 0.9 });
+    }, client.target + 7, { lock: stride === 1 ? 0.9 : 0 });
     if (batch.length) client.host.inputs(batch);
     batch.length = 0;
     client.smoother.decay(dt);
@@ -2794,7 +2852,7 @@ async function start() {
     previewYaw = lookPreview.aimYaw - soldier.aimYaw;
     previewPitch = lookPreview.aimPitch - soldier.aimPitch;
     // A manned turret's look ahead of the worker, as the soldier's (gunner.js).
-    if (gunner.active) gunner.preview(client.pending, controls.looks, settings.mouseScale, settings.get("invertMouse"), client.pending.length ? input.alpha : presentAlpha);
+    if (gunner.active) gunner.preview(client.pending, controls.looks, mountedLookScale(), settings.get("invertMouse"), client.pending.length ? input.alpha : presentAlpha);
     client.entity?.present(client.clock);
     // A command vehicle lost is announced from the hulls this page shows:
     // the server's post summaries carry only the placed posts.
@@ -2812,7 +2870,7 @@ async function start() {
   // on before the frame, which shows the battle between the last two ticks
   // at the clock's phase, as a world clock of the page's own would. Nothing
   // is predicted. The first call stops the worker's clock for good.
-  async function lockstepFrame(dt = 1 / 60, draw = false) {
+  async function lockstepFrame(dt = worldClock.dt, draw = false) {
     if (params.has("network")) throw new Error("lockstep needs the world worker");
     await clientReady;
     if (!lockstep.on) {
@@ -2855,6 +2913,11 @@ async function start() {
   // are made (they would go to the world in a command otherwise).
   function pageKeys() {
     if (controls.take("perspective")) { setPerspective(!firstPerson); if (driver?.vehicle?.flying) settings.set('flightFirstPerson', firstPerson); }
+    if (driver?.active && !(driver.vehicle.flying && driver.vehicle.seatIndex === 0)) {
+      if (controls.take("zoom")) driver.toggleZoom();
+    } else if (gunner.active) {
+      if (controls.take("zoom")) gunner.toggleZoom();
+    }
     if (controls.take("map")) hud.toggleMap();
     if (controls.take("stats")) settings.set("showStats", !settings.get("showStats"));
   }
@@ -2871,6 +2934,16 @@ async function start() {
   // liveLoop: the display loop's frames (bounded catch-up); tools and replays pass false.
   function frame(dt, draw = true, wallDt = dt, present = true, liveLoop = false) {
     runtimeProfile?.begin(dt, wallDt);
+    if (touch) {
+      const vehicle = driver?.vehicle;
+      const seat = vehicle?.seatIndex;
+      const mode = vehicle
+        ? vehicle.flying ? (seat === 0 ? "flight" : "flightSeat") : (seat === 0 ? "ground" : "groundSeat")
+        : gunner.active ? "turret" : "infantry";
+      const blocked = held || paused || battle.over || combat.dead || !controls.enabled || document.hidden ||
+        androidSuspended() || game?.spawnScreen?.isOpen || game?.scoreboard?.isOpen || chat?.isOpen;
+      touch.update(blocked ? null : mode, vehicle || (gunner.active ? gunner.turret : null), seat);
+    }
     pageKeys();
     runtimeProfile?.phase("simulation");
     if (!headless) {
@@ -2900,24 +2973,24 @@ async function start() {
     }
 
     if (driver?.active) driver.preview(frozen ? null : client?.pending, frozen ? null : controls.looks,
-      settings.mouseScale, settings.get("invertMouse"));
+      mountedLookScale(), settings.get("invertMouse"));
 
     // The animated props at the tick drawn, and whom the creatures among
     // them hold, before any body is drawn (src/props.js). Held, his own
     // body is the creature's: in his clip, his root on its node.
     live?.presentAnimated(frozen ? 0 : dt, client?.clock ?? worldClock.tick);
-    const held = playerUnit.held?.frame ? playerUnit.held : null;
-    if (held) visual.setFromMatrixPosition(held.frame);
+    const grabbed = playerUnit.held?.frame ? playerUnit.held : null;
+    if (grabbed) visual.setFromMatrixPosition(grabbed.frame);
     const renderedSoldier = presentation.state;
     actor.root.position.copy(visual);
     renderedSoldier.aimYaw = soldier.aimYaw - presentation.tickYaw * (1 - playerAlpha) + previewYaw;
     renderedSoldier.aimPitch = soldier.aimPitch + previewPitch;
-    if (held) animator.gunner(animator.clips.get(held.grab.clip) ?? null, 0, 0, held.time);
+    if (grabbed) animator.gunner(animator.clips.get(grabbed.grab.clip) ?? null, 0, 0, grabbed.time);
     // At a turret, his body stands at its seat in the gunner's pose, as
     // every other page draws him and the world strikes him (Gunner.poseBody).
     else if (gunner?.active) gunner.poseBody(renderedSoldier, actor.root);
     animator.update(frozen ? 0 : dt, renderedSoldier);
-    if (held) held.frame.decompose(actor.root.position, actor.root.quaternion, heldScale);
+    if (grabbed) grabbed.frame.decompose(actor.root.position, actor.root.quaternion, heldScale);
     unitView.frame += 1;
     unitView.position.copy(camera.position);
     unitView.frustum.setFromProjectionMatrix(unitView.matrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
@@ -2950,7 +3023,7 @@ async function start() {
     if (deathView.active) deathShot.frame(frozen ? 0 : dt, camera, deathView, visual, ribcage, settings.get("deathCamera"));
     else if (remotes.active) remotes.updateCamera(dt, firstPerson);
     else if (driver?.active) driver.updateCamera(frozen ? 0 : dt, firstPerson);
-    else if (gunner.active) gunner.updateCamera(dt, 1, firstPerson);
+    else if (gunner.active) gunner.updateCamera(dt, gunner.zoomed ? 2 : 1, firstPerson);
     else view.update(dt, visual, renderedSoldier.aimYaw, renderedSoldier.aimPitch, soldier.air ? "stand" : soldier.posture, combat.zoom, ownEyes, ownEyes ? eyePoint : null);
     if (!deathView.active) deathShot.watch(camera, frozen ? 0 : dt);
     layBody();
@@ -2993,7 +3066,7 @@ async function start() {
       atmosphere?.update(dt, camera);
       skyFlyers?.update(dt, camera);
       environment?.update(dt, camera, !combat.dead && !driver?.active && !gunner.active ? [soldier] : []);
-      effects.update(dt);
+      effects.update(dt, camera);
       clock += dt;
     }
     // Which bots' bodies and guns the crowd's shadow mesh draws this frame.
@@ -3111,7 +3184,7 @@ async function start() {
         const ran = worldClock.tick - (statsClock.tick ?? worldClock.tick), dropped = worldClock.dropped - (statsClock.dropped ?? worldClock.dropped);
         statsClock.tick = worldClock.tick; statsClock.dropped = worldClock.dropped;
         const speed = ran + dropped > 0 ? ran / (ran + dropped) : 1;
-        stats.textContent = (client
+        stats.textContent = mobile ? fps.toFixed(0) + " FPS · " + (60 / stride) + " Hz" : (client
           ? clientStats()
           : `${fps.toFixed(0)} fps  60 Hz${speed < 0.995 ? ` (world at ${Math.round(speed * 100)}% speed, ${worldClock.stepCost.toFixed(1)} ms/tick)` : worldClock.debt ? ` (${worldClock.debt} ticks behind)` : ""}  ${Math.hypot(v.x, v.z).toFixed(2)} m/s` +
           `  ${soldier.air || (soldier.grounded ? soldier.posture : "airborne")}` +
@@ -3391,8 +3464,8 @@ async function start() {
     // a Node check). A page shows a battle and runs none.
     step(command) {
       if (!headless) throw new Error("the page runs no battle: step the world worker (game.lockstep)");
-      if (command.tick !== worldClock.tick + 1) throw new Error("nonconsecutive world command");
-      worldClock.advance(1 / 60, (h, tick) => {
+      if (command.tick !== worldClock.tick + stride) throw new Error("nonconsecutive world command");
+      worldClock.advance(worldClock.dt, (h, tick) => {
         presentation.beforeStep(); step(h, tick, command); presentation.afterStep();
       });
     },
@@ -3444,6 +3517,33 @@ async function start() {
     game.scoreboard = createScoreboard({ port: game.scoreboardPort, hud, controls, menu, settings, common, spawnScreen: game.spawnScreen, view: screenView });
     // Their own Esc opens the pause menu over them.
     menu.setEscapeOwners?.(game.spawnScreen, game.scoreboard, chat);
+    if (mobile) {
+      const { createTouchControls } = await import("./android/touch.js");
+      touch = createTouchControls(controls, () => menu.open("touch"), (layout) => { hud.touchLayout = layout; });
+      const suspend = () => {
+        controls.clear();
+        if (androidSuspended() || document.hidden) {
+          menu.open("android");
+          if (client?.ready) clientFrame(0);
+        }
+      };
+      window.addEventListener("bfe-android-focus", suspend);
+      document.addEventListener("visibilitychange", suspend);
+      if (androidSuspended() || document.hidden) suspend();
+      window.addEventListener("bfe-android-back", (event) => {
+        event.preventDefault();
+        if (chat?.isOpen) chat.close();
+        else if (menu.isOpen) {
+          if (menu.stack && menu.stack.top !== menu.screen) menu.stack.key("Escape");
+          else menu.close(true);
+        } else menu.open("android");
+      });
+      window.addEventListener("pagehide", () => {
+        controls.clear();
+        client?.host.dispose();
+        audio.setPaused(true);
+      }, { once: true });
+    }
   }
   // Everything the first minutes will draw, on the GPU: every texture
   // requested has arrived (and no new request for a moment), each is

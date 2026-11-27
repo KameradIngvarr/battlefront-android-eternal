@@ -1,4 +1,4 @@
-import { ANTIALIASING, BATTLE_SIZES, DEFAULTS, PERFORMANCE_PRESETS, RENDER_SCALE_MIN, SHADOW_PRESETS, VIEW_DISTANCES, WATER_QUALITIES } from "../settings.js";
+import { ANTIALIASING, ATMOSPHERE_QUALITIES, BATTLE_SIZES, DEFAULTS, FOLIAGE_QUALITIES, PARTICLE_QUALITIES, PERFORMANCE_PRESETS, PHYSICS_RATES, RENDER_SCALE_MIN, SHADOW_PRESETS, VIEW_DISTANCES, WATER_QUALITIES } from "../settings.js";
 import { AUDIO_DYNAMICS, AUDIO_OUTPUTS, AUDIO_QUALITIES } from "../audio/options.js";
 import { UPSCALERS } from "../upscaler.js";
 import { gpuNote, pageGpu } from "../gpu-info.js";
@@ -54,6 +54,7 @@ const UPSCALER_NOTES = {
   temporal: "REBUILDS DETAIL OVER FRAMES: SEVERAL PASSES AT WINDOW SIZE, HEAVY ON OLD GPUS",
 };
 const CLASSIC = [["classic", "CLASSIC"], ["enhanced", "ENHANCED"]];
+const OFF_CLASSIC = [["off", "OFF"], ["classic", "CLASSIC"], ["enhanced", "ENHANCED"]];
 const ORIGINAL = [["original", "CLASSIC"], ["enhanced", "ENHANCED"]];
 const FPS = (none) => [["0", none], ...[30, 60, 120, 144, 240].map((fps) => [String(fps), `${fps} FPS`])];
 const percent = (v) => `${Math.round(Number(v) * 100)}%`;
@@ -82,7 +83,8 @@ export const OPTIONS = [
   { key: "battleSize", page: "game", label: `BATTLE SIZE (MAX ${MAX_TEAM_SIZE} PER TEAM)`, kind: "choice", apply: "battle", url: "size",
     choices: Object.entries(BATTLE_SIZES).map(([k, size]) => [k, { full: "FULL", large: "REDUCED", small: "SMALL" }[k] || upper(size.label)]) },
   { key: "showStats", page: "game", label: "STATS LINE", kind: "toggle", apply: "live" },
-  { key: "physicsRate", page: "game", label: "SIMULATION RATE", kind: "fixed", apply: "fixed", display: "60 HZ" },
+  { key: "physicsRate", page: "game", label: "SIMULATION RATE", kind: "choice", apply: "battle", url: "rate", choices: PHYSICS_RATES,
+    note: "LOCAL BATTLES ONLY. APPLIES WHEN THE NEXT BATTLE STARTS." },
 
   // VIDEO OPTIONS: the preset and pacing first, then the frame, then the
   // effects that have a Classic and an Enhanced look.
@@ -90,6 +92,8 @@ export const OPTIONS = [
   { key: "performancePreset", page: "video", label: "QUALITY PRESET", kind: "choice", apply: "live", note: () => gpuNote(pageGpu()),
     choices: [["custom", "CUSTOM"], ...Object.entries(PERFORMANCE_PRESETS).map(([k, preset]) => [k, upper(preset.label).replace(/\s*\(.*\)$/, "")])] },
   { key: "frameLimit", page: "video", label: "FRAME LIMIT", kind: "choice", apply: "live", choices: FPS("DISPLAY") },
+  { key: "autoFrameLimit", page: "video", label: "AUTO FRAME LIMIT", kind: "toggle", apply: "live",
+    note: "ANDROID LOCAL BATTLES. CAPS DRAWING AT 30 FPS WHEN THE SIMULATION FALLS BEHIND." },
   { key: "dynamicResolution", page: "video", label: "ADAPTIVE RESOLUTION", kind: "choice", apply: "live", choices: FPS("OFF") },
   { key: "renderScale", page: "video", label: "RENDER SCALE", kind: "slider", apply: "live", url: "scale", min: RENDER_SCALE_MIN, max: 2, step: 0.05,
     format: (v) => `${Number(v).toFixed(2)}X`, note: (settings) => scaleNote(settings.get("renderScale")) },
@@ -100,7 +104,7 @@ export const OPTIONS = [
   { key: "antialiasing", page: "video", label: "ANTIALIASING", labelKey: "ifs.videopt.multisample", kind: "choice", apply: "live",
     choices: Object.keys(ANTIALIASING).map((k) => [k, k === "off" ? "OFF" : k === "fxaa" ? "FXAA" : k === "fxaa-fast" ? "FXAA (FAST)" : `${upper(k)} MSAA`]) },
   { key: "shadows", page: "video", label: "SHADOW QUALITY", labelKey: "ifs.videopt.shadows", kind: "choice", apply: "live", url: "shadows",
-    choices: Object.keys(SHADOW_PRESETS).map((k) => [k, upper(k)]) },
+    choices: Object.keys(SHADOW_PRESETS).map((k) => [k, k === "veryLow" ? "VERY LOW" : upper(k)]) },
   { key: "anisotropy", page: "video", label: "TEXTURE FILTERING", kind: "choice", apply: "live",
     choices: [1, 2, 4, 8, 16].map((n) => [n, n === 1 ? "TRILINEAR" : `${n}X ANISOTROPIC`]) },
   { key: "textureCompression", page: "video", label: "COMPRESSED TEXTURES", kind: "toggle", apply: "map" },
@@ -109,6 +113,14 @@ export const OPTIONS = [
   { key: "viewDistance", page: "video", label: "VIEW DISTANCE", labelKey: "ifs.videopt.viewdistance", kind: "choice", apply: "live",
     choices: Object.entries(VIEW_DISTANCES).map(([k, v]) => [k, upper(v.label)]) },
   { key: "farTerrain", page: "video", label: "FAR TERRAIN", kind: "choice", apply: "live", choices: [["full", "FULL"], ["reduced", "REDUCED"]] },
+  { key: "foliageDetail", page: "video", label: "FOLIAGE", kind: "choice", apply: "live",
+    choices: Object.entries(FOLIAGE_QUALITIES).map(([k, v]) => [k, upper(v.label)]) },
+  { key: "particleDetail", page: "video", label: "PARTICLE EFFECTS", kind: "choice", apply: "live",
+    choices: Object.entries(PARTICLE_QUALITIES).map(([k, v]) => [k, upper(v.label)]) },
+  { key: "atmosphereEffects", page: "video", label: "HAZE AND SNOW", kind: "choice", apply: "live",
+    choices: Object.entries(ATMOSPHERE_QUALITIES).map(([k, v]) => [k, upper(v.label)]) },
+  { key: "debrisEffects", page: "video", label: "DEBRIS", kind: "toggle", apply: "live" },
+  { key: "dynamicLights", page: "video", label: "DYNAMIC LIGHTS", kind: "toggle", apply: "live" },
   { key: "bumpMapping", page: "video", label: "BUMPMAPPING", labelKey: "ifs.videopt.bumpmapping", kind: "toggle", apply: "live" },
   { key: "softFocus", page: "video", label: "SOFT FOCUS", kind: "toggle", apply: "live" },
   { key: "bloom", page: "video", label: "BLOOM AND GLOW", kind: "toggle", apply: "live" },
@@ -117,9 +129,9 @@ export const OPTIONS = [
   { key: "lampLighting", page: "video", label: "LAMP LIGHT ON CHARACTERS", kind: "toggle", apply: "live" },
   { key: "terrainDetail", page: "video", label: "TERRAIN", kind: "choice", apply: "live", choices: ORIGINAL },
   { key: "treeDetail", page: "video", label: "TREES", kind: "choice", apply: "live", choices: ORIGINAL },
-  { key: "environmentEffects", page: "video", label: "WATER AND STEAM", kind: "choice", apply: "live", choices: CLASSIC },
+  { key: "environmentEffects", page: "video", label: "WATER AND STEAM", kind: "choice", apply: "live", choices: OFF_CLASSIC },
   { key: "oceanEffects", page: "video", label: "OCEAN AND SKY", kind: "choice", apply: "live", choices: CLASSIC },
-  { key: "rainEffects", page: "video", label: "RAIN", kind: "choice", apply: "live", choices: CLASSIC },
+  { key: "rainEffects", page: "video", label: "RAIN", kind: "choice", apply: "live", choices: OFF_CLASSIC },
   { key: "boltEffects", page: "video", label: "BLASTER BOLTS", kind: "choice", apply: "live", choices: CLASSIC },
   { key: "arcCasterEffects", page: "video", label: "BOLT CASTER", kind: "choice", apply: "live", choices: CLASSIC },
   { key: "sniperEffects", page: "video", label: "SNIPER SHOTS", kind: "choice", apply: "live", choices: CLASSIC },
@@ -149,7 +161,9 @@ export const OPTIONS = [
   // sensitivity moves in tenths, each about 1.4% on the turn rate
   // (Settings.mouseScale), fine enough to tune for online play.
   { key: "mouseSensitivity", page: "controls", label: "MOUSE SENSITIVITY", labelKey: "ifs.GameOpt.pc_mousesens", kind: "slider", apply: "live", url: "sens",
-    min: 0.5, max: 10, step: 0.1, format: (v) => Number(v).toFixed(1) },
+    min: 0.5, max: 15, step: 0.1, format: (v) => Number(v).toFixed(1) },
+  { key: "vehicleSensitivity", page: "controls", label: "VEHICLE SENSITIVITY", kind: "slider", apply: "live",
+    min: 0.2, max: 2.5, step: 0.05, format: percent },
   { key: "invertMouse", page: "controls", label: "INVERT Y AXIS", labelKey: "ifs.gameopt.pc_invert", kind: "toggle", apply: "live", url: "invert", labels: ["NO", "YES"], labelKeys: ["common.no", "common.yes"] },
 ];
 

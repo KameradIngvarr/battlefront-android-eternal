@@ -71,7 +71,11 @@ export function createMultiplayerRoster(game, armySize = MAX_TEAM_SIZE) {
     // scaling), not ClassicSpawning's 200-character allocation ceiling.
     const capacity = armySize ?? Math.min(MAX_TEAM_SIZE, Math.max(1, team.unitCount));
     while (team.characters.length > capacity) {
-      const character = team.characters.pop();
+      let removeIndex = -1;
+      for (let i = team.characters.length - 1; i >= 0; i--) {
+        if (!team.characters[i].hero) { removeIndex = i; break; }
+      }
+      const character = removeIndex >= 0 ? team.characters.splice(removeIndex, 1)[0] : team.characters.pop();
       retire(character);
       character.networkDormant = true;
       character.human = true;
@@ -89,7 +93,8 @@ export function createMultiplayerRoster(game, armySize = MAX_TEAM_SIZE) {
     spawning.padQuotas(team);
   }
   const available = team => spawning.teams[team].characters
-    .filter(c => !c.human).sort((a,b) => Number(!!a.unit?.alive) - Number(!!b.unit?.alive))[0];
+    .filter(c => !c.human)
+    .sort((a, b) => Number(!!a.hero) - Number(!!b.hero) || Number(!!a.unit?.alive) - Number(!!b.unit?.alive))[0];
   return {
     reserve(team, id, name) {
       const character = available(team);

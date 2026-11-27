@@ -8,7 +8,7 @@ import { updateWeaponLock, hasMissileLock, vehicleMissileDefinition, seatLockTar
 import { waterDamageRule, waterDamageStep } from './vehicle-water.js';
 import * as THREE from "three";
 import { descendantMuzzles, vehicleMuzzleTips, bindMountedRound } from "./muzzles.js";
-import { makeHit } from "./collision.js";
+import { makeHit, triOutsideSphere } from "./collision.js";
 import { vehicleBatches, attachVehicleBatches } from "./vehicle-rig.js";
 import { modelPack } from "./models.js";
 import { emitSound } from "./audio/events.js";
@@ -404,7 +404,10 @@ export class Vehicle {
         const result = givePowerup(def, this);
         return result.health || result.ammo;
       } };
-    this.maxHealth = num(s.MaxHealth, 1000);
+    // Stock AT-ST variants omit MaxHealth. The generic 1000 fallback let
+    // two concussion grenades (560–600 each) destroy a fresh walker.
+    // Give those variants medium-walker durability, preserving explicit ODFs.
+    this.maxHealth = num(s.MaxHealth, /^imp_walk_atst(?:_|$)/i.test(name) ? 6000 : 1000);
     // Water damage (walkers only carry the keys): the class's interval and
     // amount, and the depth over its origin that hurts, its model's
     // bounding sphere's radius (src/vehicle-water.js).
@@ -450,7 +453,8 @@ export class Vehicle {
       }
       return geometryMuzzles.get(bone);
     };
-    this.seats = this.def.seats.map((seat, index) => ({ ...seat, weapons: seat.weapons.map(w => {
+    this.seats = this.def.seats.map((seat, index) => {
+      const weapons = seat.weapons.map(w => {
       w = { ...w, def: vehicleMissileDefinition(w.def) };
       const aimers = w.aimers.map(a => {
         const yawLimits = degrees(a.AimerYawLimits) || [-30 * DEG, 30 * DEG];
@@ -523,11 +527,14 @@ export class Vehicle {
         for (const node of nodes) muzzles.push({ fireNode: node, emitter: beamSource(vehicle, index, node, null) });
       }
       return { ...w, aimers, muzzles, state: new Weapon(w.def), barrel: 0, emitter: fire ? beamSource(vehicle, index, fire, null) : null };
-    }), lease: null, aimYaw: 0, pitch: 0, lookYaw: null, lookPitch: null,
+    });
+      const needsAimTarget = weapons.some(w => w.aimers.some(a => Boolean(a.bone)) || (!this.flying && hasMissileLock(w.def)));
+      return { ...seat, weapons, needsAimTarget, lease: null, aimYaw: 0, pitch: 0, lookYaw: null, lookPitch: null,
     // The point the seat's guns turn to (aimSeats) and how fast its aim
     // turns, for the rider's 9-pose.
     target: null, yawRate: 0, lastYaw: null,
-    emitter: beamSource(vehicle, index, null, null) }));
+    emitter: beamSource(vehicle, index, null, null) };
+    });
     this.seatIndex = 0;
     this.driver = null;
     // Whether the player looks from the seat's eye, and the camera his aim
@@ -640,6 +647,15 @@ export class Vehicle {
     this.aiTarget = new VehicleTarget(this); // its entry in the units registry
     this.root.visible = false;
     this.body.enabled = false;
+    // Host-local pose and collision-cache bookkeeping (not enumerable / not replay state).
+    Object.defineProperties(this, {
+      _sleepPosed: { value: false, enumerable: false, writable: true },
+      _initialSeatsPosed: { value: false, enumerable: false, writable: true },
+      probeCaches: { value: null, enumerable: false, writable: true },
+      _probeCacheCollision: { value: null, enumerable: false, writable: true },
+      springCaches: { value: null, enumerable: false, writable: true },
+      _springCacheCollision: { value: null, enumerable: false, writable: true },
+    });
     system.scene.add(this.root);
   }
 
@@ -843,6 +859,8 @@ export class Vehicle {
     this.driver = null;
     this.seatIndex = 0;
     this.sleeping = false;
+    this._sleepPosed = false;
+    this._initialSeatsPosed = false;
     this.lastAttacker = null;
     // A new hull: empty seats, each aimed down its heading, and a new life
     // for the registry entry (references to the old hull go stale).
@@ -1149,34 +1167,58 @@ export class Vehicle {
   pushWalls(oldYaw, q, terrain) {
     const c = this.system.collision;
     const own = this.walking ? this.ownStart.setFromAxisAngle(UP, this.previousYaw) : null;
-    for (let pass = 0; pass < 2; pass++) for (const probe of this.probes) {
-      this.point.copy(probe).applyQuaternion(q).add(this.position);
-      if (own) this.probeStart.copy(probe).applyQuaternion(own).add(this.previous);
-      for (const polygon of c.gather(this.point, this.probeRadius, true)) for (const tri of polygon.triangles) this.pushOut(tri, oldYaw, own && polygon.moving);
-      if (terrain) for (const tri of c.terrainNear(this.point, this.probeRadius)) this.pushOut(tri, oldYaw);
+    if (c.gatherCache && this._probeCacheCollision !== c) {
+      this._probeCacheCollision = c;
+      this.probeCaches = this.probes.map(() => c.gatherCache(0.75));
+    }
+    const probeCaches = this.probeCaches;
+    for (let pass = 0; pass < 2; pass++) {
+      let hitAny = false;
+      for (let pi = 0; pi < this.probes.length; pi++) {
+        const probe = this.probes[pi];
+        this.point.copy(probe).applyQuaternion(q).add(this.position);
+        if (own) this.probeStart.copy(probe).applyQuaternion(own).add(this.previous);
+        const polygons = c.gather(this.point, this.probeRadius, true, probeCaches ? probeCaches[pi] : null);
+        for (let i = 0; i < polygons.length; i++) {
+          const polygon = polygons[i], tris = polygon.triangles, hull = own && polygon.moving;
+          for (let j = 0; j < tris.length; j++) {
+            if (this.pushOut(tris[j], oldYaw, hull)) hitAny = true;
+          }
+        }
+        if (terrain) {
+          const near = c.terrainNear(this.point, this.probeRadius);
+          for (let i = 0; i < near.length; i++) {
+            if (this.pushOut(near[i], oldYaw)) hitAny = true;
+          }
+        }
+      }
+      if (!hitAny) break;
     }
   }
 
   pushOut(tri, oldYaw, hull = false) {
+    const r = this.probeRadius;
+    if (triOutsideSphere(tri, this.point, r * r)) return false;
     tri.getNormal(this.normal);
-    if (Math.abs(this.normal.y) > .65) return; // suspension handles floors
+    if (Math.abs(this.normal.y) > .65) return false; // suspension handles floors
     tri.closestPointToPoint(this.point, this.nearest);
     this.normal.subVectors(this.point, this.nearest);
     const distance = this.normal.length();
-    if (distance >= this.probeRadius || distance < 1e-6) return;
+    if (distance >= r || distance < 1e-6) return false;
     this.normal.divideScalar(distance);
-    let depth = this.probeRadius - distance + .002;
+    let depth = r - distance + .002;
     if (hull) {
       // How far this probe came toward the other hull this step.
       const came = -(this.normal.x * (this.point.x - this.probeStart.x) + this.normal.y * (this.point.y - this.probeStart.y) + this.normal.z * (this.point.z - this.probeStart.z));
       depth = Math.min(depth, Math.max(0, came));
-      if (!(depth > 0)) return;
+      if (!(depth > 0)) return false;
     }
     this.position.addScaledVector(this.normal, depth);
     this.point.addScaledVector(this.normal, depth);
     const into = this.velocity.dot(this.normal);
     if (into < 0) this.velocity.addScaledVector(this.normal, -into);
     if (depth > .15) this.yaw = oldYaw;
+    return true;
   }
 
   aimPlayerSeat(dt) {
@@ -1195,13 +1237,17 @@ export class Vehicle {
     const bot = this.crewed(0);
     if (this.seatIndex !== 0 && !bot) { this.yawRate *= Math.exp(-10 * dt); return; }
     const pilot = this.seats[0];
+    const aiBot = bot && !pilot.lease?.unit?.networkHuman;
+    const maxTurn = aiBot ? this.turnRate : Math.min(Math.max(this.turnRate * 0.65, Math.min(this.turnRate, 0.55)), 1.3);
+    const keyRate = aiBot ? this.turnRate : maxTurn * 0.85;
     const keys = THREE.MathUtils.clamp((input.turn || 0) + (keyboardSteers ? input.right || 0 : 0), -1, 1);
-    const delta = -keys * this.turnRate * dt;
+    const delta = -keys * keyRate * dt;
     pilot.aimYaw += delta;
-    if ((!bot || pilot.lease?.unit?.networkHuman) && this.lookYaw !== null) this.lookYaw += delta;
+    if (!aiBot && this.lookYaw !== null) this.lookYaw += delta;
     const error = angle(pilot.aimYaw - this.yaw);
-    const wanted = THREE.MathUtils.clamp(error * 5, -this.turnRate, this.turnRate);
-    this.yawRate += (wanted - this.yawRate) * (1 - Math.exp(-9 * dt));
+    const gain = aiBot ? 5 : 1.6 + 1.4 * Math.min(1, Math.abs(error) / 0.45);
+    const wanted = THREE.MathUtils.clamp(error * gain, -maxTurn, maxTurn);
+    this.yawRate += (wanted - this.yawRate) * (1 - Math.exp(-(aiBot ? 9 : 5.5) * dt));
     const step = this.yawRate * dt;
     this.yaw += Math.sign(step) === Math.sign(error) && Math.abs(step) > Math.abs(error) ? error : step;
     // A turret's arc turns with the hull under it.
@@ -1527,7 +1573,12 @@ export class Vehicle {
   // drawn pose is render's, on the page.
   aimTick(alpha, dt) {
     if (!this.alive) return;
-    if (dt > 0 && this.sleeping && !this.repulsor && !this.occupied && !this.pose && this.health >= this.maxHealth * .35) return;
+    const asleep = dt > 0 && this.sleeping && !this.occupied && this.health >= this.maxHealth * .35;
+    if (asleep) {
+      if (this.system.headless ? this._sleepPosed : !this.repulsor && !this.pose) return;
+    } else if (!this.sleeping || this.occupied) {
+      this._sleepPosed = false;
+    }
     this.placeRoot(alpha);
     this.walk(dt);
     if (this.aimedByPose) this.applyPose();
@@ -1539,10 +1590,15 @@ export class Vehicle {
     if (this.flying) poseGearAt(this, this.gear ?? 1);
     this.age += dt;
     if (dt > 0) this.aimSeats(dt);
-    this.poseSeat(this.seatIndex, dt);
-    for (let i = 0; i < this.seats.length; i++) if (i !== this.seatIndex && this.crewed(i)) this.poseSeat(i, dt);
-    this.recoilBarrels();
+    if (!this._initialSeatsPosed) {
+      this._initialSeatsPosed = true;
+      for (let i = 0; i < this.seats.length; i++) this.poseSeat(i, dt);
+    } else {
+      for (let i = 0; i < this.seats.length; i++) if (this.held(i)) this.poseSeat(i, dt);
+    }
+    if (!this.system.headless) this.recoilBarrels();
     this.root.updateMatrixWorld(true);
+    if (asleep && this.system.headless) this._sleepPosed = true;
   }
 
   // The drawn pose (the page's; also the simulation host's after aimTick):
@@ -1599,6 +1655,10 @@ export class Vehicle {
       seat.lastYaw = seat.aimYaw;
       const player = Boolean(this.driver) && i === this.seatIndex;
       if (!player && !this.crewed(i)) continue;
+      if (!player && !seat.lease?.unit?.networkHuman && !seat.needsAimTarget) {
+        seat.target = null;
+        continue;
+      }
       const origin = this.seatEye(i, this.from), direction = this.direction;
       if (player) {
         this.seatForward(i, direction);
@@ -1913,8 +1973,9 @@ export class Vehicles {
   // onFired(vehicle, seat, shot, owner, muzzle, direction),
   // onDamaged(vehicle, amount, attacker). units: the registry (src/registry.js)
   // to enter every hull in as a target (or call attachUnits later).
-  constructor({ scene, data, buffer, indexBuffer, animationBuffer = new ArrayBuffer(0), collision, water, audio, maxFlyHeight = 200, texture, caster, uncaster, camera, ordnance, effects, posts, inDeathRegion, onDestroyed, units = null, onBoard = null, onUnboard = null, onFired = null, onDamaged = null, flightEnvironment = {} }) {
-    Object.assign(this, { scene, data, collision, water, audio, maxFlyHeight, camera, caster, uncaster, ordnance, effects, posts, inDeathRegion, onDestroyed, onBoard, onUnboard, onFired, onDamaged });
+  constructor({ scene, data, buffer, indexBuffer, animationBuffer = new ArrayBuffer(0), collision, water, audio, maxFlyHeight = 200, texture, caster, uncaster, camera, ordnance, effects, posts, inDeathRegion, onDestroyed, units = null, onBoard = null, onUnboard = null, onFired = null, onDamaged = null, flightEnvironment = {}, headless = false, stride = 1, groundStep = null }) {
+    Object.assign(this, { scene, data, collision, water, audio, maxFlyHeight, camera, caster, uncaster, ordnance, effects, posts, inDeathRegion, onDestroyed, onBoard, onUnboard, onFired, onDamaged, headless });
+    this.groundStep = groundStep ?? (stride >= 2 ? 1 / 60 : FIXED_STEP);
     const mapBounds = collision.bvh?.getBoundingBox(new THREE.Box3());
     if (mapBounds && collision.terrain) mapBounds.union(collision.terrain.getBoundingBox(new THREE.Box3()));
     this.flightEnvironment = { ceiling: maxFlyHeight, ...(mapBounds && !mapBounds.isEmpty() ? { bounds: { min: [mapBounds.min.x, -300, mapBounds.min.z], max: [mapBounds.max.x, maxFlyHeight, mapBounds.max.z] } } : {}), ...flightEnvironment };
@@ -2051,21 +2112,26 @@ export class Vehicles {
       for (const v of this.vehicles) if (v.alive && v.flying) { v.captureTick(); v.tick(1/60, v.crewed(0) ? v.seats[0].lease.input : v === driven ? { ...input, ...this.flightEdges } : idle); }
       this.flightEdges = {}; this.flightAcc -= 1/60;
     }
+    const groundStep = this.groundStep;
     this.acc += dt;
-    while (this.acc + 1e-9 >= FIXED_STEP) {
-      for (const v of this.vehicles) if (v.alive && !v.flying) v.tick(FIXED_STEP, v.crewed(0) ? v.seats[0].lease.input : v === driven ? input : idle);
-      this.acc -= FIXED_STEP;
+    while (this.acc + 1e-9 >= groundStep) {
+      for (const v of this.vehicles) if (v.alive && !v.flying) v.tick(groundStep, v.crewed(0) ? v.seats[0].lease.input : v === driven ? input : idle);
+      this.acc -= groundStep;
     }
     for (const v of this.vehicles) if (!v.alive && v.dying > 0) v.dyingTick(dt);
-    this.tickAlpha = Math.max(0, this.acc / FIXED_STEP);
+    this.tickAlpha = Math.max(0, this.acc / groundStep);
     // The tick's pose in both hosts; the drawn one only where something
     // is drawn (a world worker leaves it to the page showing it).
     for (const v of this.vehicles) v.aimTick(v.flying ? 1 : this.tickAlpha, dt);
-    if (this.cosmetic !== false) for (const v of this.vehicles) v.render(v.flying ? 1 : this.tickAlpha, dt);
+    // aimTick already places every vehicle at its authoritative tick pose;
+    // headless simulation skips visual leg-feel/walk-pose/bobbing render passes.
+    if (!this.headless && this.cosmetic !== false) {
+      for (const v of this.vehicles) v.render(v.flying ? 1 : this.tickAlpha, dt);
+    }
     this.presented = false;
     this.fireCrews(dt);
     this.updateTethers();
-    if (this.cosmetic !== false) this.drawTethers(false);
+    if (!this.headless && this.cosmetic !== false) this.drawTethers(false);
     this.syncCrews();
   }
 
@@ -2578,8 +2644,32 @@ export class VehicleDriver {
     this.riderLean = 0;
     this.lease = null; // the player's seat lease while he sits
     this.hiddenHull = null; // the hull left out of his first-person view
+    this.zoomed = false;
+    this.zoomVehicle = null;
+    this.zoomSeat = -1;
   }
   get active() { return Boolean(this.vehicle); }
+  syncZoom() {
+    const v = this.vehicle;
+    if (!v || (v.flying && v.seatIndex === 0)) {
+      this.zoomed = false;
+      this.zoomVehicle = v || null;
+      this.zoomSeat = v ? v.seatIndex : -1;
+      return;
+    }
+    if (this.zoomVehicle !== v || this.zoomSeat !== v.seatIndex) {
+      this.zoomed = false;
+      this.zoomVehicle = v;
+      this.zoomSeat = v.seatIndex;
+    }
+  }
+  toggleZoom() {
+    const v = this.vehicle;
+    if (!v || (v.flying && v.seatIndex === 0)) { this.zoomed = false; return false; }
+    this.syncZoom();
+    this.zoomed = !this.zoomed;
+    return this.zoomed;
+  }
   // Mouse counts on his seat (src/boarding.js seatLook): a craft's stick at
   // the controls, else the seat's aim, held inside its limits.
   look(dx, dy, sensitivity, invert) {
@@ -2645,6 +2735,9 @@ export class VehicleDriver {
     this.takeSeat(v, index);
     this.combat.mounted = true;
     this.combat.zoomed = false;
+    this.zoomed = false;
+    this.zoomVehicle = v;
+    this.zoomSeat = index;
     this.combat.gunUnderwater = false;
     this.soldier.air = null;
     this.soldier.velocity.set(0, 0, 0);
@@ -2694,7 +2787,8 @@ export class VehicleDriver {
     // does whenever it is less than 80 m from where it should be.
     if (controls.take('nextPrimary') && v.seats.length > 1) this.nextSeat(v);
     if (controls.take('previousPrimary') && v.seats.length > 1) this.nextSeat(v, -1);
-    controls.take('nextSecondary'); controls.take('zoom');
+    controls.take('nextSecondary');
+    if (controls.take('zoom')) this.toggleZoom();
     v.fire(dt, controls);
     this.sync();
   }
@@ -2710,6 +2804,8 @@ export class VehicleDriver {
     const to = switchSeat(v.system, v, lease, v.seatIndex, direction);
     if (to < 0) return;
     v.seatIndex = to;
+    this.zoomed = false;
+    this.zoomSeat = to;
     v.setSeatPolicy(to, true);
   }
   // E: out (src/boarding.js mayLeave), at a clear spot beside the hull. In
@@ -2756,6 +2852,7 @@ export class VehicleDriver {
     unseatBody(unit);
     if (fall) dropBody(unit, fall, v.shieldsRiders() ? null : v.body);
     this.lease = null; this.riderLean = 0;
+    this.zoomed = false; this.zoomVehicle = null; this.zoomSeat = -1;
     this.presentation?.reset(); this.onRelease?.();
     this.speedEffect = 0;
     this.combat.mounted = false;
@@ -2773,6 +2870,7 @@ export class VehicleDriver {
   }
   updateCamera(dt, firstPerson) {
     const v = this.vehicle;
+    this.syncZoom();
     const view = this.cameraView ||= new VehicleCamera(this.camera, this.collision);
     view.cameraSet = this.cameraSet;
     view.previewDirection = this.previewVehicle === v && this.previewSeat === v.seatIndex
@@ -2780,7 +2878,7 @@ export class VehicleDriver {
     // On an exposed seat (a rider shows) his eyes are his posed body's head,
     // which presentRider has just placed; enclosed, the seat's EyePointOffset.
     view.eyeNode = v.seats[v.seatIndex].view.rider && this.actor?.root.visible ? this.actor.byName?.bone_head || null : null;
-    view.update(v, dt, firstPerson);
+    view.update(v, dt, firstPerson, this.zoomed ? 2 : 1);
     this.cameraSet = view.cameraSet;
     this.speedEffect = view.speedEffect;
     this.hideHull(firstPerson && view.enclosed ? v : null);
@@ -2813,12 +2911,12 @@ export class VehicleCamera {
     this.cameraSet = false; this.speedEffect = 0; this.reach = 1; this.fov = 0;
     this.mode = 'seat'; this.eyeNode = null; this.enclosed = false;
     this.frame = new THREE.Matrix4(); this.inverseFrame = new THREE.Matrix4(); this.want = new THREE.Quaternion(); this.inverse = new THREE.Quaternion();
-    this.origin = new THREE.Vector3(); this.pivot = new THREE.Vector3(); this.target = new THREE.Vector3(); this.rest = new THREE.Vector3();
+    this.origin = new THREE.Vector3(); this.pivot = new THREE.Vector3(); this.pivotPos = new THREE.Vector3(); this.target = new THREE.Vector3(); this.rest = new THREE.Vector3();
     this.boom = new THREE.Vector3(); this.local = new THREE.Vector3(); this.dir = new THREE.Vector3(); this.lookAt = new THREE.Vector3();
     this.right = new THREE.Vector3(); this.up = new THREE.Vector3(); this.axis = new THREE.Vector3(); this.q = new THREE.Quaternion();
     this.euler = new THREE.Euler(0, 0, 0, 'YXZ'); this.hit = makeHit();
   }
-  update(v, dt, firstPerson) {
+  update(v, dt, firstPerson, zoom = 1) {
     if (!v) return;
     if (v.flying && v.seatIndex === 0) return updateFlightCamera(this, v, dt, firstPerson);
     const mode = v.seatIndex === 0 && !v.walking ? 'chase' : 'seat';
@@ -2838,7 +2936,8 @@ export class VehicleCamera {
     // The view widens with speed (speedFov at MaxSpeed, and on
     // past it on a boost), in the chase and the cockpit alike.
     const widen = spec ? spec.speedFov * THREE.MathUtils.clamp((v.flying ? Math.abs(v.airspeed) : speed) / Math.max(1, v.speed), 0, 1.5) : 0;
-    const fov = spec ? ((firstPerson ? spec.firstFov : spec.fov) + widen) * DEG : firstPerson ? view.firstFov : view.thirdFov;
+    const baseFov = spec ? ((firstPerson ? spec.firstFov : spec.fov) + widen) * DEG : firstPerson ? view.firstFov : view.thirdFov;
+    const fov = zoom > 1 ? 2 * Math.atan(Math.tan(baseFov / 2) / zoom) : baseFov;
     this.fov = fresh ? fov : this.fov + (fov - this.fov) * (1 - Math.exp(-FOV_RATE * dt));
     const vertical = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(this.fov / 2) / (cam.aspect || 1)));
     if (cam.fov !== vertical) { cam.fov = vertical; cam.updateProjectionMatrix(); }
@@ -2882,6 +2981,31 @@ export class VehicleCamera {
     const roll = presented ? v.root.rotation.z : v.roll;
     this.pivot.copy(v.center).applyAxisAngle(UP, yaw).add(presented ? v.visual : v.position);
     const back = Math.max(spec.minBack, spec.back * v.size.z), up = Math.max(spec.minUp, spec.up * v.size.y);
+    // Player-driven ground vehicles orbit directly around the smoothed hull
+    // pivot along the player's aim so the reticle stays centered in 360° and
+    // strafing or hull turn inertia never drags the crosshair off-screen.
+    if (v.driver && !v.flying) {
+      const snap = fresh || this.pivotPos.distanceTo(this.pivot) > CHASE_SNAP;
+      if (snap) this.pivotPos.copy(this.pivot);
+      else this.pivotPos.lerp(this.pivot, 1 - Math.exp(-spec.lag * dt));
+      if (this.previewDirection) this.dir.copy(this.previewDirection).normalize();
+      else v.seatForward(0, this.dir);
+      this.up.copy(UP);
+      const bankRoll = (roll - (v.spin || 0)) * (spec.roll * 0.35);
+      if (bankRoll) this.up.applyAxisAngle(this.dir, bankRoll);
+      lookBasis(this.axis.copy(this.dir).negate(), this.up, this.want);
+      this.want.multiply(this.q.setFromAxisAngle(RIGHT, -spec.tilt * DEG));
+      cam.quaternion.copy(this.want);
+      this.origin.copy(this.pivotPos).addScaledVector(UP, up * 0.55);
+      this.rest.set(0, up * 0.45, back).applyQuaternion(cam.quaternion).add(this.origin);
+      this.boom.subVectors(this.rest, this.origin);
+      const reach = this.clearance(v, cam.quaternion);
+      if (snap || reach < this.reach) this.reach = reach;
+      else this.reach += (reach - this.reach) * (1 - Math.exp(-RETURN_RATE * dt));
+      cam.position.copy(this.origin).addScaledVector(this.boom, this.reach);
+      this.lookAt.copy(this.origin).addScaledVector(this.dir, Math.max(12, back));
+      return;
+    }
     // Where it rests: behind the heading (half the nose's pitch) and above.
     const pitch = tilt * .5;
     this.dir.set(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
@@ -2924,7 +3048,17 @@ export class VehicleCamera {
   }
 
   seatChase(v, i, view, cam, dt, fresh) {
-    v.seatFrame(i, this.frame, !this.simulation);
+    const walkerOrbit = i === 0 && !v.flying && Boolean(v.driver);
+    if (walkerOrbit) {
+      const base = !this.simulation ? v.visual : v.position;
+      const snapBase = fresh || this.pivotPos.distanceTo(base) > CAMERA_SNAP;
+      if (snapBase) this.pivotPos.copy(base);
+      else this.pivotPos.lerp(base, 1 - Math.exp(-Math.max(12, view.moveTension[2]) * dt));
+      const aimYaw = this.previewDirection ? Math.atan2(this.previewDirection.x, this.previewDirection.z) : v.seats[0].aimYaw;
+      this.frame.compose(this.pivotPos, this.q.setFromAxisAngle(UP, aimYaw), UNIT_SCALE);
+    } else {
+      v.seatFrame(i, this.frame, !this.simulation);
+    }
     v.cameraTurn(i, this.frame, this.want);
     if (this.previewDirection) {
       lookBasis(this.dir.copy(this.previewDirection).negate(), this.up.setFromMatrixColumn(this.frame, 1), this.want);
@@ -2945,7 +3079,7 @@ export class VehicleCamera {
     if (snap || reach < this.reach) this.reach = reach;
     else this.reach += (reach - this.reach) * (1 - Math.exp(-RETURN_RATE * dt));
     this.target.copy(this.origin).addScaledVector(this.boom, this.reach);
-    if (snap) cam.position.copy(this.target);
+    if (snap || walkerOrbit) cam.position.copy(this.target);
     else {
       // Each camera axis eases separately, at its section's MoveTension.
       easeAxes(cam, this.target, view.moveTension, dt);

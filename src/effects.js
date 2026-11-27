@@ -222,8 +222,11 @@ const scratch = {
 export class Effects {
   // library: effect name -> emitter definitions. texture(name) gives a
   // texture; model(name) gives a function making a mesh of that model.
-  constructor(scene, library, { texture, model, gpu = true }) {
+  // quality() returns { scale, distance } in 0..1; nearEnd() the near scene far.
+  constructor(scene, library, { texture, model, gpu = true, quality = null, nearEnd = null }) {
     this.scene = scene;
+    this.quality = quality;
+    this.nearEnd = nearEnd;
     // LightningBolt blocks are drawn by lightning.js, not as particles.
     this.library = {};
     this.lightning = {}; // effect name -> its LightningBolt settings
@@ -279,15 +282,20 @@ export class Effects {
     return effect;
   }
 
-  update(dt) {
+  update(dt, camera = null) {
     this.renderer.begin();
     this.gpu?.begin();
     for (const pool of this.meshes.values()) pool.used = 0;
+    const q = this.quality?.();
+    const scale = q ? q.scale : 1;
+    const distScale = q ? q.distance : 1;
+    const nearEnd = this.nearEnd?.();
+    const maxDistSq = camera && distScale < 1 && nearEnd > 0 ? (nearEnd * distScale) ** 2 : Infinity;
     // In place: a filtered copy of every list, every frame, was garbage.
     let kept = 0;
     for (let i = 0; i < this.effects.length; i++) {
       const effect = this.effects[i];
-      this.step(effect, dt);
+      this.step(effect, dt, camera, scale, maxDistSq);
       if (!effect.done) this.effects[kept++] = effect;
     }
     this.effects.length = kept;
@@ -306,7 +314,7 @@ export class Effects {
     return texture;
   }
 
-  step(effect, dt) {
+  step(effect, dt, camera = null, scale = 1, maxDistSq = Infinity) {
     if (effect.killed) {
       for (const em of effect.emitters) for (const p of em.particles) p.child?.kill();
       effect.done = true;
@@ -315,15 +323,23 @@ export class Effects {
     const from = effect.time;
     effect.time += dt;
     const gpuSlot = this.gpu?.register(effect) ?? -1;
+    const farCulled = maxDistSq < Infinity && camera && effect.position.distanceToSquared(camera.position) > maxDistSq;
     let alive = false;
     for (const em of effect.emitters) {
       // Bursts due this frame, placed along the path the emitter moved.
       while (!effect.stopped && em.emitting && effect.time - em.delay >= em.nextBurst) {
         const at = em.delay + em.nextBurst;
         const share = dt > 0 ? THREE.MathUtils.clamp((at - from) / dt, 0, 1) : 1;
-        const count = Math.min(Math.round(rand(em.def.burstCount)), MAX_BURST);
-        for (let i = 0; i < count && em.emitting; i++) this.spawn(effect, em, at, em.def.registerStep ? share : 1);
-        em.nextBurst += Math.max(rand(em.def.burstDelay), 1e-3);
+        const rawCount = Math.min(Math.round(rand(em.def.burstCount)), MAX_BURST);
+        const count = scale < 1 && rawCount > 1 ? Math.max(1, Math.round(rawCount * scale)) : rawCount;
+        if (!farCulled) {
+          for (let i = 0; i < count && em.emitting; i++) this.spawn(effect, em, at, em.def.registerStep ? share : 1);
+          if (em.limit >= 0 && rawCount > count) em.emitted += rawCount - count;
+        } else if (em.limit >= 0) {
+          em.emitted += rawCount;
+        }
+        const delayScale = scale < 1 && em.limit < 0 && rawCount === 1 ? 1 / Math.max(scale, 0.1) : 1;
+        em.nextBurst += Math.max(rand(em.def.burstDelay) * delayScale, 1e-3);
         if (count <= 0 && em.limit < 0 && em.def.burstDelay[1] <= 0) break;
       }
       const definition = this.gpu?.definitions.get(em.def);

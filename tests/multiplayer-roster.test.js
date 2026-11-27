@@ -8,14 +8,15 @@ import { createMultiplayerRoster } from '../src/runtime/multiplayer-roster.js';
 import { captureRosterSummaries, applyWorldSummary } from '../src/runtime/network-entity-summary.js';
 import { scoreboardPort } from '../src/scoreboard/port.js';
 
-function fixture(unitScale = 1) {
+function fixture(unitScale = 1, { heroes = false } = {}) {
   const spawning = new ClassicSpawning({
     calls: [1, 2].flatMap(team => [
       { name: 'SetUnitCount', args: [team, team === 1 ? 25 : 22] },
       ...['soldier', 'assault', 'pilot', 'sniper', 'special'].map((name, i) =>
         ({ name: 'AddUnitClass', args: [team, `${team}_${name}`, [11, 3, 4, 4, 3][i]] })),
+      ...(heroes ? [{ name: 'SetHeroClass', args: [team, `${team}_hero`] }] : []),
     ]),
-    unitScale, random: new ClassicRandom(1), humans: [{ team: 1 }],
+    unitScale, heroes, random: new ClassicRandom(1), humans: [{ team: 1 }],
     makeCharacter: (slot, team, human) => new Character(slot, team, human),
   });
   const human = spawning.characters.find(c => c.human);
@@ -62,6 +63,53 @@ test('local missions cannot exceed 32 army slots and online requests above 32 ar
   const roster = createMultiplayerRoster(game, null);
   assert.deepEqual(roster.counts().map(t => t.total), [32, 32]);
   for (const size of [33, 64, 200]) assert.throws(() => createMultiplayerRoster(fixture().game, size), /invalid army size/);
+});
+
+test('heroes enabled never spawns hero clones in local, grown, or shrunk rosters, nor across joins/switches/leaves', () => {
+  const heroesOn = (spawning, team) => spawning.teams[team].characters.filter(c => c.hero);
+  const heroClassOn = (spawning, team) => spawning.teams[team].characters.filter(c => c.className === `${team}_hero`);
+
+  // Local battles (armySize: null) at every battle size scale:
+  for (const scale of [1, .75, .5]) {
+    const { game, spawning } = fixture(scale, { heroes: true });
+    const roster = createMultiplayerRoster(game, null);
+    assert.equal(heroesOn(spawning, 1).length, 1, `local scale ${scale}: team 1 has exactly 1 hero`);
+    assert.equal(heroesOn(spawning, 2).length, 1, `local scale ${scale}: team 2 has exactly 1 hero`);
+    assert.equal(heroClassOn(spawning, 1).length, 1);
+    assert.equal(heroClassOn(spawning, 2).length, 1);
+    const human = roster.reserve(1, 'local', 'Player');
+    assert.equal(human.hero, false);
+    assert.equal(heroesOn(spawning, 1).length, 1, 'reserving local human preserves team 1 hero');
+    assert.ok(roster.switchTeam(human, 2));
+    assert.equal(heroesOn(spawning, 1).length, 1, 'switching away preserves team 1 hero with no clone');
+    assert.equal(heroesOn(spawning, 2).length, 1, 'switching in preserves team 2 hero with no clone');
+    roster.release(human);
+    assert.equal(heroesOn(spawning, 1).length, 1);
+    assert.equal(heroesOn(spawning, 2).length, 1);
+  }
+
+  // Dedicated server growing teams from 25/22 up to 32:
+  {
+    const { game, spawning } = fixture(1, { heroes: true });
+    const roster = createMultiplayerRoster(game, 32);
+    assert.equal(heroesOn(spawning, 1).length, 1, 'grown team 1 has exactly 1 hero');
+    assert.equal(heroesOn(spawning, 2).length, 1, 'grown team 2 has exactly 1 hero');
+    assert.equal(heroClassOn(spawning, 1).length, 1);
+    assert.equal(heroClassOn(spawning, 2).length, 1);
+    const players = [];
+    for (let i = 0; i < 6; i++) players.push(roster.reserve(1, `p${i}`, `P${i}`));
+    assert.equal(heroesOn(spawning, 1).length, 1, 'multiple joins do not displace hero');
+    for (const p of players) roster.release(p);
+    assert.equal(heroesOn(spawning, 1).length, 1, 'multiple leaves do not duplicate hero');
+  }
+
+  // Shrinking roster (armySize smaller than mission unitCount):
+  {
+    const { game, spawning } = fixture(1, { heroes: true });
+    createMultiplayerRoster(game, 10);
+    assert.equal(heroesOn(spawning, 1).length, 1, 'shrunk team 1 preserves its hero');
+    assert.equal(heroesOn(spawning, 2).length, 1, 'shrunk team 2 preserves its hero');
+  }
 });
 
 test('with AI off, a slot a player left is taken again with fresh scores, so the roster never grows past who has been on at once', () => {

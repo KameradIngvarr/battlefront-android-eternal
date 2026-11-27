@@ -71,10 +71,21 @@ function shown(object, scene) {
 
 const at = new THREE.Vector3();
 const eye = new THREE.Vector3();
+let pointLightsEnabled = true;
+
+export function setPointLightsEnabled(enabled) {
+  pointLightsEnabled = Boolean(enabled);
+  if (!pointLightsEnabled) pointLighting.drawLightCount.value = 0;
+}
 
 // The scene's lights that are on and can reach what the camera draws.
 export function packPointLights(scene, camera) {
   const pack = packOf(scene, camera), slots = pack.lights;
+  if (!pointLightsEnabled) {
+    pack.count = 0;
+    pointLighting.drawLightCount.value = 0;
+    return pack;
+  }
   let count = 0;
   const lights = lightsOf(scene);
   if (lights.length) eye.setFromMatrixPosition(camera.matrixWorld);

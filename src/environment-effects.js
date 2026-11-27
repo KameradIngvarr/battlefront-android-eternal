@@ -81,11 +81,20 @@ export class EnvironmentEffects {
   }
   update(dt,camera,actors=[]) {
     dt=Math.min(Math.max(dt,0),.1);this.time+=dt;
-    const mode=this.settings.get('environmentEffects')==='classic'?'classic':'enhanced';
+    const raw=this.settings.get('environmentEffects');
+    const mode=raw==='off'?'off':raw==='classic'?'classic':'enhanced';
     if(mode!==this.mode){
-      // The stock effects that have no Enhanced form play on through the switch.
-      for(const i of this.instances){if(i.classic)continue;i.handle?.kill();i.handle=null;}
+      // The stock effects that have no Enhanced form play on through classic/enhanced switches,
+      // and everything stops when set to off.
+      for(const i of this.instances){if(mode!=='off'&&i.classic)continue;i.handle?.kill();i.handle=null;}
       this.classic.update(0);this.wakes.clear();this.mode=mode;this.water?.setEnabled(mode==='enhanced');
+    }
+    if(mode==='off'){
+      this.visibleVolumes.length=0;this.visibleFountains.length=0;
+      this.stats.activeSources=0;this.stats.volumes=0;this.stats.classicParticles=0;
+      this.volume?.update(this.time,this.visibleVolumes);this.spray?.update(this.time,this.visibleFountains);
+      this.jets?.update(this.time,this.visibleFountains);this.steam?.update(this.time,this.visibleVolumes);
+      return;
     }
     camera.updateMatrixWorld();this.matrix.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);this.frustum.setFromProjectionMatrix(this.matrix);
     this.wakes.update(dt,mode==='enhanced'?actors:[],this.relevant);

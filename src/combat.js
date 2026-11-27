@@ -128,6 +128,7 @@ const KICK_RATE = 10; // kick rate per round, x KickStrength
 const KICK_FADE = 20; // 1/s
 const KICK_OFFSET_FADE = 6; // 1/s
 const KICK_HOLD_DRAIN = 2; // 1/s
+const DEAD_TAKE_CONTROLS = ["firePrimary", "fireSecondary", "reload", "nextPrimary", "previousPrimary", "nextSecondary", "zoom"];
 
 const color01 = (rgba = [255, 255, 255, 255]) => {
   const a = (rgba[3] ?? 255) / 255;
@@ -200,6 +201,9 @@ export class PlayerCombat {
     this.pendingMuzzles = [];
     this.arsenal = prepareMelee(new Arsenal(def.weapons || [], { player }));
     this.seen = new Map(); // weapon -> { reloading, throwing } last frame
+    this._pressIds = [undefined, undefined];
+    this._pressLates = [undefined, undefined];
+    this._dummyTrigger = { held: false, pressed: false };
 
     // The weapons in the hand, one model each, with the muzzle flash at its
     // fire point pointing down the barrel.
@@ -467,15 +471,15 @@ export class PlayerCombat {
       for (const weapon of this.arsenal.weapons) weapon.clearLock?.();
       this.aim();
       this.updateHeld();
-      this.updateFlashes(dt);
+      if (this.effects && !this.effects.headless) this.updateFlashes(dt);
       return;
     }
     if (this.dead) {
       for (const weapon of this.arsenal.weapons) weapon.clearLock?.();
       this.deathTime += dt;
-      for (const name of ["firePrimary", "fireSecondary", "reload", "nextPrimary", "previousPrimary", "nextSecondary", "zoom"]) controls.take(name);
+      for (const name of DEAD_TAKE_CONTROLS) controls.take(name);
       if (this.deathTime >= RESPAWN_DELAY) this.onRespawn();
-      this.updateFlashes(dt);
+      if (this.effects && !this.effects.headless) this.updateFlashes(dt);
       return;
     }
     // Flying a remote droid, the soldier does nothing.
@@ -483,13 +487,19 @@ export class PlayerCombat {
       for (const weapon of this.arsenal.weapons) weapon.clearLock?.();
       this.aim();
       this.updateHeld();
-      this.updateFlashes(dt);
+      if (this.effects && !this.effects.headless) this.updateFlashes(dt);
       return;
     }
     // A press the page predicted (its trigger edge's id) draws its rounds'
     // spread from the press's seed, as the page's copies did.
-    const input = latePresses(seedPresses(readWeaponInput(controls), this.owner, [0, 1].map((channel) => networkShotFor(this.owner, channel)?.id)),
-      [0, 1].map((channel) => networkShotFor(this.owner, channel)?.late));
+    const s0 = networkShotFor(this.owner, 0), s1 = networkShotFor(this.owner, 1);
+    const pressIds = this._pressIds ??= [undefined, undefined];
+    const pressLates = this._pressLates ??= [undefined, undefined];
+    pressIds[0] = s0?.id;
+    pressIds[1] = s1?.id;
+    pressLates[0] = s0?.late;
+    pressLates[1] = s1?.late;
+    const input = latePresses(seedPresses(readWeaponInput(controls), this.owner, pressIds), pressLates);
     // A remote weapon whose droid is out: fire flies it again, reload blows
     // it up (AllowDestruct).
     for (const weapon of this.arsenal.weapons) {
@@ -515,17 +525,21 @@ export class PlayerCombat {
     const guard = this.arsenal.current(1);
     if (guard?.def.base === "shield") {
       if (input.secondary.pressed && !blocked) s.toggleShield?.();
-      input.secondary = { held: false, pressed: false };
+      const dummy = this._dummyTrigger ??= { held: false, pressed: false };
+      dummy.held = false;
+      dummy.pressed = false;
+      input.secondary = dummy;
     }
     this.aim();
     // A repair weapon's lock, the trigger held widening it.
-    const fixer = [this.arsenal.current(0), this.arsenal.current(1)].find((w) => w?.repair);
+    const w0 = this.arsenal.current(0), w1 = this.arsenal.current(1);
+    const fixer = w0?.repair ? w0 : w1?.repair ? w1 : undefined;
     const fixHeld = fixer && (fixer.channel === 0 ? input.primary.held : input.secondary.held);
     this.repairTarget = fixer && this.live ? this.live.lockOn(this.origin, this.aimDir, fixer.def, this.repairTarget, fixHeld, this.team) : null;
     this.repairLock = repairLockKey(this.live, this.repairTarget);
     if (this.repairTarget) this.animator.fire();
-    for (const channel of [0, 1]) {
-      const weapon = this.arsenal.current(channel);
+    for (let channel = 0; channel < 2; channel++) {
+      const weapon = channel === 0 ? w0 : w1;
       if (!weapon || !hasMissileLock(weapon.def)) continue;
       // The cone runs from the gun through the point under the reticle
       // (aim(): shotDir).
@@ -542,7 +556,11 @@ export class PlayerCombat {
     // by presentCharge). A throw plays shoot3 above 0.7 of a charge, shoot2
     // above 0.4, else shoot.
     for (const weapon of this.arsenal.weapons) {
-      const was = this.seen.get(weapon) || { reloading: false, throwing: false };
+      let was = this.seen.get(weapon);
+      if (!was) {
+        was = { reloading: false, throwing: false };
+        this.seen.set(weapon, was);
+      }
       if (weapon === primary) {
         if (weapon.reloading && !was.reloading) this.weaponAction("reload", weapon.bank, s.posture);
         if (!weapon.reloading && was.reloading) this.endWeaponAction("reload");
@@ -555,12 +573,13 @@ export class PlayerCombat {
         if (this.firstPerson) this.view?.play("prepareThrow", weapon);
         this.animator.fire();
       }
-      this.seen.set(weapon, { reloading: weapon.reloading, throwing: weapon.busy });
+      was.reloading = weapon.reloading;
+      was.throwing = weapon.busy;
     }
     for (const shot of shots) this.fire(shot);
     this.updateKick(dt);
     this.updateHeld();
-    this.updateFlashes(dt);
+    if (this.effects && !this.effects.headless) this.updateFlashes(dt);
   }
 
   // A charge on show, each frame the body is drawn (Unit.present for every
@@ -920,6 +939,7 @@ export class PlayerCombat {
   // barrel's timer): the five rounds of a blast cannon's salvo light the
   // muzzle once, not five lights deep.
   flash(weapon) {
+    if (!this.effects || this.effects.headless) return;
     const held = this.held.get(weapon.def.GeometryName);
     if (!held?.flash) return;
     const d = weapon.def;

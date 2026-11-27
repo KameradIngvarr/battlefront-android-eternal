@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { triOutsideSphere } from "./collision.js";
 import { classSetting } from "./vehicle-motion.js";
 
 // A hover hull on the ground, moved as the 2004 game moves one
@@ -219,6 +220,11 @@ function springContact(v, spring, compression, n, depth) {
 // halved and its other speeds and turn rates lose a tenth.
 export function hoverContacts(v) {
   const h = hoverClass(v.def), c = v.system.collision, water = v.system.water;
+  if (c.gatherCache && v._springCacheCollision !== c) {
+    v._springCacheCollision = c;
+    v.springCaches = h.springs.map(() => c.gatherCache(0.75));
+  }
+  const springCaches = v.springCaches;
   for (let i = 0; i < h.springs.length; i++) {
     const spring = h.springs[i], r = spring.radius;
     hullQuaternion(v, s.q);
@@ -235,24 +241,26 @@ export function hoverContacts(v) {
     }
     // The polygons near it, searched again from where each contact leaves
     // it (gather's list holds until its next call).
-    const polygons = c.gather(s.center, r, true);
+    const polygons = c.gather(s.center, r, true, springCaches ? springCaches[i] : null);
     s.used.clear();
     for (let pass = 0; pass < 3; pass++) {
-      let best = r, polygon = null;
+      let bestSq = r * r, polygon = null;
       for (const p of polygons) {
         if (p.moving || s.used.has(p)) continue;
         for (const tri of p.triangles) {
+          if (triOutsideSphere(tri, s.center, bestSq)) continue;
           tri.closestPointToPoint(s.center, s.ray);
-          const d = s.ray.distanceTo(s.center);
-          if (d >= best) continue;
-          best = d; polygon = p; s.nearest.copy(s.ray);
-          if (d < 1e-6) {
+          const dSq = s.ray.distanceToSquared(s.center);
+          if (dSq >= bestSq) continue;
+          bestSq = dSq; polygon = p; s.nearest.copy(s.ray);
+          if (dSq < 1e-12) {
             tri.getNormal(s.normal);
             if (s.normal.dot(s.ray.subVectors(v.position, s.nearest)) < 0) s.normal.negate();
           }
         }
       }
       if (!polygon) break;
+      const best = Math.sqrt(bestSq);
       s.used.add(polygon);
       if (best >= 1e-6) s.normal.subVectors(s.center, s.nearest).divideScalar(best);
       compression = springContact(v, spring, compression, s.normal, r - best);

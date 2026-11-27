@@ -159,7 +159,7 @@ export class InputLead {
 export function advanceInputClock(clock, target, dt, step, bound = target + 7, { lock = 0 } = {}) {
   const behind = target - clock.elapsed * clock.hz;
   if (behind > 0) {
-    clock.tick = Math.max(clock.tick, Math.floor(target));
+    clock.tick = Math.max(clock.tick, Math.floor(target / clock.stride) * clock.stride);
     clock.elapsed = target / clock.hz; clock.compensation = clock.debt = clock.alpha = 0;
   }
   const rate = behind < -1 ? 0.9 : 1, frame = dt * clock.hz;
@@ -187,21 +187,21 @@ export function advanceInputClock(clock, target, dt, step, bound = target + 7, {
 // in; `command.last`: the final tick) and returns the last tick replayed,
 // or `from` if nothing was replayed.
 const REPLAY_VIEW_FIELDS = ['mouseScale', 'invertMouse', 'firstPerson', 'aspect', 'viewTick', 'flightSettings', 'gamepad'];
-export function replayTicks(pending, from, generation, held, apply, initialView = {}) {
+export function replayTicks(pending, from, generation, held, apply, initialView = {}, stride = 1) {
   let last = from;
   for (const command of pending) if (command.generation === generation && command.tick > last) last = command.tick;
   let mine = false;
   for (const command of pending) if (command.generation === generation) { mine = true; break; }
   if (!mine) return from;
   // Commands the world took late are applied on the first tick it can.
-  if (last === from) last = from + 1;
+  last = from + Math.max(1, Math.ceil((last - from) / stride)) * stride;
   let index = 0, down = held;
   // Semantic own-player corrections include the authoritative persistent view
   // at `from`. A gap before the first pending command must replay with that
   // context, especially flight/gamepad state, rather than renderer defaults.
   const view = {};
   for (const key of REPLAY_VIEW_FIELDS) if (initialView[key] !== undefined) view[key] = initialView[key];
-  for (let tick = from + 1; tick <= last; tick++) {
+  for (let tick = from + stride; tick <= last; tick += stride) {
     const actions = [], look = [], sequences = [];
     let any = false;
     while (index < pending.length && pending[index].tick <= tick) {

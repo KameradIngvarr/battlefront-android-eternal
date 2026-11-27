@@ -770,7 +770,6 @@ export class Turret extends Building {
     out.yaw = 0;
     out.pitch = this.pitch;
     if (target) {
-      this.rig.root.updateMatrixWorld(true);
       this.aim.copy(target);
       this.gun.parent.worldToLocal(this.aim);
       this.aim.sub(this.gun.position);
@@ -794,11 +793,15 @@ export class Turret extends Building {
 
   // The direction the gun points, and its fire point, in the world.
   muzzle(position, direction, advance = false) {
-    this.rig.root.updateMatrixWorld(true);
     const point = this.firePoints?.length > 1 ? this.firePoints[this.barrel % this.firePoints.length] : this.firePoint;
     if (advance) this.barrel++;
-    (point || this.gun || this.rig.root).getWorldPosition(position);
-    if (direction) direction.set(0, 0, 1).transformDirection((this.gun || this.rig.root).matrixWorld);
+    const node = point || this.gun || this.rig.root;
+    node.getWorldPosition(position);
+    if (direction) {
+      const gunNode = this.gun || this.rig.root;
+      if (gunNode !== node) gunNode.updateWorldMatrix(true, false);
+      direction.set(0, 0, 1).transformDirection(gunNode.matrixWorld);
+    }
     return position;
   }
 

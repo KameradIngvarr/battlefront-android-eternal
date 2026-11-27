@@ -921,23 +921,32 @@ function perpSq(rx, ry, rz, d) {
 // every AI soldier within 50 (sphere-expanded) of an allied or neutral
 // human, and every AI seat on its vehicle, keeps that human (up to 8).
 const near = [];
+const _humans = [];
+let _protectHuman = null;
+let _protectUnits = null;
+const _protectFilter = (u) => u !== _protectHuman && _protectUnits.relation(_protectHuman.team, u.team) >= 0;
 
 export function rebuildProtectedHumans(world) {
   const units = world.units;
-  const humans = [];
-  for (const u of units.living()) if (u.human) humans.push(u);
-  if (humans.length >= 9) return;
+  _humans.length = 0;
+  for (const u of units.living()) if (u.human) _humans.push(u);
+  if (_humans.length >= 9) return;
   for (const u of units.living()) {
     const fire = fireOf(u.controller);
     if (fire) fire.protected.length = 0;
   }
-  for (const human of humans) {
-    units.query(human.position, 50, near, (u) => u !== human && units.relation(human.team, u.team) >= 0);
+  _protectUnits = units;
+  for (let h = 0; h < _humans.length; h++) {
+    const human = _humans[h];
+    _protectHuman = human;
+    units.query(human.position, 50, near, _protectFilter);
     for (let i = 0, n = Math.min(near.length, 20); i < n; i++) {
       const fire = fireOf(near[i].controller);
       if (fire && fire.protected.length < 8) fire.protected.push({ unit: human, generation: human.generation });
     }
   }
+  _protectHuman = null;
+  _protectUnits = null;
 }
 
 // Drop the request when the body's forward ray (from the aim

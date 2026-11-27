@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { makeGround, makeHit } from "./collision.js";
+import { makeGround, makeHit, triOutsideSphere } from "./collision.js";
 import { SOLDIER_COLLISION, collisionRule, contactDamage } from "./collision-damage.js";
 
 // Soldier movement and collision, following the 2004 engine's per-tick soldier
@@ -675,6 +675,7 @@ export class Soldier {
         for (const polygon of polygons) {
           if (polygon.done) continue;
           for (const tri of polygon.triangles) {
+            if (triOutsideSphere(tri, c, distanceSq)) continue;
             tri.closestPointToPoint(c, this.closest);
             const dSq = this.closest.distanceToSquared(c);
             if (dSq < distanceSq) {

@@ -27,20 +27,27 @@ export function combatRecord({ id, generation, tick, schema, expiryTick, definit
   if(channel!==0&&channel!==1)throw Error('invalid combat channel');view.setUint8(at++,channel);
   return {kind:'combat',id:uint(id),generation:uint(generation),tick:uint(tick),schema,payload:payload.slice(0,at)};
 }
+const decodedCache=new WeakMap();
 export function decodeCombat(record){
   if(record.schema===PRESENTATION_SCHEMA)return decodePresentation(record);
-  if(record.schema===6||record.schema===7)return decodeProjectile(record);
-  if(record.schema===5)return decodeExplosion(record);
-  if(record.schema===3||record.schema===4)return decodeFeedback(record);
-  const {schema,payload}=record;if(record.kind!=='combat'||![1,2].includes(schema)||!(payload instanceof Uint8Array)||payload.length!==(schema===1?130:82))throw Error('invalid combat payload');
-  const view=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);let at=0;
-  const u=()=>{const n=view.getUint32(at,true);at+=4;return n;},f=()=>{const n=view.getFloat64(at,true);at+=8;if(!Number.isFinite(n))throw Error('nonfinite combat payload');return n;},v=()=>[f(),f(),f()];
-  const out={...record,expiryTick:u(),definitionId:u(),ownerId:u(),ownerGeneration:u(),fireId:u(),launchTick:f(),position:v(),direction:v(),surface:view.getUint8(at++)};
-  if(schema===1)Object.assign(out,{offset:v(),speed:f(),life:f(),merge:f()});
-  out.executionTick=u();
-  out.channel=view.getUint8(at++);
-  if(out.channel>1||out.launchTick<0||out.executionTick<out.launchTick||out.executionTick>record.tick)throw Error('invalid combat execution tick');
-  if(out.launchTick>record.tick||out.expiryTick<record.tick||out.expiryTick-record.tick>7320||out.surface>5||schema===1&&(out.life<0||out.life>120||out.speed<0||out.merge<=0))throw Error('invalid combat lifetime');
+  const cached=decodedCache.get(record);
+  if(cached&&cached.kind===record.kind&&cached.id===record.id&&cached.generation===record.generation&&cached.tick===record.tick&&cached.schema===record.schema&&cached.payload===record.payload)return cached.out;
+  let out;
+  if(record.schema===6||record.schema===7)out=decodeProjectile(record);
+  else if(record.schema===5)out=decodeExplosion(record);
+  else if(record.schema===3||record.schema===4)out=decodeFeedback(record);
+  else {
+    const {schema,payload}=record;if(record.kind!=='combat'||![1,2].includes(schema)||!(payload instanceof Uint8Array)||payload.length!==(schema===1?130:82))throw Error('invalid combat payload');
+    const view=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);let at=0;
+    const u=()=>{const n=view.getUint32(at,true);at+=4;return n;},f=()=>{const n=view.getFloat64(at,true);at+=8;if(!Number.isFinite(n))throw Error('nonfinite combat payload');return n;},v=()=>[f(),f(),f()];
+    out={...record,expiryTick:u(),definitionId:u(),ownerId:u(),ownerGeneration:u(),fireId:u(),launchTick:f(),position:v(),direction:v(),surface:view.getUint8(at++)};
+    if(schema===1)Object.assign(out,{offset:v(),speed:f(),life:f(),merge:f()});
+    out.executionTick=u();
+    out.channel=view.getUint8(at++);
+    if(out.channel>1||out.launchTick<0||out.executionTick<out.launchTick||out.executionTick>record.tick)throw Error('invalid combat execution tick');
+    if(out.launchTick>record.tick||out.expiryTick<record.tick||out.expiryTick-record.tick>7320||out.surface>5||schema===1&&(out.life<0||out.life>120||out.speed<0||out.merge<=0))throw Error('invalid combat lifetime');
+  }
+  decodedCache.set(record,{kind:record.kind,id:record.id,generation:record.generation,tick:record.tick,schema:record.schema,payload:record.payload,out});
   return out;
 }
 
@@ -107,10 +114,10 @@ export class CombatPresentation {
     }
     if(old&&(old.generation>event.generation||old.generation===event.generation&&([2,7].includes(old.schema)||old.tick>event.tick||old.tick===event.tick&&!([2,7].includes(event.schema)&&event.schema!==old.schema))))return false;
     if(!old&&this.records.size>=this.maxRecords)throw Error('combat presentation capacity exceeded');
-    if(event.schema===PRESENTATION_SCHEMA){event.pending=this.onPresentation(event)===false;this.records.set(record.id,event);return true;}
+    if(event.schema===PRESENTATION_SCHEMA){const state={...event,pending:this.onPresentation(event)===false};this.records.set(record.id,state);return true;}
     if(event.schema===6||event.schema===7){this.records.set(record.id,event);this.dynamic.receive(event);if(event.schema===6)this.launchPresentation(event,this.definition(event.definitionId));return true;}
     if(event.schema===3||event.schema===4){this.records.set(record.id,event);this.onFeedback(event);return true;}
-    if(event.schema===5){const def=this.definition(event.definitionId);if(!def)throw Error('unknown explosion definition');this.records.set(record.id,event);event.explosion={def,at:event.tick};return true;}
+    if(event.schema===5){const def=this.definition(event.definitionId);if(!def)throw Error('unknown explosion definition');const state={...event,explosion:{def,at:event.tick}};this.records.set(record.id,state);return true;}
     if(event.schema===2)this.dynamic.receive(event);
     const def=this.definition(event.definitionId);if(!def)throw Error('unknown combat definition');
     const state={...event};this.records.set(record.id,state);

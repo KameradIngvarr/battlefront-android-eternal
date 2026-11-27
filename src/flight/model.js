@@ -5,15 +5,21 @@ const clamp = THREE.MathUtils.clamp;
 const alpha = (rate, dt) => 1-Math.exp(-rate*dt);
 const forward = new THREE.Vector3(), up = new THREE.Vector3(), right = new THREE.Vector3(), desired = new THREE.Vector3(), axis = new THREE.Vector3();
 const left = new THREE.Vector3(), local = new THREE.Vector3();
-const dq = new THREE.Quaternion(), level = new THREE.Quaternion(), inverse = new THREE.Quaternion(), matrix = new THREE.Matrix4();
+const dq = new THREE.Quaternion(), dqCopy = new THREE.Quaternion(), level = new THREE.Quaternion(), inverse = new THREE.Quaternion(), matrix = new THREE.Matrix4(), IDENTITY_Q = new THREE.Quaternion();
 const hit = { point: new THREE.Vector3(), normal: new THREE.Vector3() };
 const groundHit = { point: new THREE.Vector3(), normal: new THREE.Vector3(), body: null, height: 0 };
-const landingAt = new THREE.Vector3(), landingAlong = new THREE.Vector3();
+const landingAt = new THREE.Vector3(), landingAlong = new THREE.Vector3(), landingOrigin = new THREE.Vector3();
+const restOrigin = new THREE.Vector3(), nextPos = new THREE.Vector3(), boundsMin = new THREE.Vector3(), boundsMax = new THREE.Vector3();
+const parkedRest = { position: null, quaternion: null };
+const siteResult = { y: 0, normal: new THREE.Vector3() };
 // The ground a landing settles on: flatter than this (the normal's height;
 // the 2004 game's 0.9375, about 20 degrees).
 const SETTLE = .9375;
 // sweep()'s columns: the whole hull's, or the middle one, along the fuselage.
 const FUSELAGE = true;
+const sweepBox = new THREE.Box3(), sweepEnd = new THREE.Box3();
+const sweepMatrix = new THREE.Matrix4(), sweepDelta = new THREE.Vector3(), sweepOrigin = new THREE.Vector3();
+const sweepCandidates = { bodies: [], buildings: false, terrain: false };
 export function initFlight(v) {
   v.flightClass = flightClass(v.name); v.flightConfig = flightConfig(v.def, v.flightClass);
   const c = v.flightConfig;
@@ -43,20 +49,41 @@ export function levelQuaternion(q, out) {
 // mid-height) does not hold it down; the original lifts it out.
 // fuselage: the middle column only, leaving the wings out.
 export function sweep(v, from, to, q = v.quaternion, below = -Infinity, rest = null, fuselage = false) {
-  const travel = to.clone().sub(from), distance = travel.length(); if (distance < 1e-8) return null;
+  const travel = sweepDelta.subVectors(to, from), distance = travel.length(); if (distance < 1e-8) return null;
   travel.divideScalar(distance); let nearest = null;
-  const b = v.bounds;
+  const b = v.bounds, collision = v.system.collision, reach = distance + .15;
+  let candidates = null;
+  if (collision.rayCandidates) {
+    sweepBox.copy(b);
+    if (fuselage) sweepBox.min.x = sweepBox.max.x = (b.min.x + b.max.x) / 2;
+    sweepBox.max.y = Math.max(b.max.y, b.min.y + .12);
+    sweepBox.applyMatrix4(sweepMatrix.makeRotationFromQuaternion(q).setPosition(from));
+    sweepEnd.copy(sweepBox).translate(sweepOrigin.copy(travel).multiplyScalar(reach));
+    sweepBox.union(sweepEnd).expandByScalar(1e-5);
+    if (!collision.rayCandidates(sweepBox, v.body, sweepCandidates)) return null;
+    candidates = sweepCandidates;
+  }
   if (rest) restInverse.copy(rest.quaternion).invert();
-  const xs = fuselage ? [(b.min.x+b.max.x)/2] : [b.min.x, (b.min.x+b.max.x)/2, b.max.x];
-  for (const x of xs) for (const y of [b.min.y+.12, (b.min.y+b.max.y)/2, b.max.y]) for (const z of [b.min.z, (b.min.z+b.max.z)/2, b.max.z]) {
-    const origin = new THREE.Vector3(x,y,z).applyQuaternion(q).add(from);
-    let contact = null, skipped = 0;
-    for (let pass = 0; pass < 4 && !contact && skipped < distance+.15; pass++) {
-      contact = v.system.collision.cast(origin, travel, distance+.15-skipped, hit, v.body);
-      if (contact && (contact.point.y <= below || rest && insideAtRest(b, rest, contact.point))) { skipped += contact.distance+.01; origin.addScaledVector(travel, contact.distance+.01); contact = null; }
-      else break;
+  const minX = b.min.x, midX = (b.min.x + b.max.x) * 0.5, maxX = b.max.x;
+  const minY = b.min.y + .12, midY = (b.min.y + b.max.y) * 0.5, maxY = b.max.y;
+  const minZ = b.min.z, midZ = (b.min.z + b.max.z) * 0.5, maxZ = b.max.z;
+  const nx = fuselage ? 1 : 3;
+  for (let ix = 0; ix < nx; ix++) {
+    const x = fuselage ? midX : (ix === 0 ? minX : ix === 1 ? midX : maxX);
+    for (let iy = 0; iy < 3; iy++) {
+      const y = iy === 0 ? minY : iy === 1 ? midY : maxY;
+      for (let iz = 0; iz < 3; iz++) {
+        const z = iz === 0 ? minZ : iz === 1 ? midZ : maxZ;
+        const origin = sweepOrigin.set(x,y,z).applyQuaternion(q).add(from);
+        let contact = null, skipped = 0;
+        for (let pass = 0; pass < 4 && !contact && skipped < reach; pass++) {
+          contact = collision.cast(origin, travel, reach-skipped, hit, v.body, false, candidates);
+          if (contact && (contact.point.y <= below || rest && insideAtRest(b, rest, contact.point))) { skipped += contact.distance+.01; origin.addScaledVector(travel, contact.distance+.01); contact = null; }
+          else break;
+        }
+        if (contact && (!nearest || skipped+contact.distance < nearest.distance)) nearest = { distance: skipped+contact.distance, point: contact.point.clone(), normal: contact.normal.clone() };
+      }
     }
-    if (contact && (!nearest || skipped+contact.distance < nearest.distance)) nearest = { distance: skipped+contact.distance, point: contact.point.clone(), normal: contact.normal.clone() };
   }
   return nearest;
 }
@@ -75,20 +102,45 @@ function insideAtRest(b, rest, point) {
 function restingTop(v, q, at) {
   const b = v.bounds; let top = -Infinity;
   const stand = standHeight(v), reach = stand !== null ? Math.max(2, b.min.y + stand + 2.22) : 2;
-  for (const x of [b.min.x, (b.min.x+b.max.x)/2, b.max.x]) for (const z of [b.min.z, (b.min.z+b.max.z)/2, b.max.z]) {
-    const under = v.system.collision.cast(new THREE.Vector3(x,b.min.y+2.12,z).applyQuaternion(q).add(at), DOWN, reach, hit, v.body);
-    if (under) top = Math.max(top, under.point.y+.05);
+  const minX = b.min.x, midX = (b.min.x + b.max.x) * 0.5, maxX = b.max.x;
+  const minZ = b.min.z, midZ = (b.min.z + b.max.z) * 0.5, maxZ = b.max.z;
+  const ry = b.min.y + 2.12;
+  for (let ix = 0; ix < 3; ix++) {
+    const x = ix === 0 ? minX : ix === 1 ? midX : maxX;
+    for (let iz = 0; iz < 3; iz++) {
+      const z = iz === 0 ? minZ : iz === 1 ? midZ : maxZ;
+      const under = v.system.collision.cast(restOrigin.set(x,ry,z).applyQuaternion(q).add(at), DOWN, reach, hit, v.body);
+      if (under) top = Math.max(top, under.point.y+.05);
+    }
   }
   return top;
 }
-export function landingSite(v) {
+function landingSiteInto(v, out) {
   const env = v.system.flightEnvironment || {}, c = v.flightConfig;
-  const zone = env.landingZones?.find(z => new THREE.Box3(new THREE.Vector3().fromArray(z.min),new THREE.Vector3().fromArray(z.max)).containsPoint(v.position));
-  const origin = v.position.clone(); origin.y += v.bounds.min.y + .3;
-  const ground = v.system.collision.cast(origin, DOWN, c.landingHeight+.3, hit, v.body);
-  if (zone) return { y: zone.floorY ?? zone.min[1], normal: Y };
-  if (!env.space && ground && ground.normal.y >= c.maxSlope) return { y: ground.point.y, normal: ground.normal.clone() };
+  const {x,y,z} = v.position;
+  const zones = env.landingZones;
+  if (zones) {
+    for (let i = 0; i < zones.length; i++) {
+      const z0 = zones[i], min = z0.min, max = z0.max;
+      if (x>=min[0] && x<=max[0] && y>=min[1] && y<=max[1] && z>=min[2] && z<=max[2]) {
+        out.y = z0.floorY ?? min[1];
+        out.normal.copy(Y);
+        return out;
+      }
+    }
+  }
+  if (env.space) return null;
+  landingOrigin.copy(v.position); landingOrigin.y += v.bounds.min.y + .3;
+  const ground = v.system.collision.cast(landingOrigin, DOWN, c.landingHeight+.3, hit, v.body);
+  if (ground && ground.normal.y >= c.maxSlope) { out.y = ground.point.y; out.normal.copy(ground.normal); return out; }
   return null;
+}
+export function landingSite(v) {
+  const site = landingSiteInto(v, siteResult);
+  return site ? { y: site.y, normal: site.normal.clone() } : null;
+}
+function stickResponse(x, curve, sticky) {
+  return Math.sign(x) * Math.pow(Math.abs(x), curve) * sticky;
 }
 function transition(v, state) { v.flightState = state; v.stateTime = 0; v.flightStart.copy(v.position); v.flightStartQ.copy(v.quaternion); }
 // A lift nobody flies any more, still over its pad (a roof holding it, its
@@ -101,7 +153,7 @@ function startTrick(v, kind, direction = 1) {
   if (v.trick || v.power < c.trickCost || v.trickCooldown > 0 || v.flightState !== 'Flying') return;
   v.flightTrickRight.copy(X).applyQuaternion(v.quaternion);
   if(kind==='immelmann') {
-    v.flightTrickLoopQ.copy(v.quaternion).multiply(new THREE.Quaternion().setFromAxisAngle(X,-Math.PI));
+    v.flightTrickLoopQ.copy(v.quaternion).multiply(dq.setFromAxisAngle(X,-Math.PI));
     levelQuaternion(v.flightTrickLoopQ,v.flightTrickEndQ);
   }
   v.power -= c.trickCost; v.trick = kind; v.trickTime = 0; v.trickDirection = direction; v.trickPending = -1;
@@ -193,7 +245,9 @@ export function stepFlight(v, dt, input) {
   const c = v.flightConfig, env = v.system.flightEnvironment || {};
   v.flightPreviousQ.copy(v.quaternion); v.flightClock += dt; v.stateTime += dt;
   v.trickCooldown = Math.max(0,v.trickCooldown-dt); v.landingMessageTime=Math.max(0,v.landingMessageTime-dt); v.flightWarning = v.landingMessageTime>0?v.landingMessage:'';
-  const site = landingSite(v);
+  const action = Boolean(input.takeoff || input.up || input.down);
+  const checkLanding = !(input.bot && v.flightState === 'Flying' && !action && !v.seats?.[0]?.lease?.controllable?.steer?.land);
+  const site = checkLanding ? landingSiteInto(v, siteResult) : null;
   v.floorY = site?.y ?? NaN; v.altitude = site ? Math.max(0,v.position.y+v.bounds.min.y-site.y) : 1000;
   // Where a landing soon settles: near ground under it, flat enough (the
   // TO LAND prompt, and where a bot presses the key). The key lands the
@@ -203,10 +257,10 @@ export function stepFlight(v, dt, input) {
   // craft at TurnRate (the 2004 game gives a player on the mouse TurnRate
   // for both); a bot's stick pitches it at PitchRate. Steering assistance
   // softens it near an assist target.
-  const response=x=>Math.sign(x)*Math.pow(Math.abs(x),input.responseCurve||c.responseCurve)*(input.steeringAssist!==false && v.system.flightAssists && v.flightAssistId>=0?c.stickyScale:1);
+  const curve = input.responseCurve || c.responseCurve;
+  const sticky = input.steeringAssist !== false && v.system.flightAssists && v.flightAssistId >= 0 ? c.stickyScale : 1;
   const sx=clamp(input.stickX ?? v.stickX,-1,1), sy=clamp(input.stickY ?? v.stickY,-1,1), throttle=clamp(input.forward||0,-1,1);
   const pitchRate=input.bot?c.pitchRate:c.turnRate;
-  const action = Boolean(input.takeoff || input.up || input.down);
   if (action && !v.flightActionHeld) {
     // The key, as the 2004 game's flyer update takes it, refuses
     // nothing: landed, the craft lifts off; flying, it starts down wherever
@@ -238,28 +292,29 @@ export function stepFlight(v, dt, input) {
   }
   if (v.flightState === 'Landed') { v.velocity.set(0,0,0); v.airspeed=0; v.yawRate=v.tiltRate=v.flightRollRate=0; v.bank=0; }
   else if (v.flightState === 'TakingOff') {
-    lift(v, c, dt, height, c.takeoffSpeed, throttle, response(sx), response(sy), pitchRate);
+    lift(v, c, dt, height, c.takeoffSpeed, throttle, stickResponse(sx, curve, sticky), stickResponse(sy, curve, sticky), pitchRate);
     // The pad it lifts from and what its parked hull overlapped are looked
     // past. Under a roof it slides along it, going on over to flight;
     // anything else in the way holds it where it is.
-    const next = v.position.clone().addScaledVector(v.velocity, dt);
-    const pad = restingTop(v, v.flightStartQ, v.flightStart), parked = { position: v.flightStart, quaternion: v.flightStartQ };
-    let contact = sweep(v, v.position, next, v.quaternion, pad, parked);
+    const next = nextPos.copy(v.position).addScaledVector(v.velocity, dt);
+    const pad = restingTop(v, v.flightStartQ, v.flightStart);
+    parkedRest.position = v.flightStart; parkedRest.quaternion = v.flightStartQ;
+    let contact = sweep(v, v.position, next, v.quaternion, pad, parkedRest);
     if (contact) v.flightWarning = 'Takeoff path blocked';
-    if (contact && next.y > v.position.y) { next.y = v.position.y; contact = sweep(v, v.position, next, v.quaternion, pad, parked); }
+    if (contact && next.y > v.position.y) { next.y = v.position.y; contact = sweep(v, v.position, next, v.quaternion, pad, parkedRest); }
     if (!contact) v.position.copy(next);
   } else if (v.flightState === 'Landing') {
     // The lift run back: its speed along the nose fades as its
     // progress runs out while it sinks at LandingSpeed, an eighth of it at
     // the ground and all of it TakeoffHeight up.
-    lift(v, c, dt, height, -c.landingSpeed, throttle, response(sx), response(sy), pitchRate);
+    lift(v, c, dt, height, -c.landingSpeed, throttle, stickResponse(sx, curve, sticky), stickResponse(sy, curve, sticky), pitchRate);
     // It comes to rest on the ground under its middle (or on the water, which
     // holds up a flyer's origin), its gear on it. Going along, its whole
     // hull meets what it runs into; going down, what lies under its wings
     // holds nothing up (the 2004 game's craft meet the ground with the
     // spheres their ODF names, docs/formats.md), nor does what it will rest
     // in, but its fuselage stops on what it comes down on top of.
-    const next = v.position.clone().addScaledVector(v.velocity, dt), rest = settledHeight(v);
+    const next = nextPos.copy(v.position).addScaledVector(v.velocity, dt), rest = settledHeight(v);
     const water = v.system.water, wet = water?.over?.(next.x, next.z) ? water.level : -Infinity;
     const floor = Math.max(ground ? ground.point.y + rest : -Infinity, wet);
     const down = next.y <= floor;
@@ -307,8 +362,8 @@ export function stepFlight(v, dt, input) {
     // PitchFilter. The turn is about the frame's own up, which stays level,
     // so the craft turns flat. Boost costs a share of both (the port's).
     const authority=v.boosting?c.boostTurn:1;
-    v.yawRate+=(-response(sx)*c.turnRate*authority-v.yawRate)*Math.min(1,c.turnFilter*dt);
-    v.tiltRate+=(response(sy)*pitchRate*authority-v.tiltRate)*Math.min(1,c.pitchFilter*dt);
+    v.yawRate+=(-stickResponse(sx, curve, sticky)*c.turnRate*authority-v.yawRate)*Math.min(1,c.turnFilter*dt);
+    v.tiltRate+=(stickResponse(sy, curve, sticky)*pitchRate*authority-v.tiltRate)*Math.min(1,c.pitchFilter*dt);
     v.rollLock=Boolean(input.rollLock);
     // A/D roll the frame (the port's); let go, its wings level at
     // LevelFilter as the 2004 game levels them, but not in space, and the
@@ -335,15 +390,15 @@ export function stepFlight(v, dt, input) {
     let recovery=false; desired.copy(forward);
     if (!env.space && v.position.y>(env.ceiling??v.system.maxFlyHeight)) { desired.y=-.5; recovery=true; v.flightWarning='Flight ceiling'; }
     if (env.bounds) {
-      const min=new THREE.Vector3().fromArray(env.bounds.min), max=new THREE.Vector3().fromArray(env.bounds.max);
-      if (v.position.x<min.x || v.position.x>max.x || v.position.z<min.z || v.position.z>max.z || env.space&&(v.position.y<min.y||v.position.y>max.y)) {
-        desired.addVectors(min,max).multiplyScalar(.5).sub(v.position).normalize(); recovery=true; v.flightWarning='Leaving battlefield';
+      boundsMin.fromArray(env.bounds.min); boundsMax.fromArray(env.bounds.max);
+      if (v.position.x<boundsMin.x || v.position.x>boundsMax.x || v.position.z<boundsMin.z || v.position.z>boundsMax.z || env.space&&(v.position.y<boundsMin.y||v.position.y>boundsMax.y)) {
+        desired.addVectors(boundsMin,boundsMax).multiplyScalar(.5).sub(v.position).normalize(); recovery=true; v.flightWarning='Leaving battlefield';
       }
     }
-    if(recovery) { dq.setFromUnitVectors(forward,desired.normalize()); dq.slerpQuaternions(new THREE.Quaternion(),dq.clone(),alpha(c.recoverySharpness,dt)); v.quaternion.premultiply(dq).normalize(); }
+    if(recovery) { dq.setFromUnitVectors(forward,desired.normalize()); dqCopy.copy(dq); dq.slerpQuaternions(IDENTITY_Q,dqCopy,alpha(c.recoverySharpness,dt)); v.quaternion.premultiply(dq).normalize(); }
     v.velocity.copy(Z).applyQuaternion(v.quaternion).multiplyScalar(v.airspeed);
     lean(v, c, dt, Math.max(Math.abs(c.maxSpeed),1e-6));
-    const next=v.position.clone().addScaledVector(v.velocity,dt).addScaledVector(v.flightTrickRight,lateralStep), contact=sweep(v,v.position,next);
+    const next=nextPos.copy(v.position).addScaledVector(v.velocity,dt).addScaledVector(v.flightTrickRight,lateralStep), contact=sweep(v,v.position,next);
     if(contact) {
       const speed=v.velocity.length(), impact=Math.max(0,-v.velocity.dot(contact.normal));
       v.trick=''; v.trickCooldown=c.trickCooldown;

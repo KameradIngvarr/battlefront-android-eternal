@@ -218,6 +218,8 @@ function namedAdapter(names, ai, explicit, ...modules) {
 
 // ---------------------------------------------------------------------------------------
 
+const EMPTY_CAMERAS = [];
+
 export class ClassicAI {
   constructor(world, options = {}) {
     this.world = world;
@@ -247,6 +249,8 @@ export class ClassicAI {
     this.analogs = null;
     this.helperClasses = { ground: null, fly: null };
     this.bound = false;
+    this._singleCamera = [null];
+    this._humanUnits = [];
   }
 
   // -- sibling bindings -------------------------------------------------------------
@@ -320,7 +324,11 @@ export class ClassicAI {
   cameras() {
     const world = this.world;
     if (Array.isArray(world.cameras)) return world.cameras;
-    return world.camera ? [world.camera] : [];
+    if (world.camera) {
+      this._singleCamera[0] = world.camera;
+      return this._singleCamera;
+    }
+    return EMPTY_CAMERAS;
   }
 
   lodDisabled() {
@@ -383,8 +391,13 @@ export class ClassicAI {
   }
 
   humanUnits() {
-    const out = [];
-    for (const character of this.characters()) if (character?.human && character.unit?.alive) out.push(character.unit);
+    const out = this._humanUnits;
+    out.length = 0;
+    const chars = this.characters();
+    for (let i = 0; i < chars.length; i++) {
+      const character = chars[i];
+      if (character?.human && character.unit?.alive) out.push(character.unit);
+    }
     return out;
   }
 

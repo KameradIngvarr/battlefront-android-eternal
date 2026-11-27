@@ -17,14 +17,51 @@ const identity = () => new THREE.Matrix4();
 const shape = c => {const b=box(0,1,0,2,2,4);return c.createBodyShape(b.positions,b.indices,b.polygons)};
 const controls = (held = false) => ({take: () => false, held: () => held});
 
-function fixture() {
+function fixture({ name = 'tank', base, settings = {} } = {}) {
   const c=collision(), hull=box(0,1,0,2,2,4),scene=new THREE.Scene();
-  const d={model:'tank',label:'Test tank',settings:{MaxHealth:1000,ForwardSpeed:20,ReverseSpeed:8,StrafeSpeed:4,Acceleration:10,Deceleration:10,SetAltitude:.5},seats:[{name:'BODY',settings:{},weapons:[]}],explosion:null};
-  const data={models:{tank:{bones:[],parts:[]}},collision:{tank:hull},classes:{tank:d,enemy:d},spawns:[{name:'pad',matrix:identity().toArray(),team:1,post:'cp',respawnTime:2,classes:{1:'tank',2:'enemy'}}]};
+  const d={base,model:'tank',label:'Test tank',settings:{MaxHealth:1000,ForwardSpeed:20,ReverseSpeed:8,StrafeSpeed:4,Acceleration:10,Deceleration:10,SetAltitude:.5,...settings},seats:[{name:'BODY',settings:{},weapons:[]}],explosion:null};
+  const data={models:{tank:{bones:[],parts:[]}},collision:{tank:hull},classes:{[name]:d,enemy:d},spawns:[{name:'pad',matrix:identity().toArray(),team:1,post:'cp',respawnTime:2,classes:{1:name,2:'enemy'}}]};
   const post={desc:{name:'cp'},team:1};
   const system=new Vehicles({scene,data,buffer:new ArrayBuffer(0),indexBuffer:new ArrayBuffer(0),collision:c,texture:()=>null,camera:new THREE.PerspectiveCamera(),posts:{posts:[post]},ordnance:{explosion(){}},effects:{play(){return null}}});
   return {c,system,post,v:system.vehicles[0]};
 }
+
+test('stock AT-ST variants survive two concussion grenades and retain their durability on respawn', () => {
+  for (const name of ['imp_walk_atst', 'imp_walk_atst_snow', 'imp_walk_atst_jungle']) {
+    for (const rate of [30, 60]) {
+      const {system, v} = fixture({name, base:'walker', settings:{MaxHealth:undefined}});
+      assert.equal(v.maxHealth, 6000);
+      const at = new THREE.Vector3(); v.blastSphere(at);
+      const concussion = {Damage:400, DamageRadiusInner:2, DamageRadiusOuter:5, VehicleScale:1.5};
+      system.blast(concussion, at); system.update(1/rate);
+      v.blastSphere(at); system.blast(concussion, at);
+      assert.equal(v.health, 4800);
+      assert.equal(v.alive, true);
+      v.damage(Infinity); v.spawn(1);
+      assert.equal(v.health, 6000);
+    }
+  }
+  assert.equal(fixture({name:'imp_walk_atst_snow',base:'walker',settings:{MaxHealth:8000}}).v.maxHealth, 8000);
+  assert.equal(fixture({name:'imp_hover_speederbike',settings:{MaxHealth:600}}).v.maxHealth, 600);
+  assert.equal(fixture({settings:{MaxHealth:undefined}}).v.maxHealth, 1000);
+});
+
+test('AT-AT retains its explicit heavy armour against thermal and concussion grenades', () => {
+  for (const rate of [30, 60]) {
+    const {system, v} = fixture({name:'imp_walk_atat',base:'commandwalker',settings:{MaxHealth:'30000.0'}});
+    const at = new THREE.Vector3(); v.blastSphere(at);
+    for (let i=0;i<2;i++) system.blast({Damage:320,DamageRadiusInner:4.5,DamageRadiusOuter:6.5,VehicleScale:.25},at);
+    assert.equal(v.health,29840);
+    for (let i=0;i<2;i++) {
+      system.update(1/rate); v.blastSphere(at);
+      system.blast({Damage:400,DamageRadiusInner:2,DamageRadiusOuter:5,VehicleScale:1.5},at);
+    }
+    assert.equal(v.health,28640);
+    assert.equal(v.alive,true);
+    v.damage(Infinity); v.spawn(1);
+    assert.equal(v.health,30000);
+  }
+});
 
 test('moving body keeps one BVH while ray, overlap and soldier contacts follow rigid transforms',()=>{
   const c=collision(),h=shape(c),m=identity().makeTranslation(10,0,0),body=c.addMovingBody(h,m);
@@ -567,4 +604,24 @@ test('occupied seat and cockpit cameras show pending mouse aim without waiting f
   assert.ok(system.camera.getWorldDirection(new THREE.Vector3()).dot(shown)>.999999);
   assert.equal(v.aimYaw,0,'rendered look must not change simulation aim');
  }
+});
+
+test('30 Hz mode (stride 2) steps ground vehicles at 1/60 (2 substeps per tick) instead of 1/120', () => {
+ const run=(stride)=>{
+  const c=collision(), hull=box(0,1,0,2,2,4), scene=new THREE.Scene();
+  const d={model:'tank',label:'Test tank',settings:{MaxHealth:1000,ForwardSpeed:20,ReverseSpeed:8,StrafeSpeed:4,Acceleration:10,Deceleration:10,SetAltitude:.5},seats:[{name:'BODY',settings:{},weapons:[]}],explosion:null};
+  const data={models:{tank:{bones:[],parts:[]}},collision:{tank:hull},classes:{tank:d},spawns:[{name:'pad',matrix:identity().toArray(),team:1,post:'cp',respawnTime:2,classes:{1:'tank'}}]};
+  const system=new Vehicles({scene,stride,data,buffer:new ArrayBuffer(0),indexBuffer:new ArrayBuffer(0),collision:c,texture:()=>null,camera:new THREE.PerspectiveCamera(),posts:{posts:[{desc:{name:'cp'},team:1}]},ordnance:{explosion(){}},effects:{play(){return null}}});
+  const v=system.vehicles[0]; v.driver={};
+  const origTick=v.tick.bind(v); const dts=[];
+  v.tick=(dt,input)=>{dts.push(dt);return origTick(dt,input);};
+  system.update(1/30,v,{forward:1,right:0,turn:0});
+  return {system,v,dts};
+ };
+ const r60=run(1), r30=run(2);
+ assert.equal(r60.system.groundStep,1/120);
+ assert.deepEqual(r60.dts,[1/120,1/120,1/120,1/120]);
+ assert.equal(r30.system.groundStep,1/60);
+ assert.deepEqual(r30.dts,[1/60,1/60]);
+ assert.equal(r30.system.tickAlpha,0);
 });

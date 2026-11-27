@@ -154,3 +154,16 @@ test('single-player flight retains target-dependent steering assist', () => {
   assisted.v.tick(1/60,{stickX:.4});unassisted.v.tick(1/60,{stickX:.4});
   assert.ok(Math.abs(assisted.v.yawRate)<Math.abs(unassisted.v.yawRate));
 });
+
+test('30 Hz ground vehicle prediction matches 1/60 substepping for stride 2', () => {
+  const a=fixture().v,b=fixture().v;
+  for(const v of [a,b]){v.flying=false;v.repulsor=false;v.wheeled=true;v.strafeSpeed=0;v.rotation=new THREE.Euler();}
+  a.driver=null;a.seats[0].lease={human:false,unit:{networkHuman:true},input:{turn:0,pitch:0}};
+  const controls=new CommandControls();
+  const pending=Array.from({length:30},(_,i)=>({...command((i+1)*2),sequence:(i+1)*2,down:['KeyW','KeyD'],actions:[],look:[]}));
+  for(const c of pending){controls.accept(c);const input=networkVehicleInput(a,0,controls,c);a.tick(1/60,input);a.tick(1/60,input);}
+  const predicted=predictVehicle(b,pending,0,1,[],2);
+  assert.ok(Math.abs(a.yaw)>.1);
+  assert.ok(predicted.position.distanceTo(a.position)<1e-8);
+  assert.ok(Math.abs(predicted.yaw-a.yaw)<1e-8);
+});

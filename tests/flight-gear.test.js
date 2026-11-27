@@ -366,6 +366,10 @@ test('an X-wing\'s lasers leave the foil tips where its gear has the foils, in t
     v.muzzleOfSeat(0, w, muzzle);
     const angle = gear === .5 ? OPEN / 2 : gear === 1 ? 0 : OPEN;
     assert.ok(muzzle.distanceTo(tip(v.position, angle)) < 1e-5, `world, gear ${gear}: from the tip with the foil ${THREE.MathUtils.radToDeg(angle)} degrees open (${muzzle.distanceTo(tip(v.position, angle))})`);
+    const beforeRender = muzzle.clone();
+    const barrel = w.muzzles[0].fireNode;
+    v.render(1, 1 / 60);
+    assert.ok(barrel.getWorldPosition(muzzle).distanceTo(beforeRender) < 1e-8, 'the render pass does not move the authoritative muzzle');
     // The pilot's page: his craft drawn at its replayed gear, his shot drawn
     // from its drawn tip, which is where the world's round leaves.
     page.position.copy(v.position); page.quaternion.copy(v.quaternion); page.gear = gear; page.flightState = 'Flying';

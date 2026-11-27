@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { NavControl } from "./control.js";
 import { GraphCursor } from "./cursor.js";
 import { detour } from "./barriers.js";
-import { FLT_MAX, TINY, d2, f32, flatDir, h2, same, vec } from "./math.js";
+import { FLT_MAX, TINY, d2, f32, flatDir, h2, same, set, vec } from "./math.js";
 import { KIND, hasJetpack, isSoldier, isSoldierOrDroid, nominalSpeed, traversalMask, traversalRadius } from "./units.js";
 
 // The ground movement helper agents drive (GroundGotoHelper).
@@ -35,7 +35,13 @@ import { KIND, hasJetpack, isSoldier, isSoldierOrDroid, nominalSpeed, traversalM
 // come from the game's second generator, not the AI one.
 
 const UP = new THREE.Vector3(0, 1, 0);
-const scratch = { a: new THREE.Vector3(), b: new THREE.Vector3(), hit: null };
+const scratch = { a: new THREE.Vector3(), b: new THREE.Vector3(), to: new THREE.Vector3(), follow: new THREE.Vector3(), hit: null };
+const _s0 = vec();
+const _s1 = vec();
+const _s2 = vec();
+const _s3 = vec();
+const _s4 = vec();
+const _detourHit = { barrier: null, distanceSq: 0 };
 
 export class GroundGotoHelper {
   constructor(controller, world, options = {}) {
@@ -289,7 +295,7 @@ export class GroundGotoHelper {
             this.transition(7);
             break;
           }
-          this.directPath(this.adjusted ? this.sidestep(new THREE.Vector3()) : this.destination);
+          this.directPath(this.adjusted ? this.sidestep(scratch.b) : this.destination);
         }
         break;
       case 4:
@@ -335,8 +341,8 @@ export class GroundGotoHelper {
   // Plan toward point, then stand still until a path arrives.
   route(local, point) {
     const unit = this.unit;
-    const start = vec(unit.position.x, unit.position.y, unit.position.z);
-    const dest = vec(point.x, point.y, point.z);
+    const start = set(_s0, unit.position.x, unit.position.y, unit.position.z);
+    const dest = set(_s3, point.x, point.y, point.z);
     this.nav.barriers.correct(dest, this.radius, this.mask);
     this.destination.set(dest.x, dest.y, dest.z);
     this.failed = false;
@@ -359,9 +365,9 @@ export class GroundGotoHelper {
   // Ask the planner for start → end with start pushed out of barriers
   // for the leg.
   localLeg(start, end, priority) {
-    const from = vec(start.x, start.y, start.z);
+    const from = set(_s1, start.x, start.y, start.z);
     this.nav.barriers.correct(from, this.radius, this.mask);
-    this.request(from, vec(end.x, end.y, end.z), priority);
+    this.request(from, set(_s2, end.x, end.y, end.z), priority);
   }
 
   // A full planner queue refuses the request: answer it as a failure, so the
@@ -387,16 +393,16 @@ export class GroundGotoHelper {
       if (same(cursor.waypoint, this.destination)) {
         this.cursor = null;
       } else {
-        const start = vec(cursor.waypoint.x, cursor.waypoint.y, cursor.waypoint.z);
+        const start = set(_s0, cursor.waypoint.x, cursor.waypoint.y, cursor.waypoint.z);
         if (!cursor.advance(this.random)) {
           this.control.strand();
           this.transition(7);
           return;
         }
-        let end = vec(cursor.waypoint.x, cursor.waypoint.y, cursor.waypoint.z);
+        const end = set(_s1, cursor.waypoint.x, cursor.waypoint.y, cursor.waypoint.z);
         let lost = false;
         if (!this.nav.barriers.pointClear(end, this.radius, this.mask)) {
-          if (cursor.retry(this.radius, this.random)) end = vec(cursor.waypoint.x, cursor.waypoint.y, cursor.waypoint.z);
+          if (cursor.retry(this.radius, this.random)) set(end, cursor.waypoint.x, cursor.waypoint.y, cursor.waypoint.z);
           else lost = true;
         }
         if (lost) {
@@ -440,8 +446,8 @@ export class GroundGotoHelper {
   // crossed.
   directPath(target) {
     const p = this.unit.position;
-    const start = vec(p.x, p.y, p.z);
-    const end = vec(target.x, target.y, target.z);
+    const start = set(_s0, p.x, p.y, p.z);
+    const end = set(_s1, target.x, target.y, target.z);
     const barriers = this.nav.barriers;
     barriers.correct(start, this.radius, this.mask);
     this.adjusted = barriers.obstruct(start, end, this.radius, this.mask, this.normal);
@@ -479,19 +485,21 @@ export class GroundGotoHelper {
     const barriers = this.nav.barriers;
     const mask = this.mask;
     const r = f32(2 * this.radius);
-    const start = vec(unit.position.x, unit.position.y, unit.position.z);
+    const start = set(_s0, unit.position.x, unit.position.y, unit.position.z);
     barriers.correct(start, r, mask);
-    const hit = { barrier: null, distanceSq: 0 };
-    const a = vec();
-    const b = vec();
+    const hit = _detourHit;
+    hit.barrier = null; hit.distanceSq = 0;
+    const a = _s1;
+    const b = _s2;
+    const probe = _s3;
     for (let i = 0; i < 5; i++) {
       const reach = Math.max(1, Math.min(30, 1.5 * nominalSpeed(unit)));
       const point = this.detourPoint;
       const dx = point.x - start.x;
       const dz = point.z - start.z;
-      const probe = vec(point.x, point.y, point.z);
+      set(probe, point.x, point.y, point.z);
       if (reach * reach < dx * dx + dz * dz) {
-        const dir = flatDir(vec(), dx, dz);
+        const dir = flatDir(_s4, dx, dz);
         probe.x = start.x + reach * dir.x;
         probe.y = start.y;
         probe.z = start.z + reach * dir.z;
@@ -531,7 +539,7 @@ export class GroundGotoHelper {
     if (!this.followRemembered) {
       const tp = target.position;
       const p = this.unit.position;
-      const dir = flatDir(vec(), p.x - tp.x, p.z - tp.z);
+      const dir = flatDir(_s4, p.x - tp.x, p.z - tp.z);
       out.set(tp.x + dir.x * this.followDistance, tp.y, tp.z + dir.z * this.followDistance);
       return true;
     }
@@ -545,7 +553,7 @@ export class GroundGotoHelper {
   // most every 1.5 s (3 s beyond 5 m), leading it by one second of the
   // target's velocity.
   refreshFollow() {
-    const point = new THREE.Vector3();
+    const point = scratch.follow;
     if (!this.followPoint(point)) return false;
     const target = resolve(this.world, this.target);
     const unit = this.unit;
@@ -631,12 +639,12 @@ export class FlyGotoHelper {
     } else {
       const mask = traversalMask(unit);
       const radius = traversalRadius(unit);
-      const dest = vec(point.x, point.y, point.z);
+      const dest = set(_s0, point.x, point.y, point.z);
       this.nav.barriers.correct(dest, radius, mask);
       this.destination.set(dest.x, dest.y, dest.z);
       this.failed = false;
       this.control.segments = 0;
-      const from = vec(unit.position.x, unit.position.y, unit.position.z);
+      const from = set(_s1, unit.position.x, unit.position.y, unit.position.z);
       this.nav.barriers.correct(from, radius, mask);
       this.nav.planner.request(this.control, from, dest, radius, mask, 0);
       this.control.stop();
@@ -730,7 +738,7 @@ function resolve(world, ref) {
 function clearAbove(world, p, unit) {
   const from = scratch.a.set(p.x, p.y, p.z);
   if (typeof world.los === "function") {
-    const to = new THREE.Vector3(p.x, p.y + 40, p.z);
+    const to = scratch.to.set(p.x, p.y + 40, p.z);
     return world.los(from, to, unit, null);
   }
   if (world.collision?.cast) {

@@ -30,7 +30,7 @@ export class WeaponPrediction {
     combat.arsenal=this.arsenal;combat.zoomStep=state.zoomStep;
     this.presentedThrough=Math.max(this.presentedThrough,tick);
   }
-  step(command,tick,onShot=()=>{},presses=null){
+  step(command,tick,onShot=()=>{},presses=null,dt=1/60){
     const combat=this.combat,controls=this.controls;
     controls.down=new Set(command.down);controls.queued.clear();
     for(const action of command.actions)controls.queued.add(action);
@@ -46,7 +46,7 @@ export class WeaponPrediction {
         input[channel?'secondary':'primary']={held:false,pressed:false};
       }
     }
-    const shots=this.arsenal.update(1/60,input,{stick,posture:combat.soldier.posture,zoomed:combat.zoomed,blocked,repairTarget:null});
+    const shots=this.arsenal.update(dt,input,{stick,posture:combat.soldier.posture,zoomed:combat.zoomed,blocked,repairTarget:null});
     if(tick>this.presentedThrough)for(const shot of shots)onShot(shot,command,tick);
     this.presentedThrough=Math.max(this.presentedThrough,tick);
     return shots;

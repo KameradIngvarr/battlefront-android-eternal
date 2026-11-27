@@ -113,9 +113,8 @@ export function chooseSharedBaselines(tick, acks, max = MAX_SHARED_BASELINES) {
   }
   return chosen.sort((a, b) => b - a);
 }
-export function createSnapshotHost({ game, world, epoch = 1, local = false, stateBytesPerSecond, staleAfterMs = local ? Infinity : STALE_AFTER_MS, now = () => performance.now() } = {}) {
+export function createSnapshotHost({ game, world, epoch = 1, local = false, stateBytesPerSecond, staleAfterMs = local ? Infinity : STALE_AFTER_MS, snapshotInterval = local ? 1 : 2, now = () => performance.now() } = {}) {
   if (!game || !world) throw Error('snapshot host requires a game and a multiplayer world');
-  const interval = local ? 1 : 2;
   // A local client shares the process: no link to protect.
   const budget = local ? Infinity : readStateBudget({ stateBytesPerSecond }).bytesPerSecond;
   if (!(staleAfterMs > 0)) throw Error('invalid stale client time');
@@ -208,7 +207,7 @@ export function createSnapshotHost({ game, world, epoch = 1, local = false, stat
       try {
         const actor = world.players.get(client);
         if ((actor.unit?.generation ?? 0) !== state.edges.generation) state.edges.reset(epoch, actor.unit?.generation ?? 0);
-        state.edges.advance(game.worldClock.tick + 1);
+        state.edges.advance(game.worldClock.tick + (game.worldClock.stride ?? 1));
       } catch (error) { state.started = false; faults.push({ client, error }); }
     }
     return faults;
@@ -259,7 +258,7 @@ export function createSnapshotHost({ game, world, epoch = 1, local = false, stat
   }
   // The entity parts of this snapshot against one chosen baseline (0: the
   // empty baseline), encoded once and shared by every client mapped to it.
-  function partsFor(snapshot, baselineTick) {
+  function partsFor(snapshot, baselineTick, interval) {
     let parts = encodeCache.parts.get(baselineTick);
     if (parts) return parts;
     const baseline = baselineTick === 0 ? null : ring.get(baselineTick, epoch);
@@ -269,7 +268,7 @@ export function createSnapshotHost({ game, world, epoch = 1, local = false, stat
     return parts;
   }
 
-  function publish({ droppedTicks = 0 } = {}) {
+  function publish({ droppedTicks = 0, interval = snapshotInterval } = {}) {
     const capturedAtUnixMs = Date.now(), at = now();
     const shared = [], groupsByBaseline = new Map(), ownPackets = [], inputAcks = [], edgeResults = [], diagnostics = [], faults = [], reliableEvents = [];
     const tick = game.worldClock.tick;
@@ -326,7 +325,7 @@ export function createSnapshotHost({ game, world, epoch = 1, local = false, stat
         // datagram uses its newest acknowledgement.
         const held = heldAcks(state, tick);
         const baselineTick = (full ? chosen.find(t => held.includes(t)) : held[0]) ?? 0;
-        const parts = full ? partsFor(snapshot, baselineTick) : null;
+        const parts = full ? partsFor(snapshot, baselineTick, interval) : null;
         if (full && baselineTick === 0) state.metrics.emptyBaselines++;
         // Own summaries are delta-encoded state; capturing them at 10 Hz
         // staggered per client keeps 64-client publication bounded. The
@@ -382,7 +381,7 @@ export function createSnapshotHost({ game, world, epoch = 1, local = false, stat
   function inspect(id) {
     const state = clients.get(id);
     if (!state) return undefined;
-    return { profile: 'snapshot-delta-v1', interval, baselineTick: state.baselineTick, ringNewest: ring.newestTick, encodes: encodeCache.parts.size, stateBytes: budgetUsed(state, now()), stateBytesPerSecond: budget, heardMsAgo: now() - state.heardAt, ...state.metrics };
+    return { profile: 'snapshot-delta-v1', interval: snapshotInterval, baselineTick: state.baselineTick, ringNewest: ring.newestTick, encodes: encodeCache.parts.size, stateBytes: budgetUsed(state, now()), stateBytesPerSecond: budget, heardMsAgo: now() - state.heardAt, ...state.metrics };
   }
   return {
     get registry() { return registry; },

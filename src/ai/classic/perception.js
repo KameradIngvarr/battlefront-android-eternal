@@ -330,6 +330,9 @@ function refOf(unit) {
 
 const found = [];
 const scanTargets = [];
+let _scanUnit = null;
+let _scanUnits = null;
+const _scanFilter = (u) => u !== _scanUnit && _scanUnits.relation(_scanUnit.team, u.team) < 0;
 
 export function scan(controller, world, dispatch) {
   const unit = controller.unit;
@@ -349,7 +352,11 @@ export function scan(controller, world, dispatch) {
     radius = radius <= 75 ? 75 : radius;
     radius = 350 <= radius ? 350 : radius;
     unit.origin(eye);
-    world.units.query(eye, radius, found, (u) => u !== unit && world.units.relation(unit.team, u.team) < 0);
+    _scanUnit = unit;
+    _scanUnits = world.units;
+    _scanUnits.query(eye, radius, found, _scanFilter);
+    _scanUnit = null;
+    _scanUnits = null;
     for (let i = 0; i < found.length && i < SCAN_CAPACITY; i++) scanTargets.push(found[i]);
   }
   let queued = 0;
@@ -473,6 +480,9 @@ export function thin(controller, world, retainedRef, queue) {
 // per target, look for a cluster: three or more soldiers within 9 of it
 // with none allied to the attacker flags it (grenade preference) for 5 s.
 const clusterFound = [];
+let _clusterTarget = null;
+let _clusterUnits = null;
+const _clusterFilter = (u) => u !== _clusterTarget && _clusterUnits.relation(_clusterTarget.team, u.team) !== 0;
 
 export function recordTarget(controller, target, point, world) {
   const p = controller.perception;
@@ -485,7 +495,11 @@ export function recordTarget(controller, target, point, world) {
   state.scanAt = now;
   const attacker = controller.unit;
   const units = world.units;
-  units.query(target.position, 9, clusterFound, (u) => u !== target && units.relation(target.team, u.team) !== 0);
+  _clusterTarget = target;
+  _clusterUnits = units;
+  units.query(target.position, 9, clusterFound, _clusterFilter);
+  _clusterTarget = null;
+  _clusterUnits = null;
   let count = 1;
   for (let i = 0; i < clusterFound.length && i < 10; i++) {
     const u = clusterFound[i];
@@ -716,6 +730,9 @@ function clamp50(x) {
 const heard = [];
 const up = new THREE.Vector3(0, 1, 0);
 const n3 = { x: 0, y: 0, z: 0 };
+let _acousticSource = null;
+let _acousticUnits = null;
+const _acousticFilter = (u) => u !== _acousticSource && _acousticUnits.relation(_acousticSource.team, u.team) < 0;
 
 // `source` is a unit (bot or human). Returns how many bots were notified.
 export function broadcastAcoustic(source, world, sounds = null) {
@@ -725,7 +742,11 @@ export function broadcastAcoustic(source, world, sounds = null) {
   if (!(R > 0)) return 0;
   const units = world.units;
   const at = source.position;
-  units.query(at, R, heard, (u) => u !== source && units.relation(source.team, u.team) < 0);
+  _acousticSource = source;
+  _acousticUnits = units;
+  units.query(at, R, heard, _acousticFilter);
+  _acousticSource = null;
+  _acousticUnits = null;
   let notified = 0;
   for (let i = 0; i < heard.length && i < SCAN_CAPACITY; i++) {
     const recipient = heard[i];
@@ -749,6 +770,8 @@ export function broadcastAcoustic(source, world, sounds = null) {
 // allies included): < 14 [1.1, 2.1) s, 14..16 [0.6, 1.3), 17+ [0, 0.8).
 
 const dangerFound = [];
+let _dangerOwner = null;
+const _dangerFilter = (u) => u !== _dangerOwner;
 
 export function dangerDelayRange(enemySkill) {
   if (enemySkill < 17) return enemySkill < 14 ? [f(1.1), f(2.1)] : [f(0.6), f(1.3)];
@@ -760,7 +783,9 @@ export function notifyDanger(world, state, position, owner, enemySkill, onWarn =
   const delay = rngA(world).range(lo, hi);
   const now = f(world.time ?? 0);
   if (!(f(state.firstContact + delay) < now) || !(f(state.lastNotify + 1) < now)) return 0;
-  world.units.query(position, 7.5, dangerFound, (u) => u !== owner);
+  _dangerOwner = owner;
+  world.units.query(position, 7.5, dangerFound, _dangerFilter);
+  _dangerOwner = null;
   let warned = false;
   let notified = 0;
   for (let i = 0; i < dangerFound.length && i < SCAN_CAPACITY; i++) {
@@ -819,10 +844,15 @@ export function alertControllers(target, out = []) {
   else add(target.controller);
   const body = target.turret ?? target.vehicle ?? null;
   if (body && !target.lease) {
-    const leases = Array.isArray(body.seats) ? body.seats.map((s) => s.lease) : [body.lease];
-    for (const l of leases) {
-      if (!l || l.human || l.released || l.live === false) continue;
-      add(l.controllable?.controller ?? l.unit?.controller);
+    if (Array.isArray(body.seats)) {
+      for (let i = 0; i < body.seats.length; i++) {
+        const l = body.seats[i].lease;
+        if (!l || l.human || l.released || l.live === false) continue;
+        add(l.controllable?.controller ?? l.unit?.controller);
+      }
+    } else {
+      const l = body.lease;
+      if (l && !l.human && !l.released && l.live !== false) add(l.controllable?.controller ?? l.unit?.controller);
     }
   }
   return out;

@@ -28,10 +28,15 @@ export function presentationRecord({id,generation,tick,event}){
   const payload=encoder.encode(JSON.stringify(validate(event)));if(payload.length>900)throw Error('Presentation event too large');
   return {kind:'combat',id,generation,tick,schema:PRESENTATION_SCHEMA,payload};
 }
+const decodedCache=new WeakMap();
 export function decodePresentation(record){
   if(record.kind!=='combat'||record.schema!==PRESENTATION_SCHEMA||!(record.payload instanceof Uint8Array)||record.payload.length>900)throw Error('Invalid presentation payload');
+  const cached=decodedCache.get(record);
+  if(cached&&cached.payload===record.payload&&cached.id===record.id&&cached.generation===record.generation&&cached.tick===record.tick)return cached.out;
   const event=validate(JSON.parse(decoder.decode(record.payload)));
-  return {...record,...event,kind:'combat',presentationKind:event.kind,expiryTick:record.tick+120};
+  const out={...record,...event,kind:'combat',presentationKind:event.kind,expiryTick:record.tick+120};
+  decodedCache.set(record,{payload:record.payload,id:record.id,generation:record.generation,tick:record.tick,out});
+  return out;
 }
 export function attachPresentationCapture(game,capture,registry){
   const emit=event=>{try{capture.emit(presentationRecord({id:capture.nextId++,generation:capture.generation,tick:capture.tick(),event}));}catch(error){capture.fault(error);}};

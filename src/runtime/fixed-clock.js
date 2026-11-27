@@ -14,10 +14,11 @@
 const now = () => (globalThis.performance ? performance.now() : Date.now());
 
 export class FixedClock {
-  constructor({ hz = 60, maxSteps = 8, budget = Infinity, maxDebt = Infinity } = {}) {
-    if (!(hz > 0) || !Number.isInteger(maxSteps) || maxSteps < 1 || !(budget > 0) || !(maxDebt >= 0)) throw new Error('invalid fixed clock');
-    this.hz = hz; this.dt = 1 / hz; this.maxSteps = maxSteps;
-    this.budget = budget; this.maxDebt = maxDebt;
+  constructor({ hz = 60, stride = 1, maxSteps = 8, budget = Infinity, maxDebt = Infinity } = {}) {
+    if (!(hz > 0) || !Number.isInteger(stride) || stride < 1 || !Number.isInteger(maxSteps) || maxSteps < 1 || !(budget > 0) || !(maxDebt >= 0)) throw new Error('invalid fixed clock');
+    // The timeline remains in protocol ticks. A 30 Hz local step spans two.
+    this.hz = hz; this.stride = stride; this.dt = stride / hz; this.maxSteps = maxSteps;
+    this.budget = budget; this.maxDebt = Math.floor(maxDebt / stride) * stride;
     this.reset();
   }
   reset() {
@@ -31,22 +32,23 @@ export class FixedClock {
     const sum = this.elapsed + value;
     this.compensation = (sum - this.elapsed) - value;
     this.elapsed = sum;
-    const target = Math.floor(this.elapsed * this.hz + 1e-8);
+    const target = Math.floor((this.elapsed * this.hz + 1e-8) / this.stride) * this.stride;
     const budget = limited ? this.budget : Infinity;
     let limit = this.maxSteps;
     if (budget !== Infinity && this.stepCost > 0) limit = Math.max(1, Math.min(limit, Math.floor(budget * 1000 / this.stepCost)));
-    const count = Math.min(Math.max(0, target - this.tick), limit);
+    const count = Math.min(Math.max(0, (target - this.tick) / this.stride), limit);
     const batchStart = budget !== Infinity ? now() : 0;
     let ran = 0;
     while (ran < count) {
       const start = budget !== Infinity ? now() : 0;
-      step(this.dt, this.tick + 1);
-      this.tick++; ran++;
+      step(this.dt, this.tick + this.stride);
+      this.tick += this.stride; ran++;
       if (budget !== Infinity) {
         // Smoothed milliseconds per tick; and the batch also ends once it
         // has used the budget, before the cost is known.
         const end = now(), cost = end - start;
-        this.stepCost = this.stepCost ? this.stepCost + (cost - this.stepCost) * 0.1 : cost;
+        const alpha = cost < this.stepCost ? 0.25 : 0.1;
+        this.stepCost = this.stepCost ? this.stepCost + (cost - this.stepCost) * alpha : cost;
         if (end - batchStart >= budget * 1000) break;
       }
     }
@@ -58,7 +60,7 @@ export class FixedClock {
       this.dropped += drop;
       this.debt = this.maxDebt;
     }
-    this.alpha = this.debt ? 1 : Math.max(0, Math.min(1, this.elapsed * this.hz - this.tick));
+    this.alpha = this.debt ? 1 : Math.max(0, Math.min(1, (this.elapsed * this.hz - this.tick) / this.stride));
     if (this.debt) this.overloads++;
     return ran;
   }

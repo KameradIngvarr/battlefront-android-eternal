@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {FramePacer, ResolutionController} from '../src/runtime/frame-pacing.js';
+import {FramePacer, LocalRenderBudget, ResolutionController} from '../src/runtime/frame-pacing.js';
 import {FixedClock} from '../src/runtime/fixed-clock.js';
 import {Settings, PERFORMANCE_PRESETS} from '../src/settings.js';
 
@@ -25,6 +25,30 @@ test('uncapped presentation follows every display callback and resumes without c
   p.setLimit(30); p.advance(1 / 60); assert.ok(p.advance(.25) > 0);
   assert.equal(p.advance(0), null);
   p.reset(); assert.equal(p.advance(0), 0);
+});
+
+test('offline render budget reacts to sustained worker pressure and respects lower limits', () => {
+  const budget = new LocalRenderBudget();
+  assert.equal(budget.limit('60'), 60);
+  assert.equal(budget.observe(0, 0, 0), false);
+  assert.equal(budget.observe(1, 52, 0), false);
+  assert.equal(budget.observe(2, 105, 0), true);
+  assert.equal(budget.limit('60'), 30);
+  assert.equal(budget.limit('0'), 30);
+  assert.equal(budget.limit('24'), 24);
+  budget.resetSample();
+  assert.equal(budget.limit('60'), 30, 'resume must not restore the competing workload');
+});
+
+test('a pause or one late window does not trigger the fallback, but dropped ticks do', () => {
+  const budget = new LocalRenderBudget();
+  budget.observe(0, 100, 10);
+  budget.observe(1, 150, 10);
+  assert.equal(budget.observe(2, 215, 10), false);
+  budget.resetSample();
+  assert.equal(budget.observe(10, 220, 10), false);
+  assert.equal(budget.observe(11, 280, 10), false);
+  assert.equal(budget.observe(12, 332, 16), true);
 });
 
 test('a matching FPS cap tolerates display timestamp jitter without dropping alternate refreshes', () => {

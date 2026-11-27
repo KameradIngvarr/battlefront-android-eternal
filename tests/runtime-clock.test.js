@@ -25,6 +25,19 @@ test('hitches retain unexecuted debt while yielding after a bounded batch', () =
   clock.rebase(); assert.equal(clock.time,.25);
 });
 
+test('a 30 Hz step consumes two 60 Hz timestamp units without changing elapsed game time', () => {
+  const clock = new FixedClock({ stride: 2, maxSteps: 4 });
+  const ticks = [];
+  const step = (dt, tick) => { assert.equal(dt, 1 / 30); ticks.push(tick); };
+  assert.equal(clock.advance(1 / 60, step), 0);
+  assert.equal(clock.alpha, .5);
+  clock.advance(59 / 60, step);
+  assert.equal(clock.debt, 52);
+  while (clock.debt) clock.advance(0, step);
+  assert.deepEqual(ticks, Array.from({ length: 30 }, (_, i) => 2 * (i + 1)));
+  assert.equal(clock.time, 1);
+});
+
 test('input actions preserve repeated edges and report bounded overflow', () => {
   const q = new ActionQueue(3);
   q.add('fire').add('reload').add('fire');

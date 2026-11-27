@@ -939,7 +939,6 @@ export class TurretSeats {
     // A positive turn analog turns right (yaw down), as for soldiers.
     turret.steer(dt, -input.turn, input.pitch, person ? lease.unit.combat?.zoom || 1 : 1);
     turret.present?.();
-    turret.rig.root.updateMatrixWorld(true);
     turret.muzzle(this.muzzle);
     if (input.aiming) this.view.copy(input.aim);
     else turret.viewDirection(this.view);

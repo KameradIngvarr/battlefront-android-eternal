@@ -32,7 +32,13 @@ export class SnapshotSlotTable {
     this.byKey.delete(key); this.free.push(slot);
     for (const [id, value] of this.byUnitId) if (value === slot) this.byUnitId.delete(id);
   }
-  releaseUnit(unitId) { for (const [key, slot] of [...this.byKey]) if (slot === this.byUnitId.get(unitId)) this.release(key); }
+  releaseUnit(unitId) {
+    const target = this.byUnitId.get(unitId);
+    if (target === undefined) return;
+    let toRelease = null;
+    for (const [key, slot] of this.byKey) if (slot === target) (toRelease ??= []).push(key);
+    if (toRelease) for (let i = 0; i < toRelease.length; i++) this.release(toRelease[i]);
+  }
 }
 const unitKey = id => `unit:${id}`, itemKey = id => `item:${id}`, remoteKey = id => `remote:${id}`;
 // `previous` is the prior snapshot's entry for the same slot. Nested
@@ -71,41 +77,50 @@ function buildEntry(record, { bounds = DEFAULT_SNAPSHOT_BOUNDS, mount = null, se
     if (previous?.vel && vel.wide === previous.vel.wide && vel.v[0] === previous.vel.v[0] && vel.v[1] === previous.vel.v[1] && vel.v[2] === previous.vel.v[2]) e.vel = previous.vel; else { e.vel = vel; same = false; }
   }
   if (record.kind === 'soldier' || record.kind === 'droideka') {
-    Object.assign(e, { yaw: quantizeYaw(record.yaw), pitch: quantizePitch(record.pitch), health: record.health,
-      posture: record.posture & 3, charge: record.charge ?? 0, state: record.state, weapon: record.weapon,
-      seatSlot, seatIndex, fireCounter: (record.fireCounter ?? 0) & 0xff });
+    e.yaw = quantizeYaw(record.yaw); e.pitch = quantizePitch(record.pitch); e.health = record.health;
+    e.posture = record.posture & 3; e.charge = record.charge ?? 0; e.state = record.state; e.weapon = record.weapon;
+    e.seatSlot = seatSlot; e.seatIndex = seatIndex; e.fireCounter = (record.fireCounter ?? 0) & 0xff;
     same &&= e.yaw === previous.yaw && e.pitch === previous.pitch && e.health === previous.health && e.posture === previous.posture
       && e.state === previous.state && e.weapon === previous.weapon && e.seatSlot === previous.seatSlot && e.seatIndex === previous.seatIndex
       && e.fireCounter === previous.fireCounter;
-    if (record.kind === 'droideka') { delete e.charge; Object.assign(e, { mode: record.mode, reverse: record.reverse, dead: record.dead, shieldOn: record.shieldOn,
-      anim: previous?.anim && previous.anim[0] === record.time && previous.anim[1] === record.roll && previous.anim[2] === record.lean && previous.anim[3] === record.legs && previous.anim[4] === record.shield
-        ? previous.anim : [record.time, record.roll, record.lean, record.legs, record.shield] });
+    if (record.kind === 'droideka') {
+      delete e.charge;
+      e.mode = record.mode; e.reverse = record.reverse; e.dead = record.dead; e.shieldOn = record.shieldOn;
+      e.anim = previous?.anim && previous.anim[0] === record.time && previous.anim[1] === record.roll && previous.anim[2] === record.lean && previous.anim[3] === record.legs && previous.anim[4] === record.shield
+        ? previous.anim : [record.time, record.roll, record.lean, record.legs, record.shield];
       same &&= e.mode === previous.mode && e.reverse === previous.reverse && e.dead === previous.dead && e.shieldOn === previous.shieldOn && e.anim === previous.anim;
     } else same &&= e.charge === previous.charge;
   } else if (record.kind === 'vehicle') {
-    const quat = quantizeQuaternion(record.quaternion), mountValue = mountEntry(mount);
+    const quat = quantizeQuaternion(record.quaternion);
+    const mountValue = !mount && previous?.mount && previous.mount.slot === null && previous.mount.tilt === 0 && previous.mount.roll === 0
+      && previous.mount.walkPhase === 0 && previous.mount.walkBlend === 0 && previous.mount.seats.length === 0
+      ? previous.mount : mountEntry(mount);
     const quatSame = previous?.quat && quat.index === previous.quat.index && quat.v[0] === previous.quat.v[0] && quat.v[1] === previous.quat.v[1] && quat.v[2] === previous.quat.v[2];
-    const mountSame = previous !== null && previous !== undefined && sameMount(mountValue, previous.mount);
-    Object.assign(e, { quat: quatSame ? previous.quat : quat,
-      health: record.health, state: record.state, power: record.power,
-      fireCounter: (record.fireCounter ?? 0) & 0xff,
-      mount: mountSame ? previous.mount : mountValue });
+    const mountSame = previous !== null && previous !== undefined && (mountValue === previous.mount || sameMount(mountValue, previous.mount));
+    e.quat = quatSame ? previous.quat : quat;
+    e.health = record.health; e.state = record.state; e.power = record.power;
+    e.fireCounter = (record.fireCounter ?? 0) & 0xff;
+    e.mount = mountSame ? previous.mount : mountValue;
     same &&= !!quatSame && mountSame && e.health === previous.health && e.state === previous.state && e.power === previous.power && e.fireCounter === previous.fireCounter;
   } else if (record.kind === 'turret') {
     e.classId = record.building;
-    Object.assign(e, { yaw: angleCode(record.yaw), pitch: angleCode(record.pitch), gunYaw: angleCode(record.gunYaw), gunPitch: angleCode(record.gunPitch),
-      health: record.health, state: TURRET_STATES.indexOf(record.state) });
+    e.yaw = angleCode(record.yaw); e.pitch = angleCode(record.pitch); e.gunYaw = angleCode(record.gunYaw); e.gunPitch = angleCode(record.gunPitch);
+    e.health = record.health; e.state = TURRET_STATES.indexOf(record.state);
     same = previous !== null && previous !== undefined && previous.cls === e.cls && previous.entityId === e.entityId && previous.generation === e.generation
       && previous.classId === e.classId && e.yaw === previous.yaw && e.pitch === previous.pitch && e.gunYaw === previous.gunYaw && e.gunPitch === previous.gunPitch
       && e.health === previous.health && e.state === previous.state && e.team === previous.team;
   } else if (record.kind === 'item') {
     const up = record.up ?? [0, 1, 0];
-    const upSame = previous?.up !== undefined && up.every((x, i) => previous.up[i] === Math.max(-32767, Math.min(32767, Math.round(x * 32767))));
-    Object.assign(e, { yaw: quantizeYaw(record.yaw ?? 0), active: record.active, definitionId: record.definitionId ?? 0,
-      up: upSame ? previous.up : up.map(x => Math.max(-32767, Math.min(32767, Math.round(x * 32767)))) });
+    const u0 = Math.max(-32767, Math.min(32767, Math.round(up[0] * 32767)));
+    const u1 = Math.max(-32767, Math.min(32767, Math.round(up[1] * 32767)));
+    const u2 = Math.max(-32767, Math.min(32767, Math.round(up[2] * 32767)));
+    const upSame = previous?.up !== undefined && previous.up.length === 3 && previous.up[0] === u0 && previous.up[1] === u1 && previous.up[2] === u2;
+    e.yaw = quantizeYaw(record.yaw ?? 0); e.active = record.active; e.definitionId = record.definitionId ?? 0;
+    e.up = upSame ? previous.up : [u0, u1, u2];
     same &&= upSame && e.yaw === previous.yaw && e.active === previous.active && e.definitionId === previous.definitionId;
   } else if (record.kind === 'remote') {
-    Object.assign(e, { yaw: quantizeYaw(record.yaw ?? 0), pitch: quantizePitch(record.pitch ?? 0), active: record.active, definitionId: record.definitionId ?? 0, health: record.health ?? 0 });
+    e.yaw = quantizeYaw(record.yaw ?? 0); e.pitch = quantizePitch(record.pitch ?? 0); e.active = record.active;
+    e.definitionId = record.definitionId ?? 0; e.health = record.health ?? 0;
     same &&= e.yaw === previous.yaw && e.pitch === previous.pitch && e.active === previous.active && e.definitionId === previous.definitionId && e.health === previous.health;
   } else throw Error(`snapshot entry from ${record.kind} record`);
   return { entry: e, same };
@@ -211,33 +226,53 @@ export function worldRecordFromField(field, tick) {
 export const SNAPSHOT_WORLD_CADENCE_TICKS = Object.freeze({ 1: 6, 2: 6, 4: 60, 5: 300, 6: 30, 7: 48, 8: 12, 9: 60, 10: 60 });
 const samePayload = (a, b) => a === b || (a?.length === b?.length && a.every((byte, i) => byte === b[i]));
 const jsonDecoder = new TextDecoder();
+const buildingStateTeamCache = new WeakMap();
+export function cacheBuildingStateTeam(payload, state, team) {
+  buildingStateTeamCache.set(payload, `${state}:${team}`);
+}
 function buildingStateTeam(payload) {
-  try { const value = JSON.parse(jsonDecoder.decode(payload)); return Array.isArray(value) ? `${value[1]}:${value[3]}` : null; } catch { return null; }
+  const cached = buildingStateTeamCache.get(payload);
+  if (cached !== undefined) return cached;
+  try {
+    const value = JSON.parse(jsonDecoder.decode(payload));
+    const result = Array.isArray(value) ? `${value[1]}:${value[3]}` : null;
+    buildingStateTeamCache.set(payload, result);
+    return result;
+  } catch { return null; }
 }
 export class WorldFieldStagger {
-  constructor(cadence = SNAPSHOT_WORLD_CADENCE_TICKS) { this.cadence = cadence; this.fields = new Map(); }
+  constructor(cadence = SNAPSHOT_WORLD_CADENCE_TICKS) { this.cadence = cadence; this.fields = new Map(); this._seen = new Set(); }
   update(tick, records, completeSchemas = new Set()) {
-    const seen = new Set();
+    const seen = completeSchemas.size ? this._seen : null;
+    seen?.clear();
     for (const record of records) {
-      const key = worldFieldKey(record); seen.add(key);
+      const key = worldFieldKey(record); seen?.add(key);
       const cadence = this.cadence[record.schema] ?? 6;
       let entry = this.fields.get(key);
       // A creature's state is taken at once (it changes only when it acts).
       if (!entry) { entry = { record: null, schema: record.schema, stateTeam: null, nextDue: record.schema === 9 || record.schema === 10 ? tick : tick + (((record.id * 2654435761) >>> 0) % cadence) }; this.fields.set(key, entry); }
       // A building's state and team are parsed once per capture, not again
       // for the stored record.
-      const stateTeam = record.schema === 7 && entry.record ? buildingStateTeam(record.payload) : null;
-      const immediate = record.schema === 7 && entry.record && stateTeam !== entry.stateTeam
-        || (record.schema === 9 || record.schema === 10) && entry.record && !samePayload(entry.record.payload, record.payload);
+      const unchangedPayload = entry.record && entry.record.payload === record.payload;
+      const stateTeam = record.schema === 7 && entry.record && !unchangedPayload ? buildingStateTeam(record.payload) : null;
+      const immediate = record.schema === 7 && entry.record && !unchangedPayload && stateTeam !== entry.stateTeam
+        || (record.schema === 9 || record.schema === 10) && entry.record && !unchangedPayload && !samePayload(entry.record.payload, record.payload);
       if (immediate || tick >= entry.nextDue) {
         entry.record = record; entry.nextDue = tick + cadence;
-        if (record.schema === 7) entry.stateTeam = stateTeam ?? buildingStateTeam(record.payload);
+        if (record.schema === 7) entry.stateTeam = unchangedPayload ? entry.stateTeam : (stateTeam ?? buildingStateTeam(record.payload));
       }
     }
-    for (const [key, entry] of this.fields) if (!seen.has(key) && completeSchemas.has(entry.record?.schema)) this.fields.delete(key);
+    if (seen) {
+      for (const [key, entry] of this.fields) if (!seen.has(key) && completeSchemas.has(entry.record?.schema)) this.fields.delete(key);
+      seen.clear();
+    }
     return this.values();
   }
-  values() { return [...this.fields.values()].map(e => e.record).filter(Boolean); }
+  values() {
+    const out = [];
+    for (const e of this.fields.values()) if (e.record) out.push(e.record);
+    return out;
+  }
   // Capture-side hints so the host can skip capturing fields whose refresh
   // is not due yet (their cached value stays in the snapshot either way).
   isDue(tick, key) { const entry = this.fields.get(key); return !entry || tick >= entry.nextDue; }

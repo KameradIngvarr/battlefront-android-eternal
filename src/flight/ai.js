@@ -2,7 +2,21 @@ import * as THREE from 'three';
 import { throttleFor } from './config.js';
 const delta=new THREE.Vector3(),inverse=new THREE.Quaternion(),raised=new THREE.Vector3(),nose=new THREE.Vector3(),from=new THREE.Vector3(),above=new THREE.Vector3();
 const DOWN=new THREE.Vector3(0,-1,0),hit={point:new THREE.Vector3(),normal:new THREE.Vector3()},top={point:new THREE.Vector3(),normal:new THREE.Vector3()};
-const PROBES=[[1,0],[.7,Math.PI/4],[.7,-Math.PI/4],[.5,Math.PI/2],[.5,-Math.PI/2]];
+const PROBES=[
+  [1,1,0],
+  [.7,Math.cos(Math.PI/4),Math.sin(Math.PI/4)],
+  [.7,Math.cos(-Math.PI/4),Math.sin(-Math.PI/4)],
+  [.5,Math.cos(Math.PI/2),Math.sin(Math.PI/2)],
+  [.5,Math.cos(-Math.PI/2),Math.sin(-Math.PI/2)],
+];
+const CLEAR_REFRESH_TICKS = 3;
+const CLEAR_HEADING_DOT = Math.cos(3 * Math.PI / 180);
+const clearAhead = new WeakMap();
+
+function terrainHeight(env,x,z){
+  const h=env?.height?env.height(x,z):-Infinity;
+  return Number.isFinite(h)?h:-Infinity;
+}
 
 // The 2004 game's flyer altitude stage (from the flyer input's route
 // steering), on the steering point `point`: raised, never lowered, so that
@@ -21,18 +35,37 @@ const PROBES=[[1,0],[.7,Math.PI/4],[.7,-Math.PI/4],[.5,Math.PI/2],[.5,-Math.PI/2
 // tow-cable run's, src/ai/classic/vehicles/orbit.js) takes that share of
 // the climb. Returns whether something other than terrain was ahead (the
 // 2004 game slows the craft to 20 m/s for it).
-export function raiseOverTerrain(v,env,point,blend=false){
+export function raiseOverTerrain(v,env,point,blend=false,spreadQueries=false){
   const c=v.flightConfig,P=v.position,speed=v.airspeed,ahead=Math.max(1.5*speed,1),low=env?.minFlyHeight??-200;
-  const terrain=(x,z)=>{const h=env?.height?env.height(x,z):-Infinity;return Number.isFinite(h)?h:-Infinity;};
   nose.set(0,0,1).applyQuaternion(v.quaternion);
   let height=-Infinity;
-  for(const [share,angle] of PROBES){
-    const cos=Math.cos(angle),sin=Math.sin(angle),reach=ahead*share;
-    height=Math.max(height,terrain(P.x+(nose.x*cos-nose.z*sin)*reach,P.z+(nose.z*cos+nose.x*sin)*reach),low);
+  for(let i=0;i<PROBES.length;i++){
+    const probe=PROBES[i];
+    const cos=probe[1],sin=probe[2],reach=ahead*probe[0];
+    height=Math.max(height,terrainHeight(env,P.x+(nose.x*cos-nose.z*sin)*reach,P.z+(nose.z*cos+nose.x*sin)*reach),low);
   }
   from.copy(P);from.y-=1.5*(v.radius||0);
-  const met=v.system.collision?.cast?.(from,nose,ahead,hit,v.body);
+  // Reuse only a clear long-range bot probe, for at most two ticks. The
+  // hull sweep and the immediate warning still run every tick. Recheck a
+  // nearby obstacle, a new life, or a changed flight path immediately.
+  const tick = Math.round(v.flightClock * 60);
+  const id = v.aiTarget?.id ?? 0, generation = v.aiTarget?.generation;
+  const clear = spreadQueries ? clearAhead.get(v) : null;
+  const reuse = clear && !v.terrainWarning && clear.generation === generation &&
+    tick >= clear.tick && tick - clear.tick < CLEAR_REFRESH_TICKS && (tick + id) % CLEAR_REFRESH_TICKS !== 0 &&
+    clear.origin.distanceToSquared(from) <= 36 && clear.nose.dot(nose) >= CLEAR_HEADING_DOT &&
+    Math.abs(clear.range - ahead) <= 4;
+  const met = reuse ? null : v.system.collision?.cast?.(from,nose,ahead,hit,v.body);
   const obstacle=Boolean(met&&!hit.terrain);
+  if (spreadQueries && !reuse) {
+    if (met || v.terrainWarning) clearAhead.delete(v);
+    else {
+      const sample = clear ?? { origin: new THREE.Vector3(), nose: new THREE.Vector3() };
+      sample.origin.copy(from); sample.nose.copy(nose);
+      sample.tick = tick; sample.generation = generation; sample.range = ahead;
+      clearAhead.set(v, sample);
+    }
+  }
   if(obstacle){
     above.set(hit.point.x,Math.max(hit.point.y,P.y)+200,hit.point.z);
     const roof=v.system.collision.cast(above,DOWN,above.y-hit.point.y,top,v.body);
@@ -40,7 +73,7 @@ export function raiseOverTerrain(v,env,point,blend=false){
     height=Math.max(height,summit>P.y?P.y+(summit-P.y)/share:summit);
   }
   const water=env?.water?env.water(P.x,P.z):null;
-  const under=Math.max(terrain(P.x,P.z),Number.isFinite(water)?water:-Infinity);
+  const under=Math.max(terrainHeight(env,P.x,P.z),Number.isFinite(water)?water:-Infinity);
   const H=Math.max(height,under)+25;
   let y=P.y+Math.hypot(point.x-P.x,point.z-P.z)*(H-P.y)/ahead;
   if(typeof blend==='number')y=point.y+(y-point.y)*THREE.MathUtils.clamp(blend,0,1);
@@ -87,7 +120,7 @@ export function pilotInput(unit,request,aim,dt,env,out) {
   let obstacle=false;
   if(target&&request?.valid&&!ownHeights&&!v.grounded){
     target=raised.copy(target);
-    obstacle=raiseOverTerrain(v,env,target,mode===1||(mode===3&&typeof request.blend==='number'?request.blend:false));
+    obstacle=raiseOverTerrain(v,env,target,mode===1||(mode===3&&typeof request.blend==='number'?request.blend:false),v.flightState==='Flying');
     if(target.y>(env?.maxFlyHeight??Infinity))target.y=env.maxFlyHeight;
   }
   if(target){
@@ -103,8 +136,19 @@ export function pilotInput(unit,request,aim,dt,env,out) {
     if(obstacle)out.forward=Math.min(out.forward,slow);
   }
   out.trick=Boolean(st.loop && Math.floor(v.flightClock*60)%4===0);
-  out.immelmann=Boolean(v.power>=v.flightConfig.trickCost && !v.trick && (v.system.ordnance?.rounds||[]).some(r=>!r.dead&&r.targetId===v.aiTarget.id&&r.position.distanceTo(v.position)<300));
-  out.boost=Boolean(target && out.forward>.3 && v.power>50 && target.distanceTo(v.position)>800);
+  let incoming=false;
+  if(v.power>=c.trickCost && !v.trick){
+    const rounds=v.system.ordnance?.rounds;
+    if(rounds){
+      const aiId=v.aiTarget.id,vp=v.position;
+      for(let i=0;i<rounds.length;i++){
+        const r=rounds[i];
+        if(!r.dead && r.targetId===aiId && r.position.distanceToSquared(vp)<90000){incoming=true;break;}
+      }
+    }
+  }
+  out.immelmann=incoming;
+  out.boost=Boolean(target && out.forward>.3 && v.power>50 && target.distanceToSquared(v.position)>640000);
   // The terrain warning (something ahead within 1.5 s) pulls the nose up and
   // slows the craft (the port's last resort; the original game has none). Not
   // on a path that keeps its own heights: pulling up on the climb out flew

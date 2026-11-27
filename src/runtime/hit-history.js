@@ -27,8 +27,8 @@ export function rewindBudgetTicks(owner) {
   return ONLINE_TRANSIT_MAX_TICKS+lead+playout+ONLINE_PLAYOUT_SNAP_TICKS+2;
 }
 export class HitHistory {
-  constructor(units, maxTicks=48) {
-    this.units=units;this.maxTicks=maxTicks;this.tick=-1;
+  constructor(units, maxTicks=48, stride=1) {
+    this.units=units;this.maxTicks=maxTicks;this.stride=stride;this.tick=-1;
     this.frames=Array.from({length:maxTicks+1},()=>({tick:-1,entries:[],byUnit:new Map()}));
     this.interpolated={tick:-1,entries:[]};this.sampledAt=-1;
   }
@@ -36,13 +36,13 @@ export class HitHistory {
     const frame=this.frames[tick%this.frames.length];frame.tick=tick;this.tick=tick;frame.byUnit.clear();this.sampledAt=-1;
     let count=0;
     for(const unit of this.units.all()) {
-      if(!unit.alive || unit.removed || !unit.position)continue;
+      if(!unit.alive || unit.removed || !unit.position || !strikeable(unit))continue;
       const entry=frame.entries[count] ||= {position:new Vector3(),center:new Vector3(),shapes:[]};count++;
       entry.unit=unit;entry.generation=unit.generation;entry.position.copy(unit.position);
       frame.byUnit.set(unit,entry);
       entry.center.copy(unit.sphere?.center || unit.position);entry.radius=unit.sphere?.radius || 0;
       // On foot, or a rider in the open (src/rider-pose.js): what a round meets.
-      const shapes=strikeable(unit) ? unit.hitShapes() : [];
+      const shapes=unit.hitShapes();
       let n=0;
       for(const shape of shapes) {
         const saved=entry.shapes[n] ||= {center:new Vector3()};n++;
@@ -56,17 +56,18 @@ export class HitHistory {
   }
   frame(tick) {const frame=this.frames[tick%this.frames.length];return frame?.tick===tick?frame:null;}
   sample(tick) {
-    if(Number.isInteger(tick))return this.frame(tick);
     if(!Number.isFinite(tick))return null;
+    const lower=Math.floor(tick/this.stride)*this.stride;
+    if(tick===lower)return this.frame(tick);
     if(this.sampledAt===tick)return this.interpolated;
-    const from=this.frame(Math.floor(tick)),to=this.frame(Math.ceil(tick));if(!from||!to)return null;
+    const from=this.frame(lower),to=this.frame(lower+this.stride);if(!from||!to)return null;
     const frame=this.interpolated;frame.tick=tick;let count=0;
     for(const a of from.entries){
       const b=to.byUnit.get(a.unit);
       if(!b||a.generation!==b.generation||a.position.distanceToSquared(b.position)>MAX_INTERPOLATION_STEP**2)continue;
       // A stance can replace the shape topology. Keep its earlier exact pose
       // for that interval rather than inventing correspondence between limbs.
-      const alpha=a.shapes.length===b.shapes.length&&a.shapes.every((s,i)=>s.type===b.shapes[i].type&&s.part===b.shapes[i].part)?tick-Math.floor(tick):0;
+      const alpha=a.shapes.length===b.shapes.length&&a.shapes.every((s,i)=>s.type===b.shapes[i].type&&s.part===b.shapes[i].part)?(tick-lower)/this.stride:0;
       const entry=frame.entries[count]||={position:new Vector3(),center:new Vector3(),shapes:[]};count++;
       entry.unit=a.unit;entry.generation=a.generation;entry.position.copy(a.position).lerp(b.position,alpha);entry.center.copy(a.center).lerp(b.center,alpha);entry.radius=a.radius+(b.radius-a.radius)*alpha;
       for(let i=0;i<a.shapes.length;i++){

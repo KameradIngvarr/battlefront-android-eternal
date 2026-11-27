@@ -13,7 +13,11 @@ export function networkViews(game, players) {
     views.length = 0;
     for (const player of players.values()) {
       const unit = player.unit;
-      if (player.spectator || player.disconnectedAt || !unit?.alive) continue;
+      if (player.spectator || player.disconnectedAt) continue;
+      if (!unit?.alive) {
+        if (player.spawn?.spawnedOnce && player.aiView) views.push(player.aiView);
+        continue;
+      }
       const camera = player.aiView ??= new THREE.PerspectiveCamera(100, 4, 0.1, 2000);
       camera.position.copy(unit.position);
       camera.position.y += 1.7;

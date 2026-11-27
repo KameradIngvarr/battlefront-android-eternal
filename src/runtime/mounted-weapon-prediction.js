@@ -18,7 +18,7 @@ export class MountedWeaponPrediction {
     this.saved.length = 0;
     this.tick = 0;
   }
-  predict(unit, pending, from, held, view) {
+  predict(unit, pending, from, held, view, stride = 1) {
     this.restore();
     const lease = unit?.seat;
     if (!lease || lease.released || !unit.alive || unit.combat?.dead) return from;
@@ -44,13 +44,13 @@ export class MountedWeaponPrediction {
           try {
             weapon.random = cosmeticRandom;
             weapon.admitShot = null;
-            const shots = weapon.update(1 / 60, true,
+            const shots = weapon.update(stride / 60, true,
               { pressed, held: !towHeld && (pressed || this.controls.held(action)) },
               command.actions.includes('reload'), aim);
             if (advancesBarrel) owner.barrel += shots.length;
           } finally { weapon.random = random; weapon.admitShot = admission; }
         }
-      }, view);
+      }, view, stride);
       return this.tick;
     } catch (error) { this.restore(); throw error; }
   }

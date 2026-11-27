@@ -146,6 +146,8 @@ export class Droideka {
     this.closest = new THREE.Vector3();
     this.rootIndex = actor.bones.findIndex((bone) => bone.name.toLowerCase() === "dummyroot");
     this.animator = new DroidekaAnimator(this, actor, clips);
+    this._muzzleDirty = false;
+    this._muzzlePendingDt = 0;
   }
 
   // "stand" deployed, "crouch" (its rolled camera section) folding, rolled,
@@ -238,6 +240,13 @@ export class Droideka {
   }
 
   gunAt(out, selected = this.lastGun) {
+    if (this._muzzleDirty && this.muzzleActor) {
+      this._muzzleDirty = false;
+      this.muzzleActor.root.position.copy(this.position);
+      this.muzzleAnimator.update(this._muzzlePendingDt, this);
+      this._muzzlePendingDt = 0;
+      this.muzzleActor.root.updateMatrixWorld(true);
+    }
     const bone = this.physicalBarrels?.[selected?.index]?.[selected?.barrel]
       || this.gunBarrels?.[selected?.index]?.[selected?.barrel] || this.guns[selected?.index];
     if (!bone) return null;
@@ -247,9 +256,16 @@ export class Droideka {
 
   sampleMuzzles(dt) {
     if (!this.muzzleActor) return;
-    this.muzzleActor.root.position.copy(this.position);
-    this.muzzleAnimator.update(dt, this);
-    this.muzzleActor.root.updateMatrixWorld(true);
+    if (this.muzzleAnimator.transition > 0 || (this.mode === UNFOLD && this.muzzleAnimator.mode === BALL)) {
+      this.muzzleActor.root.position.copy(this.position);
+      this.muzzleAnimator.update(this._muzzlePendingDt + dt, this);
+      this._muzzlePendingDt = 0;
+      this._muzzleDirty = false;
+      this.muzzleActor.root.updateMatrixWorld(true);
+      return;
+    }
+    this._muzzleDirty = true;
+    this._muzzlePendingDt += dt;
   }
 
   // The next gun's visible muzzle, in turn: the page's cosmetic copy of a
@@ -332,6 +348,8 @@ export class Droideka {
     this.settled.copy(this.position);
     this.animator.reset(yaw);
     this.muzzleAnimator?.reset(yaw);
+    this._muzzleDirty = true;
+    this._muzzlePendingDt = 0;
   }
 
   // Mouse look: turning and pitching at MaxTurnSpeed per 2048 counts.
@@ -352,6 +370,12 @@ export class Droideka {
 
   enter(mode, carry = 0) {
     const was = this.mode;
+    if (was === BALL && mode === UNFOLD && this.muzzleActor) {
+      this.muzzleActor.root.position.copy(this.position);
+      this.muzzleAnimator.update(this._muzzlePendingDt, this);
+      this._muzzlePendingDt = 0;
+      this._muzzleDirty = false;
+    }
     this.mode = mode;
     // Only the walking steps play in reverse.
     if (mode < 5 || mode > 10) this.reverse = false;
@@ -360,7 +384,15 @@ export class Droideka {
       this.velocity.set(0, 0, 0);
       this.legs = 0;
     }
-    if (mode === BALL) this.spin = 0;
+    if (mode === BALL) {
+      this.spin = 0;
+      if (was !== BALL && this.muzzleActor) {
+        this.muzzleActor.root.position.copy(this.position);
+        this.muzzleAnimator.update(this._muzzlePendingDt, this);
+        this._muzzlePendingDt = 0;
+        this._muzzleDirty = false;
+      }
+    }
     if (mode === DEATH) this.blastClock = 0;
     if (mode === DEAD && was !== DEAD) this.onExploded();
   }

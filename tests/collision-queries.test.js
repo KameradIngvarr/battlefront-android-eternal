@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import { CollisionWorld, makeHit } from '../src/collision.js';
+import { sweep } from '../src/flight/model.js';
 
 function box(x, y, z, width, height, depth) {
   const g = new THREE.BoxGeometry(width, height, depth).translate(x, y, z);
@@ -134,4 +135,30 @@ test('bounded ray queries preserve nearest point, normal, live owner, ignored bo
       assert.equal(actual.body, expected.body); assert.equal(actual.terrain, expected.terrain);
     }
   }
+});
+
+test('flight sweep prefilter preserves contacts with terrain, buildings and moving bodies', () => {
+  const { world, bodies } = fixture(), rand = random();
+  const mesh = box(0, 0, 0, 4, 4, 4);
+  const moving = world.addMovingBody(world.createBodyShape(mesh.p, mesh.i, mesh.polygons), new THREE.Matrix4());
+  const reference = { cast: world.cast.bind(world) };
+  const hull = { quaternion: new THREE.Quaternion(), bounds: new THREE.Box3(new THREE.Vector3(-2, -.1, -2), new THREE.Vector3(2, 1, 2)),
+    system: { collision: world } };
+  let hits = 0, misses = 0;
+  for (let i = 0; i < 220; i++) {
+    bodies[i % bodies.length].body.enabled = i % 2 === 0;
+    world.moveBody(moving, new THREE.Matrix4().makeTranslation(rand() * 40 - 20, 2, rand() * 40 - 20));
+    hull.body = i % 3 === 0 ? moving : null;
+    hull.quaternion.setFromEuler(new THREE.Euler(rand(), rand() * 6, rand()));
+    const from = new THREE.Vector3(rand() * 50 - 25, rand() * 12, rand() * 50 - 25);
+    const to = from.clone().add(new THREE.Vector3(rand() * 10 - 5, -rand() * 10, rand() * 10 - 5));
+    const below = i % 2 ? -Infinity : 0;
+    hull.system.collision = reference;
+    const expected = sweep(hull, from, to, hull.quaternion, below, null, i % 3 === 1);
+    hull.system.collision = world;
+    const actual = sweep(hull, from, to, hull.quaternion, below, null, i % 3 === 1);
+    assert.deepEqual(actual, expected);
+    if (expected) hits++; else misses++;
+  }
+  assert.ok(hits > 0 && misses > 0);
 });

@@ -6,15 +6,86 @@
 // trap (src/traps.js, Endor's log traps) is the world's too: its phase (down,
 // being hauled up, cocked, swinging) and the tick it began, which the page
 // draws its clip from; its built state, health and team go as any building's.
+import { cacheBuildingStateTeam } from './snapshot-records.js';
 export const BUILDING_STATE_SCHEMA=7, TOW_STATE_SCHEMA=8, CREATURE_STATE_SCHEMA=9, CREATURE_STATE_ID=400000, TRAP_STATE_SCHEMA=10, TRAP_STATE_ID=500000;
 const encode=new TextEncoder(),decode=new TextDecoder('utf-8',{fatal:true});
-function make(id,generation,tick,schema,value){const payload=encode.encode(JSON.stringify(value));if(payload.length>900)throw Error('World presentation record too large');return {kind:'summary',id,generation,tick,schema,payload};}
+const buildingCache=new WeakMap(),creatureCache=new WeakMap(),trapCache=new WeakMap(),towCache=new WeakMap();
+function encodePayload(value){const payload=encode.encode(JSON.stringify(value));if(payload.length>900)throw Error('World presentation record too large');return payload;}
+function recordOf(id,generation,tick,schema,payload){return {kind:'summary',id,generation,tick,schema,payload};}
+function sameArray(a,b){if(!a||a.length!==b.length)return false;for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false;return true;}
 export function captureWorldPresentation(game,tick,epoch){
   const records=[];
-  for(const [index,b]of (game.live?.buildings||[]).entries())if(!(game.turretSeats?.turrets||[]).includes(b))records.push(make(200000+index,epoch,tick,7,[index,b.state,Number.isFinite(b.health)?b.health:null,b.team||0,b.mode??null,b.active||0,b.pulse||0,b.facing||0,b.yaw||0,b.servedHealth||false,b.servedAmmo||false]));
-  for(const [index,prop]of (game.live?.animated||[]).entries())if(prop.grabs?.length&&prop.slot>=0)records.push(make(CREATURE_STATE_ID+index,epoch,tick,CREATURE_STATE_SCHEMA,[index,...prop.state()]));
-  for(const [index,trap]of (game.live?.traps||[]).entries())records.push(make(TRAP_STATE_ID+index,epoch,tick,TRAP_STATE_SCHEMA,[index,...trap.stateRecord()]));
-  for(const v of game.vehicles?.vehicles||[])if(v.alive){const target=game.vehicles.vehicles[v.towTarget];records.push(make(300000+v.aiTarget.id,v.aiTarget.generation,tick,8,[v.aiTarget.id,target?.aiTarget.id||0,target?.aiTarget.generation||0,v.towLocal?.toArray()||[0,0,0],v.towLeg||'',v.towAngle||0,v.towWinding||0]));}
+  const turrets=game.turretSeats?.turrets;
+  const turretSet=turrets?.length?new Set(turrets):null;
+  const buildings=game.live?.buildings;
+  if(buildings){
+    for(let index=0;index<buildings.length;index++){
+      const b=buildings[index];
+      if(turretSet?.has(b))continue;
+      const state=b.state,health=Number.isFinite(b.health)?b.health:null,team=b.team||0,mode=b.mode??null,
+        active=b.active||0,pulse=b.pulse||0,facing=b.facing||0,yaw=b.yaw||0,
+        servedHealth=b.servedHealth||false,servedAmmo=b.servedAmmo||false;
+      let cached=buildingCache.get(b);
+      if(!cached||cached.index!==index||cached.state!==state||cached.health!==health||cached.team!==team
+        ||cached.mode!==mode||cached.active!==active||cached.pulse!==pulse||cached.facing!==facing
+        ||cached.yaw!==yaw||cached.servedHealth!==servedHealth||cached.servedAmmo!==servedAmmo){
+        const payload=encodePayload([index,state,health,team,mode,active,pulse,facing,yaw,servedHealth,servedAmmo]);
+        cacheBuildingStateTeam(payload,state,team);
+        cached={index,state,health,team,mode,active,pulse,facing,yaw,servedHealth,servedAmmo,payload};
+        buildingCache.set(b,cached);
+      }
+      records.push(recordOf(200000+index,epoch,tick,7,cached.payload));
+    }
+  }
+  const animated=game.live?.animated;
+  if(animated){
+    for(let index=0;index<animated.length;index++){
+      const prop=animated[index];
+      if(!prop.grabs?.length||!(prop.slot>=0))continue;
+      const s=prop.state();
+      let cached=creatureCache.get(prop);
+      if(!cached||cached.index!==index||!sameArray(cached.state,s)){
+        const payload=encodePayload([index,...s]);
+        cached={index,state:s,payload};
+        creatureCache.set(prop,cached);
+      }
+      records.push(recordOf(CREATURE_STATE_ID+index,epoch,tick,CREATURE_STATE_SCHEMA,cached.payload));
+    }
+  }
+  const traps=game.live?.traps;
+  if(traps){
+    for(let index=0;index<traps.length;index++){
+      const trap=traps[index];
+      const s=trap.stateRecord();
+      let cached=trapCache.get(trap);
+      if(!cached||cached.index!==index||!sameArray(cached.state,s)){
+        const payload=encodePayload([index,...s]);
+        cached={index,state:s,payload};
+        trapCache.set(trap,cached);
+      }
+      records.push(recordOf(TRAP_STATE_ID+index,epoch,tick,TRAP_STATE_SCHEMA,cached.payload));
+    }
+  }
+  const vehicles=game.vehicles?.vehicles;
+  if(vehicles){
+    for(let i=0;i<vehicles.length;i++){
+      const v=vehicles[i];
+      if(!v.alive)continue;
+      const target=vehicles[v.towTarget];
+      const id=v.aiTarget.id,targetId=target?.aiTarget.id||0,targetGen=target?.aiTarget.generation||0;
+      const lx=v.towLocal?.x??0,ly=v.towLocal?.y??0,lz=v.towLocal?.z??0;
+      const leg=v.towLeg||'',angle=v.towAngle||0,winding=v.towWinding||0;
+      let cached=towCache.get(v);
+      if(!cached||cached.id!==id||cached.targetId!==targetId||cached.targetGen!==targetGen
+        ||cached.lx!==lx||cached.ly!==ly||cached.lz!==lz||cached.leg!==leg
+        ||cached.angle!==angle||cached.winding!==winding){
+        const payload=encodePayload([id,targetId,targetGen,[lx,ly,lz],leg,angle,winding]);
+        cached={id,targetId,targetGen,lx,ly,lz,leg,angle,winding,payload};
+        towCache.set(v,cached);
+      }
+      records.push(recordOf(300000+id,v.aiTarget.generation,tick,8,cached.payload));
+    }
+  }
   return records;
 }
 export function applyWorldPresentation(game,record){

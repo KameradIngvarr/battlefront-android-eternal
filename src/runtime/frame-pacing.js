@@ -22,6 +22,33 @@ export class FramePacer {
   }
 }
 
+// The Android renderer and local world compete for the same CPU. Once the
+// world has fallen behind, stay at the lower cap for this battle: recovering
+// at 30 FPS alone doesn't show that 60 FPS is sustainable again.
+export class LocalRenderBudget {
+  constructor() { this.limited = false; this.resetSample(); }
+  resetSample() { this.sample = null; this.slowWindows = 0; }
+  limit(requested) {
+    const fps = Number(requested) || 0;
+    return this.limited ? Math.min(fps || 30, 30) : fps;
+  }
+  observe(time, tick, dropped) {
+    if (this.limited || !Number.isSafeInteger(dropped)) return false;
+    const previous = this.sample;
+    const elapsed = previous && time - previous.time;
+    if (!previous || elapsed > 2.5 || tick < previous.tick || dropped < previous.dropped) {
+      this.resetSample();
+      this.sample = { time, tick, dropped };
+      return false;
+    }
+    if (elapsed < 1) return false;
+    this.sample = { time, tick, dropped };
+    this.slowWindows = tick - previous.tick < elapsed * 56 ? this.slowWindows + 1 : 0;
+    this.limited = dropped - previous.dropped >= 6 || this.slowWindows >= 2;
+    return this.limited;
+  }
+}
+
 // Conservative dynamic resolution. Evaluate sustained frame pressure, not a
 // single shader compilation or OS hitch. Never repeatedly shrink the image to
 // try to fix a CPU-bound simulation. No localStorage writes while adapting.

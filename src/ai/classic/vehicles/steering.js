@@ -349,14 +349,18 @@ export function walkerInput(unit, request, aim, dt, env, out) {
     facingPoint(unit, req, null, false, 0, _aim);
     linearAim(unit, _aim, dt, c.MaxTurnSpeed ?? 2, c.MaxPitchSpeed ?? 0.5, false, angles);
     out.turn = angles.turn;
+    if (aim) {
+      linearAim(unit, aim, dt, c.MaxYawSpeed ?? 1, c.MaxPitchSpeed ?? 0.5, false, angles);
+      out.pitch = angles.pitch;
+    } else out.pitch = 0;
   } else if (aim) {
     linearAim(unit, aim, dt, c.MaxYawSpeed ?? 1, c.MaxPitchSpeed ?? 0.5, false, angles);
     out.turn = angles.turn;
-  } else out.turn = 0;
-  if (aim) {
-    linearAim(unit, aim, dt, c.MaxYawSpeed ?? 1, c.MaxPitchSpeed ?? 0.5, false, angles);
     out.pitch = angles.pitch;
-  } else out.pitch = 0;
+  } else {
+    out.turn = 0;
+    out.pitch = 0;
+  }
   // Walking on and going nowhere (the executor stationary while it has
   // asked to walk for 3 s, not held), or turning before it walks with a hull that has not
   // turned in 2 s (wedged where any turn swings it into a wall): back up
@@ -395,7 +399,8 @@ export function walkerInput(unit, request, aim, dt, env, out) {
     const p = unit.position;
     if (st.stuckAt && Math.hypot(p.x - st.stuckAt.x, p.z - st.stuckAt.z) < WALKER_STUCK_RADIUS) st.stuckCount += 1;
     else {
-      st.stuckAt = { x: p.x, z: p.z };
+      if (st.stuckAt) { st.stuckAt.x = p.x; st.stuckAt.z = p.z; }
+      else st.stuckAt = { x: p.x, z: p.z };
       st.stuckCount = 1;
     }
     if (st.stuckCount === 2) env.replan?.(false);
@@ -500,12 +505,17 @@ export function orbitInput(unit) {
 
 // -- the step -----------------------------------------------------------------------------------
 
+const _full = { forward: 0, right: 0, turn: 0, pitch: 0, up: 0, down: 0, brake: false, trick: false, immelmann: false, boost: false };
+
 // The AI input conversion for a seated control, in place of the soldier
 // analogs: returns out { forward, right, turn, pitch } and writes the
 // vehicle fields to unit.intent.
 export function seatAnalogs(unit, request, aim, dt, out, env) {
   out.forward = out.right = out.turn = out.pitch = 0;
-  const full = { forward: 0, right: 0, turn: 0, pitch: 0, up: 0, down: 0, brake: false };
+  const full = _full;
+  full.forward = 0; full.right = 0; full.turn = 0; full.pitch = 0;
+  full.up = 0; full.down = 0; full.brake = false;
+  full.trick = false; full.immelmann = false; full.boost = false;
   switch (unit.kind) {
     case 6:
       hoverInput(unit, request, aim, dt, env, full);

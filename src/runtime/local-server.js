@@ -4,7 +4,7 @@ import { WORLD_SETTINGS } from '../settings.js';
 
 // Transport-free local server, also used by the integration harness. A local
 // human has the same mailbox, action edges, seat leases and combat as online.
-export async function createLocalServer(game, {name='Player', send=()=>{}} = {}) {
+export async function createLocalServer(game, {name='Player', send=()=>{}, snapshotInterval=1} = {}) {
   const id='local';
   const position=game.playerUnit.position.clone(),yaw=game.soldier.aimYaw;
   const world=createMultiplayerWorld(game,{maxPlayers:1,armySize:null});
@@ -13,12 +13,12 @@ export async function createLocalServer(game, {name='Player', send=()=>{}} = {})
   const actor=world.players.get(id);
   actor.autoRespawn=!!game.policy.auto;
   if(game.policy.auto){actor.unit.soldier.spawn(position.x,position.y,position.z,yaw);actor.unit.presentation.reset();}
-  const host=createSnapshotHost({game,world,local:true});
+  const host=createSnapshotHost({game,world,local:true,snapshotInterval});
   host.addClient(id);host.setReady(id);host.setStarted(id,true);
   let running=false,stepping=false;
   const event=message=>send('events',JSON.stringify(message));
-  function publish(){
-    const out=host.publish();
+  function publish(droppedTicks = 0, interval = snapshotInterval){
+    const out=host.publish({droppedTicks,interval});
     if(out.faults.length)throw out.faults[0].error;
     for(const m of out.inputAcks)send('state',JSON.stringify({type:'input-ack',...m}));
     for(const m of out.edgeResults)event({type:'entity-edge-results',...m});
@@ -26,13 +26,18 @@ export async function createLocalServer(game, {name='Player', send=()=>{}} = {})
     for(const m of out.reliableEvents??[])event({type:'gameplay-events',tick:m.tick,records:m.records.map(r=>({...r,payload:btoa(String.fromCharCode(...r.payload))}))});
     for(const buffer of publicationBuffersFor(out,id))send('state',buffer);
   }
-  function step(){
+  function stepWorld(){
     const faults=host.advanceEdges();if(faults.length)throw faults[0].error;
     const tick=world.step();
     const consumed=host.consumedEdges(tick);if(consumed.length)throw consumed[0].error;
-    publish();return tick;
+    return tick;
   }
-  return {game,world,host,id,actor,step,publish,
+  function step(){
+    const tick=stepWorld();
+    publish(0, game.worldClock.stride ?? 1);
+    return tick;
+  }
+  return {game,world,host,id,actor,step,stepWorld,publish,
     get running(){return running;},get stepping(){return stepping;},
     welcome(){event({type:'entity-registry',registry:host.descriptor()});event({type:'welcome',epoch:1,snapshotMode:'snapshot-delta-v1',...world.player(id)});publish();},
     receive(label,raw){

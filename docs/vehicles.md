@@ -1009,7 +1009,9 @@ Hovers and flyers have none. `src/vehicle-water.js` follows the original:
   the water sets the clock back to the interval; nothing else does, so after
   the first second the amount comes every update, 600 a second at the
   original's 60 updates (the port deals that per second at any step). An AT-ST
-  (no MaxHealth: 1000) in deep water lasts under three seconds, an AT-AT
+  (no MaxHealth: the port gives AT-ST variants 6000, so two concussion
+  grenades cannot destroy a fresh walker) in deep water lasts about eleven
+  seconds, an AT-AT
   (30000) under a minute.
 - **The depth:** a walker's is its model's bounding sphere radius: 5.5 m for
   the AT-ST, so the water has to reach its cockpit. The droideka's is

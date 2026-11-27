@@ -59,25 +59,35 @@ const GONE_FADE = 0.5; // s
 // on a droideka takes more than one round's damage.
 const DROIDEKA_BALL = 0.65;
 const DROIDEKA_ORD = { at: [0, 1.0, 0.506], radius: 0.8, half: 1.0 };
-function soldierShapes(posture, s) {
+const soldierTemplateCache = new Map();
+function buildSoldierTemplates(s) {
   const S = Math.max(s, 1);
   const lift = 0.17 * (S - 1);
-  if (posture === "prone") {
-    return [
-      { type: "box", part: "body", at: [0, 0.2, -0.25 * s], half: [0.25, 0.2, 0.87 * s] },
-      { type: "sphere", part: "head", at: [-0.07, 0.28 * s, 0.75 * s], radius: 0.17 * S },
-    ];
+  return {
+    prone: [
+      { type: "box", part: "body", ax: 0, ay: 0.2, az: -0.25 * s, radius: 0, half: 0, hx: 0.25, hy: 0.2, hz: 0.87 * s },
+      { type: "sphere", part: "head", ax: -0.07, ay: 0.28 * s, az: 0.75 * s, radius: 0.17 * S, half: 0, hx: 0, hy: 0, hz: 0 },
+    ],
+    crouch: [
+      { type: "cylinder", part: "body", ax: 0, ay: 0.6 * s + lift, az: 0, radius: 0.35, half: 0.45 * s, hx: 0, hy: 0, hz: 0 },
+      { type: "sphere", part: "head", ax: -0.12, ay: 1.2 * s, az: 0.25, radius: 0.17 * S, half: 0, hx: 0, hy: 0, hz: 0 },
+    ],
+    stand: [
+      { type: "cylinder", part: "body", ax: 0, ay: 0.8 * s + lift, az: 0, radius: 0.35, half: 0.775 * s, hx: 0, hy: 0, hz: 0 },
+      { type: "sphere", part: "head", ax: -0.09, ay: 1.65 * s, az: 0.16, radius: 0.17 * S, half: 0, hx: 0, hy: 0, hz: 0 },
+    ],
+  };
+}
+const SOLDIER_TEMPLATES_1 = buildSoldierTemplates(1);
+soldierTemplateCache.set(1, SOLDIER_TEMPLATES_1);
+function soldierTemplates(s) {
+  if (s === 1) return SOLDIER_TEMPLATES_1;
+  let cached = soldierTemplateCache.get(s);
+  if (!cached) {
+    cached = buildSoldierTemplates(s);
+    soldierTemplateCache.set(s, cached);
   }
-  if (posture === "crouch") {
-    return [
-      { type: "cylinder", part: "body", at: [0, 0.6 * s + lift, 0], radius: 0.35, half: 0.45 * s },
-      { type: "sphere", part: "head", at: [-0.12, 1.2 * s, 0.25], radius: 0.17 * S },
-    ];
-  }
-  return [
-    { type: "cylinder", part: "body", at: [0, 0.8 * s + lift, 0], radius: 0.35, half: 0.775 * s },
-    { type: "sphere", part: "head", at: [-0.09, 1.65 * s, 0.16], radius: 0.17 * S },
-  ];
+  return cached;
 }
 // The broadphase sphere (bounds { center, radius }) around a body's first
 // `count` hit shapes: about the middle of their centres, reaching past the
@@ -199,7 +209,10 @@ export class Unit {
     this.input = { forward: 0, right: 0, turn: 0, pitch: 0, jump: false, crouch: false, prone: false, use: false, jetDirection: null };
     this.bounds = { center: new THREE.Vector3(), radius: 1 };
     this.rootScale = def.CollisionRootScale ?? 1;
+    this._shapeScale = this.rootScale;
+    this._shapeTemplates = soldierTemplates(this.rootScale);
     this.shapes = [0, 1].map(() => ({ type: "sphere", part: "body", center: new THREE.Vector3(), radius: 0, half: 0, yaw: 0, halfSize: new THREE.Vector3() }));
+    this._singleShape = [this.shapes[0]];
     // The set hitShapes() answers with; a rider's (riderHits, RIDER_SHAPES) are made
     // for his first exposed seat (no plain field: a worker's replica of the
     // unit carries neither).
@@ -263,7 +276,11 @@ export class Unit {
   hitShapes() {
     if (this.spheresTick !== this.tickCount) this.updateSpheres();
     const shapes = this.hitSet;
-    return this.shapeCount === shapes.length ? shapes : shapes.slice(0, this.shapeCount);
+    const count = this.shapeCount;
+    if (count === shapes.length) return shapes;
+    if (count === 1 && shapes === this.shapes) return (this._singleShape ||= [shapes[0]]);
+    this._riderSlices ||= [];
+    return (this._riderSlices[count] ||= shapes.slice(0, count));
   }
 
   // The posture whose shapes apply: standing in the air, crouched in a
@@ -320,20 +337,27 @@ export class Unit {
     } else {
       const sin = Math.sin(s.aimYaw);
       const cos = Math.cos(s.aimYaw);
-      const parts = soldierShapes(this.hitPosture, this.rootScale);
-      parts.forEach((part, i) => {
+      if (this._shapeScale !== this.rootScale) {
+        this._shapeScale = this.rootScale;
+        this._shapeTemplates = soldierTemplates(this.rootScale);
+      }
+      const parts = this._shapeTemplates[this.hitPosture] || this._shapeTemplates.stand;
+      const count = parts.length;
+      for (let i = 0; i < count; i++) {
+        const part = parts[i];
         const shape = this.shapes[i];
-        const [x, y, z] = part.at;
+        const x = part.ax;
+        const z = part.az;
         // The soldier's left is (cos yaw, 0, -sin yaw), forward (sin yaw, 0, cos yaw).
-        shape.center.set(p.x + cos * x + sin * z, p.y + y, p.z - sin * x + cos * z);
+        shape.center.set(p.x + cos * x + sin * z, p.y + part.ay, p.z - sin * x + cos * z);
         shape.type = part.type;
         shape.part = part.part;
-        shape.radius = part.radius || 0;
-        shape.half = part.type === "box" ? shape.halfSize.set(...part.half) : part.half || 0;
+        shape.radius = part.radius;
+        shape.half = part.type === "box" ? shape.halfSize.set(part.hx, part.hy, part.hz) : part.half;
         shape.yaw = s.aimYaw;
-      });
-      this.shapeCount = parts.length;
-      boundShapes(this.shapes, parts.length, this.bounds);
+      }
+      this.shapeCount = count;
+      boundShapes(this.shapes, count, this.bounds);
     }
     this.spheresTick = this.tickCount;
   }

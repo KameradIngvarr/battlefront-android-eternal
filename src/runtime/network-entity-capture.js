@@ -43,17 +43,28 @@ export function captureEntityTurret(turret,{tick,building=-1}){
 export class EntityWorldCapture {
  constructor(game,registry,{maxEntities=256,fireCounter=()=>0}={}){this.game=game;this.classes=reverse(registry.classes);this.weapons=reverse(registry.weapons);this.maxEntities=maxEntities;this.fireCounter=fireCounter;this.known=new Map();this.seats=new Map();this.leaseSerial=0;this.unsupported=[];this.items=game.items?new EntityItemCapture(game.items,registry.combat):null;this.remotes=new EntityRemoteCapture(game,registry.combat);}
  capture(tick){
-  const live=new Map(),records=[...(this.items?.capture(tick)??[]),...this.remotes.capture(tick)];this.unsupported=[];
+  const live=new Map();
+  const records=this.items?this.items.capture(tick):[];
+  const remotes=this.remotes.capture(tick);
+  for(let i=0;i<remotes.length;i++)records.push(remotes[i]);
+  this.unsupported=[];
   for(const unit of this.game.units.all()){
    if(!unit.soldier||!unit.combat||unit.removed)continue;
    const weapon=unit.combat.arsenal.current(0),record=captureEntitySoldier(unit,{tick,classId:required(this.classes,unit.className),weaponId:weapon?required(this.weapons,weapon.name):0,fireCounter:this.fireCounter(unit)});
-   if(unit.walker){const d=unit.soldier;Object.assign(record,{kind:'droideka',mode:d.mode,reverse:d.reverse,dead:d.dead,shieldOn:!!d.shield?.on,shield:d.shield?.value||0,time:d.time,roll:d.roll,lean:d.lean,legs:d.legs});}
+   if(unit.walker){const d=unit.soldier;record.kind='droideka';record.mode=d.mode;record.reverse=d.reverse;record.dead=d.dead;record.shieldOn=!!d.shield?.on;record.shield=d.shield?.value||0;record.time=d.time;record.roll=d.roll;record.lean=d.lean;record.legs=d.legs;}
    live.set(unit.id,record);records.push(record);
    // A seat names its mount by registry id: a hull or a stationary turret.
    // The same lease record covers both; the client resolves the id.
    const lease=unit.seat,mount=(lease?.vehicle||lease?.turret)?.aiTarget||null;
-   const signature=`${unit.generation}:${mount?.id||0}:${mount?.generation||0}:${lease?.index||0}`,old=this.seats.get(unit.id);
-   if(mount||old){if(old?.signature!==signature)this.seats.set(unit.id,{signature,record:{kind:'seat',id:unit.id,generation:unit.generation,tick,vehicleId:mount?.id||0,vehicleGeneration:mount?.generation||0,seatIndex:lease?.index||0,leaseVersion:++this.leaseSerial}});records.push(this.seats.get(unit.id).record);}
+   const old=this.seats.get(unit.id);
+   if(mount||old){
+    const mountId=mount?.id||0,mountGeneration=mount?.generation||0,seatIndex=lease?.index||0;
+    if(!old||old.generation!==unit.generation||old.mountId!==mountId||old.mountGeneration!==mountGeneration||old.seatIndex!==seatIndex){
+     const entry={generation:unit.generation,mountId,mountGeneration,seatIndex,record:{kind:'seat',id:unit.id,generation:unit.generation,tick,vehicleId:mountId,vehicleGeneration:mountGeneration,seatIndex,leaseVersion:++this.leaseSerial}};
+     this.seats.set(unit.id,entry);
+     records.push(entry.record);
+    }else records.push(old.record);
+   }
   }
   const system=this.game.vehicles;
   // A dying walker stays (its record says so); its crew pose has nothing to say.

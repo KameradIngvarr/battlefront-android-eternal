@@ -20,6 +20,14 @@ export class CollisionWorld {
     this.triBounds = triangleBounds(positions, indices);
     this.staticTriangles = new Array(indices.length / 3);
     this.terrain = terrainIndices?.length ? buildBVH(terrainPositions, terrainIndices) : null;
+    this.buildingBounds = this.bvh.getBoundingBox(new THREE.Box3());
+    this.terrainBounds = this.terrain?.getBoundingBox(new THREE.Box3());
+    this.rayBatchBox = new THREE.Box3();
+    this.rayBatchQuery = {
+      intersectsBounds: (bounds) => bounds.intersectsBox(this.rayBatchBox),
+      intersectsRange: (_offset, count, _contained, _depth, _node, bounds) =>
+        count > 0 && bounds.intersectsBox(this.rayBatchBox),
+    };
     this.terrainGrid = terrainIndices?.length ? new TriangleGrid(terrainPositions, terrainIndices) : null;
     this.lastGround = { x: NaN, z: NaN, top: NaN, hit: false, height: 0, normal: new THREE.Vector3() };
     this.box = new THREE.Box3();
@@ -46,9 +54,13 @@ export class CollisionWorld {
     this.gatherQuery = {
       intersectsBounds: (box) => box.intersectsBox(this.box),
       intersectsTriangle: (tri, index) => {
-        this.triBox.min.copy(tri.a).min(tri.b).min(tri.c);
-        this.triBox.max.copy(tri.a).max(tri.b).max(tri.c);
-        if (!this.triBox.intersectsBox(this.box)) return false;
+        const a = tri.a, b = tri.b, c = tri.c, box = this.box;
+        if ((a.x > b.x ? (a.x > c.x ? a.x : c.x) : (b.x > c.x ? b.x : c.x)) < box.min.x
+          || (a.x < b.x ? (a.x < c.x ? a.x : c.x) : (b.x < c.x ? b.x : c.x)) > box.max.x
+          || (a.y > b.y ? (a.y > c.y ? a.y : c.y) : (b.y > c.y ? b.y : c.y)) < box.min.y
+          || (a.y < b.y ? (a.y < c.y ? a.y : c.y) : (b.y < c.y ? b.y : c.y)) > box.max.y
+          || (a.z > b.z ? (a.z > c.z ? a.z : c.z) : (b.z > c.z ? b.z : c.z)) < box.min.z
+          || (a.z < b.z ? (a.z < c.z ? a.z : c.z) : (b.z < c.z ? b.z : c.z)) > box.max.z) return false;
         const id = this.gatherPolygonOf[index] + this.gatherOffset;
         let polygon = this.groups.get(id);
         if (!polygon) {
@@ -147,8 +159,11 @@ export class CollisionWorld {
     this.ray.set(origin, direction);
     let closest = far;
     let found = false;
-    for (const body of this.bodies) {
-      if (!body.moving || !body.enabled || body === ignoreBody || !this.ray.intersectsBox(body.bounds)) continue;
+    const ox = origin.x, oy = origin.y, oz = origin.z;
+    const invX = 1 / direction.x, invY = 1 / direction.y, invZ = 1 / direction.z;
+    for (let i = 0; i < this.bodies.length; i++) {
+      const body = this.bodies[i];
+      if (!body.moving || !body.enabled || body === ignoreBody || !raySegmentHitsBox(ox, oy, oz, invX, invY, invZ, body.bounds, closest)) continue;
       this.localRay.copy(this.ray).applyMatrix4(body.inverse);
       const hit = body.bvh.raycastFirst(this.localRay, THREE.DoubleSide, 0, closest);
       if (!hit) continue;
@@ -346,29 +361,52 @@ export class CollisionWorld {
     return this.terrain.raycastFirst(ray, THREE.DoubleSide, 0, far);
   }
 
+  // A synchronous batch of rays confined to one box can reuse this filter.
+  // Preserve body order so equally distant hits resolve as in a normal cast.
+  rayCandidates(box, ignoreBody, out) {
+    this.rayBatchBox.copy(box);
+    // The root can enclose a large expanse of empty air between platforms.
+    // Walk only the node boxes, without testing the triangles yet.
+    out.buildings = this.buildingBounds.intersectsBox(box) && this.bvh.shapecast(this.rayBatchQuery);
+    out.terrain = Boolean(this.terrainBounds?.intersectsBox(box) && this.terrain.shapecast(this.rayBatchQuery));
+    const bodies = out.bodies;
+    bodies.length = 0;
+    for (const body of this.bodies) {
+      if (body.enabled && body !== ignoreBody && body.bounds.intersectsBox(box)) bodies.push(body);
+    }
+    return out.buildings || out.terrain || bodies.length > 0;
+  }
+
   // First hit along a ray, against buildings, bodies, and terrain. The normal
   // faces back toward the ray's origin; `terrain` says the terrain was hit,
   // and `body` which body, if one was. A firing turret can exclude its own
   // live body without excluding nearby architecture or other turrets.
-  cast(origin, direction, far, out, ignoreBody = null, staticOnly = false) {
+  cast(origin, direction, far, out, ignoreBody = null, staticOnly = false, candidates = null) {
     this.ray.origin.copy(origin);
     this.ray.direction.copy(direction);
-    let hit = this.bvh.raycastFirst(this.ray, THREE.DoubleSide, 0, far);
+    let hit = candidates && !candidates.buildings ? null : this.bvh.raycastFirst(this.ray, THREE.DoubleSide, 0, far);
     out.body = null;
-    for (const body of this.bodies) {
-      if (!body.enabled || body === ignoreBody || (staticOnly && body.moving) || !this.ray.intersectsBox(body.bounds)) continue;
-      const ray = body.inverse ? this.localRay.copy(this.ray).applyMatrix4(body.inverse) : this.ray;
-      const near = body.bvh.raycastFirst(ray, THREE.DoubleSide, 0, hit ? hit.distance : far);
-      if (near && body.matrix) {
-        near.point.applyMatrix4(body.matrix);
-        near.face.normal.transformDirection(body.matrix);
-      }
-      if (near && (!hit || near.distance < hit.distance)) {
-        hit = near;
-        out.body = body;
+    const bodies = candidates?.bodies ?? this.bodies;
+    if (bodies.length) {
+      const ox = origin.x, oy = origin.y, oz = origin.z;
+      const invX = 1 / direction.x, invY = 1 / direction.y, invZ = 1 / direction.z;
+      for (let i = 0; i < bodies.length; i++) {
+        const body = bodies[i];
+        const closest = hit ? hit.distance : far;
+        if (!body.enabled || body === ignoreBody || (staticOnly && body.moving) || !raySegmentHitsBox(ox, oy, oz, invX, invY, invZ, body.bounds, closest)) continue;
+        const ray = body.inverse ? this.localRay.copy(this.ray).applyMatrix4(body.inverse) : this.ray;
+        const near = body.bvh.raycastFirst(ray, THREE.DoubleSide, 0, closest);
+        if (near && body.matrix) {
+          near.point.applyMatrix4(body.matrix);
+          near.face.normal.transformDirection(body.matrix);
+        }
+        if (near && (!hit || near.distance < hit.distance)) {
+          hit = near;
+          out.body = body;
+        }
       }
     }
-    const low = this.castTerrain(this.ray, hit ? hit.distance : far);
+    const low = candidates && !candidates.terrain ? null : this.castTerrain(this.ray, hit ? hit.distance : far);
     out.terrain = Boolean(low && (!hit || low.distance < hit.distance));
     if (out.terrain) {
       out.body = null;
@@ -586,4 +624,67 @@ export function makeHit() {
 
 export function makeGround() {
   return { height: 0, normal: new THREE.Vector3() };
+}
+
+/** Fast conservative AABB-vs-sphere rejection before Triangle.closestPointToPoint. */
+export function triOutsideSphere(tri, center, radiusSq) {
+  const a = tri.a, b = tri.b, c = tri.c;
+  const cx = center.x, cy = center.y, cz = center.z;
+  let lo = a.x < b.x ? (a.x < c.x ? a.x : c.x) : (b.x < c.x ? b.x : c.x);
+  let dx = cx < lo ? lo - cx : 0;
+  if (dx === 0) {
+    const hi = a.x > b.x ? (a.x > c.x ? a.x : c.x) : (b.x > c.x ? b.x : c.x);
+    if (cx > hi) dx = cx - hi;
+  }
+  const d2x = dx * dx;
+  if (d2x > radiusSq) return true;
+  lo = a.y < b.y ? (a.y < c.y ? a.y : c.y) : (b.y < c.y ? b.y : c.y);
+  let dy = cy < lo ? lo - cy : 0;
+  if (dy === 0) {
+    const hi = a.y > b.y ? (a.y > c.y ? a.y : c.y) : (b.y > c.y ? b.y : c.y);
+    if (cy > hi) dy = cy - hi;
+  }
+  const d2xy = d2x + dy * dy;
+  if (d2xy > radiusSq) return true;
+  lo = a.z < b.z ? (a.z < c.z ? a.z : c.z) : (b.z < c.z ? b.z : c.z);
+  let dz = cz < lo ? lo - cz : 0;
+  if (dz === 0) {
+    const hi = a.z > b.z ? (a.z > c.z ? a.z : c.z) : (b.z > c.z ? b.z : c.z);
+    if (cz > hi) dz = cz - hi;
+  }
+  return d2xy + dz * dz > radiusSq;
+}
+
+/** Scalar ray-segment [0, maxDist] vs world-space AABB slab test. */
+function raySegmentHitsBox(ox, oy, oz, invX, invY, invZ, box, maxDist) {
+  const min = box.min, max = box.max;
+  let tmin, tmax, tymin, tymax, tzmin, tzmax;
+  if (invX >= 0) {
+    tmin = (min.x - ox) * invX;
+    tmax = (max.x - ox) * invX;
+  } else {
+    tmin = (max.x - ox) * invX;
+    tmax = (min.x - ox) * invX;
+  }
+  if (invY >= 0) {
+    tymin = (min.y - oy) * invY;
+    tymax = (max.y - oy) * invY;
+  } else {
+    tymin = (max.y - oy) * invY;
+    tymax = (min.y - oy) * invY;
+  }
+  if (tmin > tymax || tymin > tmax) return false;
+  if (tymin > tmin || Number.isNaN(tmin)) tmin = tymin;
+  if (tymax < tmax || Number.isNaN(tmax)) tmax = tymax;
+  if (invZ >= 0) {
+    tzmin = (min.z - oz) * invZ;
+    tzmax = (max.z - oz) * invZ;
+  } else {
+    tzmin = (max.z - oz) * invZ;
+    tzmax = (min.z - oz) * invZ;
+  }
+  if (tmin > tzmax || tzmin > tmax) return false;
+  if (tzmin > tmin || Number.isNaN(tmin)) tmin = tzmin;
+  if (tzmax < tmax || Number.isNaN(tmax)) tmax = tzmax;
+  return tmax >= 0 && tmin <= maxDist && tmin < Infinity;
 }

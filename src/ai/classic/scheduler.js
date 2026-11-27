@@ -26,10 +26,13 @@ import * as THREE from "three";
 // controller's request and aim state, then posture/jet/droideka requests,
 // all written into unit.intent.
 
-const _toCamera = new THREE.Vector3();
-const _axis = new THREE.Vector3();
 const _aim = new THREE.Vector3();
 const _forward = new THREE.Vector3();
+let _camFov = NaN;
+let _camScale = NaN;
+let _camAspect = NaN;
+let _camTanV = 0;
+let _camTanH = 0;
 
 // Candidate budget for N controllers at cycle step t of C.
 export function candidateBudget(count, cycle, step) {
@@ -53,13 +56,22 @@ export function cameraAccepts(camera, point) {
   const scale = camera.zoom ?? 1;
   const near = camera.near ?? 0.1;
   const far = Math.min(camera.far ?? Infinity, 8 * scale + 70);
-  _toCamera.set(point.x - e[12], point.y - e[13], point.z - e[14]);
-  const depth = -_toCamera.dot(_axis.set(e[8], e[9], e[10]));
+  const tx = point.x - e[12];
+  const ty = point.y - e[13];
+  const tz = point.z - e[14];
+  const depth = -(tx * e[8] + ty * e[9] + tz * e[10]);
   if (!(near <= depth && depth <= far)) return false;
-  const tanV = Math.tan(((camera.fov ?? 60) * Math.PI) / 360) / scale;
-  const tanH = tanV * (camera.aspect ?? 1);
-  if (Math.abs(_toCamera.dot(_axis.set(e[0], e[1], e[2]))) > tanH * depth) return false;
-  if (Math.abs(_toCamera.dot(_axis.set(e[4], e[5], e[6]))) > tanV * depth) return false;
+  const fov = camera.fov ?? 60;
+  const aspect = camera.aspect ?? 1;
+  if (fov !== _camFov || scale !== _camScale || aspect !== _camAspect) {
+    _camFov = fov;
+    _camScale = scale;
+    _camAspect = aspect;
+    _camTanV = Math.tan((fov * Math.PI) / 360) / scale;
+    _camTanH = _camTanV * aspect;
+  }
+  if (Math.abs(tx * e[0] + ty * e[1] + tz * e[2]) > _camTanH * depth) return false;
+  if (Math.abs(tx * e[4] + ty * e[5] + tz * e[6]) > _camTanV * depth) return false;
   return true;
 }
 
@@ -72,6 +84,8 @@ export class ClassicScheduler {
     this.skips = 0; // LOD skips this cycle
     this.stats = { serviced: 0, skipped: 0, considered: 0, budget: 0 };
     this.analogOut = { forward: 0, right: 0, turn: 0, pitch: 0 };
+    this._snapshot = [];
+    this._inputOptions = { facing: false };
   }
 
   config() {
@@ -99,7 +113,9 @@ export class ClassicScheduler {
     stats.budget = budget;
     stats.considered = stats.serviced = stats.skipped = 0;
     // The list can change while servicing (a bot dies): walk a snapshot.
-    const list = controllers.slice();
+    const list = this._snapshot;
+    list.length = controllers.length;
+    for (let i = 0; i < controllers.length; i++) list[i] = controllers[i];
     for (let i = 0; i < list.length && stats.considered < budget; i++) {
       const controller = list[i];
       if (controller.processed) continue;
@@ -111,6 +127,7 @@ export class ClassicScheduler {
       controller.processed = true;
       stats.considered += 1;
     }
+    list.length = 0;
     this.serviceBudgets(losBudget);
   }
 
@@ -210,8 +227,9 @@ export class ClassicScheduler {
     const aimPoint = this.aimPoint(controller, step);
     const navInput = ai.navigationInput;
     const control = controller.navControl ?? ai.world.nav?.control?.(controller) ?? null;
+    this._inputOptions.facing = controller.facing;
     if (navInput && control) {
-      navInput(control, unit, intent, step, aimPoint, { facing: controller.facing });
+      navInput(control, unit, intent, step, aimPoint, this._inputOptions);
     } else {
       this.applyPosture(controller, unit, intent);
       const jet = controller.jet;
@@ -223,7 +241,7 @@ export class ClassicScheduler {
       const out = this.analogOut;
       out.forward = out.right = out.turn = out.pitch = 0;
       const analogs = ai.analogs;
-      if (analogs) analogs(unit, controller.request, aimPoint, step, out, { facing: controller.facing });
+      if (analogs) analogs(unit, controller.request, aimPoint, step, out, this._inputOptions);
       else fallbackAnalogs(unit, controller.request, aimPoint, step, out, controller.facing);
       intent.forward = out.forward;
       intent.right = out.right;

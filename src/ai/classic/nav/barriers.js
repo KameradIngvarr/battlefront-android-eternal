@@ -132,6 +132,9 @@ export class BarrierSet {
     this.work = null; // the planner's work counter while it is searching
     this.seg = {};
     this.hit = { distanceSq: 0, normal: vec() };
+    this._probe = { barrier: null };
+    this._scores = [0, 0, 0, 0];
+    this._cands = [vec(), vec(), vec(), vec()];
     for (const b of barriers) {
       const x0 = Math.floor((b.cx - b.bound) / cell);
       const x1 = Math.floor((b.cx + b.bound) / cell);
@@ -233,11 +236,12 @@ export class BarrierSet {
   // four edge projections of that barrier in order of distance, accepting
   // the first clear one. Changes x and z only. False if none is clear.
   correct(p, r, mask) {
-    const probe = { barrier: null };
+    const probe = this._probe;
+    probe.barrier = null;
     if (this.pointClear(p, r, mask, probe)) return true;
     const b = probe.barrier;
-    const scores = [0, 0, 0, 0];
-    const cands = [vec(), vec(), vec(), vec()];
+    const scores = this._scores;
+    const cands = this._cands;
     for (let i = 0; i < 4; i++) scores[i] = ejection(b, p, r, i, cands[i]);
     for (let attempt = 0; attempt < 4; attempt++) {
       let pick = 0;
@@ -263,12 +267,13 @@ export class BarrierSet {
   // barriers are tested against, so the final e is the nearest crossing and
   // normal (if given) is its edge normal. True when anything was crossed.
   obstruct(s, e, r, mask, normal = null) {
-    const dir = normalize(vec(e.x - s.x, e.y - s.y, e.z - s.z));
+    const dir = normalize(set(_obsDir, e.x - s.x, e.y - s.y, e.z - s.z));
     let seg = segment(s, e, this.seg);
     const grow = 2 * r;
-    const list = this.gather(Math.min(s.x, e.x) - grow, Math.min(s.z, e.z) - grow, Math.max(s.x, e.x) + grow, Math.max(s.z, e.z) + grow).slice();
+    const list = this.gather(Math.min(s.x, e.x) - grow, Math.min(s.z, e.z) - grow, Math.max(s.x, e.x) + grow, Math.max(s.z, e.z) + grow);
     let any = false;
-    for (const b of list) {
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
       if ((b.flags & mask) === 0) continue;
       if (!crossing(b, seg, r, this.work, this.hit)) continue;
       const d = Math.sqrt(this.hit.distanceSq);
@@ -283,12 +288,18 @@ export class BarrierSet {
   }
 }
 
+const _obsDir = vec();
+const _ejA = vec();
+const _ejC = vec();
+const _ejN = vec();
+const _detC = vec();
+
 // Ejection candidate i: the point of edge i (corner i to i+1 of
 // the footprint grown by r) nearest the flattened p, nudged 0.01 outward
 // along (Ez, 0, −Ex). Returns the squared distance as the candidate's score.
 export function ejection(b, p, r, i, out) {
-  const a = corner(b, i, r, 0, vec());
-  const c = corner(b, i > 2 ? 0 : i + 1, r, 0, vec());
+  const a = corner(b, i, r, 0, _ejA);
+  const c = corner(b, i > 2 ? 0 : i + 1, r, 0, _ejC);
   // Nearest point of segment a-c to (p.x, 0, p.z).
   const px = p.x, py = 0, pz = p.z;
   const ex = a.x - c.x, ey = a.y - c.y, ez = a.z - c.z;
@@ -306,7 +317,7 @@ export function ejection(b, p, r, i, out) {
     qx = c.x; qy = c.y; qz = c.z;
   }
   const score = (px - qx) * (px - qx) + (py - qy) * (py - qy) + (pz - qz) * (pz - qz);
-  const n = normalize(vec(c.z - a.z, 0, -(c.x - a.x)));
+  const n = normalize(set(_ejN, c.z - a.z, 0, -(c.x - a.x)));
   set(out, qx + 0.01 * n.x, qy, qz + 0.01 * n.z);
   return score;
 }
@@ -329,7 +340,7 @@ export function detour(b, p, q, r, left, right) {
   let bestLeft = 1;
   let bestRight = 1;
   let found = 0;
-  const c = vec();
+  const c = _detC;
   for (let i = 0; i < 4; i++) {
     corner(b, i, r, 0.5, c);
     let vx = c.x - p.x;

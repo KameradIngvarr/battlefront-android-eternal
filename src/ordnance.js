@@ -13,6 +13,20 @@ import { SniperTrace, sniperLook } from "./sniper-trace.js";
 export { boltLook, sniperLook };
 import { emitSound } from "./audio/events.js";
 
+const isAliveLife = (item) => item.life > 0;
+const isNotGone = (item) => !item.gone;
+function compactAlive(list, keep) {
+  let write = 0;
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (keep(item)) {
+      if (write !== i) list[write] = item;
+      write++;
+    }
+  }
+  list.length = write;
+}
+
 // What weapons fire, following the 2004 game.
 //
 // Bolts fly straight at Velocity for LifeSpan seconds, whatever their Gravity
@@ -481,13 +495,13 @@ export class Ordnance {
   update(dt, draw = true) {
     if (draw) this.renderer.begin();
     for (const beam of this.beams) this.stepBeam(beam, dt, draw);
-    this.beams = this.beams.filter(b => b.life > 0);
+    compactAlive(this.beams, isAliveLife);
     for (const bolt of this.bolts) this.stepBolt(bolt, dt, draw);
-    this.bolts = this.bolts.filter((b) => b.life > 0);
+    compactAlive(this.bolts, isAliveLife);
     for (const grenade of this.grenades) this.stepGrenade(grenade, dt);
-    this.grenades = this.grenades.filter((g) => !g.gone);
+    compactAlive(this.grenades, isNotGone);
     for (const round of this.rounds) this.stepRound(round, dt);
-    this.rounds = this.rounds.filter((r) => !r.gone);
+    compactAlive(this.rounds, isNotGone);
     if (draw) this.renderer.end();
   }
 

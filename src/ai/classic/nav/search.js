@@ -126,7 +126,8 @@ export class BarrierSearch {
     this.closed = [];
     this.live = 0; // search nodes allocated (open + closed)
     this.external = 0; // pool slots held elsewhere (tests; the pool is shared natively)
-    this.scratch = []; // points visited in the current expansion
+    this.scratchX = []; // points visited in the current expansion
+    this.scratchZ = [];
     this.start = vec();
     this.goal = vec();
     this.perpX = 0;
@@ -141,6 +142,7 @@ export class BarrierSearch {
     this.hit = { barrier: null, distanceSq: 0 };
     this.left = vec();
     this.right = vec();
+    this._to = vec();
   }
 
   get full() {
@@ -203,7 +205,8 @@ export class BarrierSearch {
   // is checked before each expansion only, so one expansion can overshoot.
   step(work) {
     while (!this.heap.empty && work.count < work.cap) {
-      this.scratch.length = 0;
+      this.scratchX.length = 0;
+      this.scratchZ.length = 0;
       const top = this.heap.top();
       if (same2(top, this.goal)) {
         this.finished = true;
@@ -224,17 +227,22 @@ export class BarrierSearch {
     if (depth >= DEPTH) return;
     const lateral = Math.abs(this.perpX * (x - this.goal.x) + this.perpZ * (z - this.goal.z));
     if (!(lateral <= this.lateral)) return;
-    for (const p of this.scratch) if (sameXZ(p.x, p.z, x, z)) return;
-    this.scratch.push({ x, y, z });
+    const sx = this.scratchX;
+    const sz = this.scratchZ;
+    for (let i = 0; i < sx.length; i++) if (sameXZ(sx[i], sz[i], x, z)) return;
+    sx.push(x);
+    sz.push(z);
     const from = parent;
-    if (this.barriers.nearest(from, { x, y, z }, this.radius, this.mask, this.hit)) {
-      const left = vec();
-      const right = vec();
-      const sides = detour(this.hit.barrier, from, { x, y, z }, this.radius, left, right);
+    const to = this._to;
+    to.x = x; to.y = y; to.z = z;
+    if (this.barriers.nearest(from, to, this.radius, this.mask, this.hit)) {
+      const sides = detour(this.hit.barrier, from, to, this.radius, this.left, this.right);
+      const lx = this.left.x, ly = this.left.y, lz = this.left.z;
+      const rx = this.right.x, ry = this.right.y, rz = this.right.z;
       // A side with no corner leaves the 2004 game's output uninitialized;
       // the port skips that branch.
-      if (sides & 1) this.expand(parent, left.x, left.y, left.z, depth + 1);
-      if (sides & 2) this.expand(parent, right.x, right.y, right.z, depth + 1);
+      if (sides & 1) this.expand(parent, lx, ly, lz, depth + 1);
+      if (sides & 2) this.expand(parent, rx, ry, rz, depth + 1);
       return;
     }
     const dx = f32(x - from.x);

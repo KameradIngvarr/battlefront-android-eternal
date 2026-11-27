@@ -30,7 +30,9 @@ export function createMultiplayerWorld(game, { maxPlayers = 64, armySize = 32 } 
   let humanTraceLeft = globalThis.process?.env?.BFE_TRACE_HUMAN === '1' ? 64 : 0;
   const traceHuman = value => { if (humanTraceLeft > 0) { humanTraceLeft--; console.log('network-human-trace', JSON.stringify(value)); } };
   const remoteWorld = game.createNetworkRemotes?.(maxPlayers);
-  const hitHistory = game.ordnance.hitHistory = new HitHistory(game.units);
+  const stride = game.worldClock.stride ?? 1;
+  const stepSeconds = stride / 60;
+  const hitHistory = game.ordnance.hitHistory = new HitHistory(game.units, 48, stride);
   // The headless game's original viewpoint is not an extra player. Its body,
   // spawned at load from the URL's side, leaves the world with it: every
   // client is sent its visibility, and would stand it at that spawn point.
@@ -184,7 +186,7 @@ export function createMultiplayerWorld(game, { maxPlayers = 64, armySize = 32 } 
       if(accepted){p.lastInputAt=performance.now();p.inputsStale=false;}return accepted;
     },
     step() {
-      const tick=game.worldClock.tick+1;
+      const tick=game.worldClock.tick+stride;
       hitHistory.capture(game.worldClock.tick);
       for(const p of players.values()) {
         p.spawn.ended = game.battle.gameOver;
@@ -220,7 +222,7 @@ export function createMultiplayerWorld(game, { maxPlayers = 64, armySize = 32 } 
         u=p.unit;
         // A body a death region took at once (a fall into Bespin's clouds after
         // bailing out) is not ticked; its respawn delay still runs out.
-        if(!u.alive && u.removed && u.deadTime<RESPAWN_DELAY) u.deadTime=Math.min(RESPAWN_DELAY,u.deadTime+1/60);
+        if(!u.alive && u.removed && u.deadTime<RESPAWN_DELAY) u.deadTime=Math.min(RESPAWN_DELAY,u.deadTime+stepSeconds);
         if(!u.alive && p.autoRespawn && u.deadTime+1e-6>=RESPAWN_DELAY)spawn(p,p.className,p.spawn.post);
         u=p.unit;
         if(!u.alive) { p.spawn.phase=!p.spawn.spawnedOnce?'unspawned':u.deadTime+1e-6>=RESPAWN_DELAY?'awaiting':'dying'; p.spawn.deadTime=u.deadTime; continue; }
@@ -249,7 +251,7 @@ export function createMultiplayerWorld(game, { maxPlayers = 64, armySize = 32 } 
           u.networkShots=fire.shots;
         } else { intent.buttons[0]=c.held('firePrimary')?1:0; intent.buttons[1]=c.held('fireSecondary')?1:0; }
         intent.brake=c.down.has('Space'); intent.up=c.down.has('Space')?1:0; intent.down=c.down.has('ControlLeft')?1:0;
-        const scale=Math.min(command.mouseScale ?? game.settings.mouseScale,2);
+        const scale=Math.min(command.mouseScale ?? game.settings.mouseScale,4);
         for(const [dx,dy] of command.look){const x=Math.max(-10000,Math.min(10000,dx)),y=Math.max(-10000,Math.min(10000,dy));if(u.combat.remotes?.active)u.combat.remotes.look(x,y,scale,command.invertMouse||false);else (u.soldier.lookRaw || u.soldier.look).call(u.soldier,x/u.combat.zoom,y/u.combat.zoom,scale,command.invertMouse || false);}
         if (u.seat) {
           if (u.seat.vehicle) {
@@ -260,8 +262,8 @@ export function createMultiplayerWorld(game, { maxPlayers = 64, armySize = 32 } 
             const keys=networkVehicleInput(u.seat.vehicle,u.seat.index,c,command);
             intent.flight=keys; intent.forward=keys.forward||0; intent.right=keys.right||0; intent.turn=keys.turn||0; intent.brake=Boolean(keys.brake);
           } else {
-            intent.turn += command.look.reduce((n,v)=>n+v[0],0)*scale*60 / 2048;
-            intent.pitch = -command.look.reduce((n,v)=>n+v[1],0)*scale*60 / 2048*(command.invertMouse?-1:1);
+            intent.turn += command.look.reduce((n,v)=>n+v[0],0)*scale / (2048*stepSeconds);
+            intent.pitch = -command.look.reduce((n,v)=>n+v[1],0)*scale / (2048*stepSeconds)*(command.invertMouse?-1:1);
           }
         } else if (intent.use && !u.combat.remotes?.active) {
           // What his E reaches, by the player's rules (src/boarding.js).

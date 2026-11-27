@@ -42,6 +42,7 @@ export function classicBinding(ai) {
 
 // The goal kind a mobile controller's state came from (the inverse of its
 // map), for the adapter below.
+const EMPTY_OPTS = {};
 const MOBILE_GOAL = new Map([[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6], [9, 8], [10, 9], [11, 10]]);
 
 // A thin adapter, until the controller code consults these
@@ -86,7 +87,7 @@ export function adaptClassicAI(ai) {
   // Nav's navigationInput (executor step plus analogs) and the plain
   // analog conversion.
   const analogs = ai.analogs;
-  ai.analogs = (unit, request, aim, dt, out, options = {}) => {
+  ai.analogs = (unit, request, aim, dt, out, options = EMPTY_OPTS) => {
     if (unit?.lease?.controllable === unit) return service.analogs(unit, request, aim, dt, out, options);
     if (analogs) return analogs(unit, request, aim, dt, out, options);
     return fallbackAnalogs(unit, request, aim, dt, out, options.facing);
@@ -94,11 +95,15 @@ export function adaptClassicAI(ai) {
   const navigationInput = ai.navigationInput;
   if (navigationInput) {
     const seatOut = { forward: 0, right: 0, turn: 0, pitch: 0 };
-    ai.navigationInput = (control, unit, intent, dt, aim = null, options = {}) => {
+    const navOpts = { facing: false, controller: null, stepped: true };
+    ai.navigationInput = (control, unit, intent, dt, aim = null, options = EMPTY_OPTS) => {
       if (unit?.lease?.controllable !== unit) return navigationInput(control, unit, intent, dt, aim, options);
       control.attach(unit);
       control.update(dt);
-      service.analogs(unit, control.request, aim, dt, seatOut, { ...options, controller: unit.controller, stepped: true });
+      navOpts.facing = options.facing;
+      navOpts.controller = unit.controller;
+      navOpts.stepped = true;
+      service.analogs(unit, control.request, aim, dt, seatOut, navOpts);
       intent.forward = seatOut.forward;
       intent.right = seatOut.right;
       intent.turn = seatOut.turn;
@@ -155,6 +160,36 @@ export class VehicleAI {
       if (typeof prior.board === "function" && Array.isArray(prior.vehicles)) this.legacySystem = prior;
     }
     if (!prior?.isVehicleAI) this.world.vehicles = this;
+    this._envCollision = null;
+    this._envWater = null;
+    this._envController = null;
+    const self = this;
+    this._envHeight = (x, z) => (self._envCollision.ground(x, z, 10000, _ground) ? _ground.height : -Infinity);
+    this._envWaterFn = (x, z) => (self._envWater.over?.(x, z) ? self._envWater.level : null);
+    this._envDangerCrosses = (a, b, r) => self.dangerCrosses(a, b, r);
+    this._envReplan = (another) => {
+      const ctrl = self._envController;
+      if (another) {
+        ctrl?.requestObjective?.(true);
+        return;
+      }
+      const helper = ctrl?.agent?.helper;
+      if (helper?.state === 6 && helper.destination) helper.goto(helper.destination.clone());
+    };
+    this._env = {
+      now: 0,
+      nav: null,
+      collision: null,
+      hasPath: false,
+      status: 0,
+      hasTarget: false,
+      minFlyHeight: -200,
+      maxFlyHeight: 200,
+      height: null,
+      water: null,
+      dangerCrosses: this._envDangerCrosses,
+      replan: this._envReplan,
+    };
   }
 
   get system() {
@@ -277,7 +312,7 @@ export class VehicleAI {
 
   // The AI input step's analog conversion for a seat (in place of the
   // soldier's).
-  analogs(unit, request, aim, dt, out, options = {}) {
+  analogs(unit, request, aim, dt, out, options = EMPTY_OPTS) {
     const controller = options.controller ?? unit.controller;
     // The path executor's step, unless the caller ran it (Nav's
     // navigationInput does; the scheduler's plain conversion does not).
@@ -289,30 +324,21 @@ export class VehicleAI {
     const world = this.world;
     const collision = world.collision ?? null;
     const water = world.water ?? this.system?.water ?? null;
-    const heights = this.flyHeights();
-    const env = {
-      now: this.now(),
-      nav: world.nav ?? null,
-      collision,
-      hasPath: Boolean(controller?.navControl?.executor ?? controller?.agent?.helper?.hasPath),
-      status: controller?.executorStatus ?? 0,
-      hasTarget: Boolean(controller?.target),
-      minFlyHeight: heights.min,
-      maxFlyHeight: heights.max,
-      height: collision?.ground ? (x, z) => (collision.ground(x, z, 10000, _ground) ? _ground.height : -Infinity) : null,
-      water: water ? (x, z) => (water.over?.(x, z) ? water.level : null) : null,
-      dangerCrosses: (a, b, r) => this.dangerCrosses(a, b, r),
-      // A walker its recovery cannot free plans its trip again, or asks for
-      // another post (steering.js).
-      replan: (another) => {
-        if (another) {
-          controller?.requestObjective?.(true);
-          return;
-        }
-        const helper = controller?.agent?.helper;
-        if (helper?.state === 6 && helper.destination) helper.goto(helper.destination.clone());
-      },
-    };
+    const h = this.controls()?.flyHeight;
+    this._envCollision = collision;
+    this._envWater = water;
+    this._envController = controller;
+    const env = this._env;
+    env.now = this.now();
+    env.nav = world.nav ?? null;
+    env.collision = collision;
+    env.hasPath = Boolean(controller?.navControl?.executor ?? controller?.agent?.helper?.hasPath);
+    env.status = controller?.executorStatus ?? 0;
+    env.hasTarget = Boolean(controller?.target);
+    env.minFlyHeight = h?.min ?? -200;
+    env.maxFlyHeight = h?.max ?? 200;
+    env.height = collision?.ground ? this._envHeight : null;
+    env.water = water ? this._envWaterFn : null;
     if (unit.kind === 2) this.walkerContacts(unit);
     return seatAnalogs(unit, request, aim, dt, out, env);
   }

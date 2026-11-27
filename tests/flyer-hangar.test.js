@@ -95,6 +95,20 @@ test('an obstacle ahead raises the point over its top and slows the craft', () =
   assert.ok(out.forward <= slowOf(f.v.flightConfig), `slowed: ${out.forward}`);
 });
 
+test('a bot rechecks a clear approach immediately when its terrain warning turns on', () => {
+  const { f, unit, ahead } = flying();
+  f.v.flightClock = ((3 - (f.v.aiTarget.id % 3)) % 3) / 60;
+  input(unit, ahead, flat);
+  const tower = new THREE.BoxGeometry(40, 90, 10).translate(0, 45, 60);
+  f.c.addBody(tower.attributes.position.array, tower.index.array, new Uint32Array(tower.index.count / 3));
+  f.v.flightClock += DT;
+  assert.ok(Math.abs(input(unit, ahead, flat).pitch) < .01);
+  f.v.terrainWarning = true;
+  assert.equal(input(unit, ahead, flat).pitch, .9);
+  f.v.terrainWarning = false;
+  assert.ok(input(unit, ahead, flat).pitch > .5, 'the obstacle was sampled and is no longer cached as clear');
+});
+
 test('on the climb out, a path that keeps its own heights, the craft flies the path as laid, under its roof', () => {
   const { unit, ahead } = flying(true);
   unit.steer.pathAltitude = true; unit.steer.pathOverride = true;

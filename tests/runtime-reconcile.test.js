@@ -299,6 +299,23 @@ test('replay starts with correction view context across a gap before fresh input
   assert.deepEqual(initial, original, 'replay does not modify its correction context');
 });
 
+test('30 Hz prediction consumes commands on the same boundaries as the authority', () => {
+  const pending = [3, 4, 7].map((tick, i) => ({
+    epoch: 1, sequence: i + 1, generation: 1, tick, down: ['KeyW'], actions: ['jump'], look: [[i, 0]],
+  }));
+  const mailbox = new InputMailbox(1);
+  for (const command of pending) mailbox.push(command);
+  const expected = [4, 6, 8].map(tick => {
+    const { down, actions, look } = mailbox.take(tick, 1);
+    return { tick, down, actions, look };
+  });
+  const replayed = [];
+  assert.equal(replayTicks(pending, 2, 1, [], (tick, { down, actions, look }) => {
+    replayed.push({ tick, down, actions, look });
+  }, {}, 2), 8);
+  assert.deepEqual(replayed, expected);
+});
+
 test('small corrections blend away over about 100 ms; large ones snap', () => {
   const smoother = new CorrectionSmoother();
   smoother.note(0, 0, 0, 0.2, 0, 0);

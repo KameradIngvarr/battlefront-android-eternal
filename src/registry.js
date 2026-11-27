@@ -28,10 +28,35 @@ export class Units {
     this.nextId = 1;
     this.alliances = new Map(); // "a:b" -> 1 / 0 / -1 overrides
     this.teams = null; // { relations, factions, capture } by team (src/ai/classic/spawning.js teamTable)
+    this._relLut = new Int8Array(256);
+    this._relDirty = false;
+    this._rebuildRelLut();
+  }
+
+  _rebuildRelLut() {
+    const lut = this._relLut;
+    const rel = this.teams?.relations;
+    const hasAlliances = this.alliances.size > 0;
+    for (let a = 0; a < 16; a++) {
+      const row = rel?.[a];
+      const base = a << 4;
+      for (let b = 0; b < 16; b++) {
+        let val;
+        if (a === b) val = a ? 1 : 0;
+        else if (!a || !b) val = 0;
+        else {
+          const set = hasAlliances ? this.alliances.get(a < b ? `${a}:${b}` : `${b}:${a}`) : undefined;
+          val = set ?? row?.[b] ?? -1;
+        }
+        lut[base | b] = val;
+      }
+    }
+    this._relDirty = false;
   }
 
   setTeams(table) {
     this.teams = table || null;
+    this._rebuildRelLut();
   }
 
   add(unit) {
@@ -72,6 +97,9 @@ export class Units {
 
   // Team a's relation to team b: 1 friend, 0 neutral, -1 enemy.
   relation(a, b) {
+    if (!this._relDirty && (a & 15) === a && (b & 15) === b) {
+      return this._relLut[(a << 4) | b];
+    }
     if (a === b) return a ? 1 : 0;
     if (!a || !b) return 0;
     const set = this.alliances.get(a < b ? `${a}:${b}` : `${b}:${a}`);
@@ -80,6 +108,7 @@ export class Units {
 
   setRelation(a, b, value) {
     this.alliances.set(a < b ? `${a}:${b}` : `${b}:${a}`, value);
+    this._rebuildRelLut();
   }
 
   // A locals team (faction Locals): the HUD draws it in the locals' colour.
@@ -96,12 +125,21 @@ export class Units {
   // Living units whose broadphase sphere meets the ball.
   query(center, radius, out = [], filter = null) {
     out.length = 0;
-    for (const unit of this.list) {
+    const list = this.list;
+    for (let i = 0; i < list.length; i++) {
+      const unit = list[i];
       if (!unit.alive) continue;
+      if (filter && !filter(unit)) continue;
+      if (unit.spheresTick !== unit.tickCount && unit.soldier && !unit.seat && !unit.held && unit.position) {
+        const p = unit.position;
+        const dx = p.x - center.x, dy = p.y - center.y, dz = p.z - center.z;
+        const margin = unit.rootScale > 1 ? 4 * unit.rootScale : 4;
+        const maxR = radius + margin;
+        if (dx * dx + dy * dy + dz * dz > maxR * maxR) continue;
+      }
       const s = unit.sphere;
       const reach = radius + s.radius;
       if (s.center.distanceToSquared(center) > reach * reach) continue;
-      if (filter && !filter(unit)) continue;
       out.push(unit);
     }
     return out;
@@ -119,17 +157,26 @@ export class Units {
     let found = null;
     let part = null;
     let shape = null;
-    for (const unit of this.list) {
+    const excludeArr = Array.isArray(exclude);
+    const list = this.list;
+    for (let i = 0; i < list.length; i++) {
+      const unit = list[i];
       // Soldiers on foot, and for rounds the riders they can see: anyone
       // else seated is inside his vehicle or turret, and vehicles and
       // turrets are struck through their collision bodies.
       if (!(unit.alive || (unit.dead && !unit.removed)) || !unit.hitShapes || unit.seat && !(riders && unit.seat.exposed)) continue;
-      if (unit === exclude || (Array.isArray(exclude) && exclude.includes(unit))) continue;
+      if (unit === exclude || (excludeArr && exclude.includes(unit))) continue;
       if (filter && !filter(unit)) continue;
+      if (unit.spheresTick !== unit.tickCount && unit.soldier && !unit.seat && !unit.held && unit.position) {
+        const margin = unit.rootScale > 1 ? 4 * unit.rootScale : 4;
+        if (segmentSphere(origin, direction, best, unit.position, margin) === null) continue;
+      }
       // Broadphase first: the unit's whole sphere.
       const s = unit.sphere;
       if (segmentSphere(origin, direction, best, s.center, s.radius) === null) continue;
-      for (const candidate of unit.hitShapes()) {
+      const shapes = unit.hitShapes();
+      for (let j = 0; j < shapes.length; j++) {
+        const candidate = shapes[j];
         const t = segmentShape(origin, direction, best, candidate);
         if (t !== null && t < best) {
           best = t;
@@ -261,21 +308,39 @@ export function segmentBox(origin, dir, far, center, half, yaw) {
   const lx = local.x * cos - local.z * sin;
   const lz = local.x * sin + local.z * cos;
   localDir.set(dir.x * cos - dir.z * sin, dir.y, dir.x * sin + dir.z * cos);
-  const o = [lx, local.y, lz];
-  const d = [localDir.x, localDir.y, localDir.z];
-  const h = [half.x, half.y, half.z];
   let near = 0;
   let farT = far;
-  for (let i = 0; i < 3; i++) {
-    if (Math.abs(d[i]) < 1e-12) {
-      if (Math.abs(o[i]) > h[i]) return null;
-      continue;
-    }
-    let t1 = (-h[i] - o[i]) / d[i];
-    let t2 = (h[i] - o[i]) / d[i];
-    if (t1 > t2) [t1, t2] = [t2, t1];
-    near = Math.max(near, t1);
-    farT = Math.min(farT, t2);
+  // X slab
+  if (Math.abs(localDir.x) < 1e-12) {
+    if (Math.abs(lx) > half.x) return null;
+  } else {
+    let t1 = (-half.x - lx) / localDir.x;
+    let t2 = (half.x - lx) / localDir.x;
+    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+    if (t1 > near) near = t1;
+    if (t2 < farT) farT = t2;
+    if (near > farT) return null;
+  }
+  // Y slab
+  if (Math.abs(localDir.y) < 1e-12) {
+    if (Math.abs(local.y) > half.y) return null;
+  } else {
+    let t1 = (-half.y - local.y) / localDir.y;
+    let t2 = (half.y - local.y) / localDir.y;
+    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+    if (t1 > near) near = t1;
+    if (t2 < farT) farT = t2;
+    if (near > farT) return null;
+  }
+  // Z slab
+  if (Math.abs(localDir.z) < 1e-12) {
+    if (Math.abs(lz) > half.z) return null;
+  } else {
+    let t1 = (-half.z - lz) / localDir.z;
+    let t2 = (half.z - lz) / localDir.z;
+    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+    if (t1 > near) near = t1;
+    if (t2 < farT) farT = t2;
     if (near > farT) return null;
   }
   return near;

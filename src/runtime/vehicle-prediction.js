@@ -11,7 +11,7 @@ function predictionCollision(source) {
     // CollisionWorld keeps synchronous query callbacks closed over itself.
     // Execute queries on that same owner so scalar scratch and callback state
     // agree; only collider publication is suppressed for predicted hulls.
-    for (const key of ['gather', 'gatherCache', 'cast', 'castMoving', 'ground', 'overlapsSphere']) {
+    for (const key of ['gather', 'gatherCache', 'cast', 'castMoving', 'ground', 'overlapsSphere', 'rayCandidates']) {
       if (typeof source[key] === 'function') view[key] = source[key].bind(source);
     }
     view.moveBody = () => {};
@@ -41,7 +41,7 @@ export function predictionVehicle(source) {
   return clone;
 }
 
-export function predictVehicle(source, pending, from, generation, held = []) {
+export function predictVehicle(source, pending, from, generation, held = [], stride = 1) {
   if (!source?.alive) return null;
   const vehicle = predictionVehicle(source), controls = new CommandControls();
   vehicle.predictionTick = from;
@@ -51,18 +51,26 @@ export function predictVehicle(source, pending, from, generation, held = []) {
     replayTicks(pending, from, generation, held, (_tick, command) => {
       controls.accept({ ...command, epoch: 1, sequence: command.tick });
       const input = networkVehicleInput(vehicle, 0, controls, command);
-      vehicle.captureTick();
-      // The world advances wheeled/repulsor collision at 120 Hz; flyers at 60 Hz.
-      if (vehicle.flying) vehicle.tick(1 / 60, input);
-      else { vehicle.tick(1 / 120, input); vehicle.tick(1 / 120, input); }
+      // The world advances wheeled/repulsor collision at 120 Hz (or 60 Hz when stride >= 2); flyers at 60 Hz.
+      if (vehicle.flying) {
+        for (let i = 0; i < stride; i++) {
+          vehicle.captureTick();
+          vehicle.tick(1 / 60, input);
+        }
+      } else {
+        const groundStep = stride >= 2 ? 1 / 60 : 1 / 120;
+        const substeps = stride >= 2 ? stride : 2 * stride;
+        vehicle.captureTick();
+        for (let i = 0; i < substeps; i++) vehicle.tick(groundStep, input);
+      }
       // A walker's legs keep up with its predicted hull, as the world's
       // aimTick advances them after its ticks; the cycle before this tick
       // draws them between the two (Vehicle.poseCrew).
       vehicle.walkFromPhase = vehicle.walkPhase; vehicle.walkFromBlend = vehicle.walkBlend;
-      vehicle.walk(1 / 60);
+      vehicle.walk(stride / 60);
       vehicle.predictionPath.set(command.tick, vehicle.position.clone());
       vehicle.predictionTick = command.tick;
-    });
+    }, {}, stride);
   } finally { source.body.enabled = enabled; }
   return vehicle;
 }

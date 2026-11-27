@@ -50,6 +50,14 @@ impulse responses (University of York, Apache-2.0) and uses
 [spaudiopy](https://github.com/chris-hld/spaudiopy) (MIT) to build the
 headphone decoder. Neither is stored in this repository.
 
+## Android debug package
+
+The Android shell uses AndroidX WebKit and its AndroidX runtime dependencies,
+the Kotlin standard library, and Apache Commons Compress and its Apache
+Commons dependencies. These components are available under the
+[Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+The APK includes their bundled notices alongside the project license.
+
 ## Acknowledgments
 
 [swbf-unmunge](https://github.com/PrismaticFlower/swbf-unmunge) by

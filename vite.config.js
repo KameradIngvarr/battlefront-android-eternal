@@ -9,9 +9,17 @@ export default defineConfig(({ mode }) => ({
   // public/ holds the extractor's retail-derived output. The desktop build
   // (--mode desktop) must never copy it into dist/, which gets packaged; the
   // app reads game data from the player's own folder instead.
-  publicDir: mode === "desktop" ? false : "public",
+  publicDir: ["desktop", "android"].includes(mode) ? false : "public",
   // Desktop packaging must not erase the browser playtest's live dist/.
-  build: { outDir: mode === "desktop" ? "dist-desktop" : "dist" },
+  build: { outDir: { desktop: "dist-desktop", android: "dist-android" }[mode] || "dist" },
+  plugins: mode === "android" ? [{
+    name: "android-html",
+    transformIndexHtml(html) {
+      // The Vite hot reload opt-out is only relevant to developer servers.
+      return html.replace(/<script>[\s\S]*?<\/script>/, "")
+        .replace("initial-scale=1.0", "initial-scale=1.0, viewport-fit=cover");
+    },
+  }] : [],
   worker: { format: "es" },
   server: {
     host: "127.0.0.1",

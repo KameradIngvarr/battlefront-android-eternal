@@ -1,9 +1,40 @@
 node_modules/
 dist/
 dist-desktop/
+dist-android/
+*.bfepack
+*.apk
+*.aab
+/android/.gradle/
+/android/.kotlin/
+/android/.idea/
+/android/.cxx/
+/android/build/
+/android/app/build/
+/android/app/release/
+/android/app/debug/
+/android/captures/
+/android/*.iml
+/android/*/*.iml
+/android/local.properties
+*.hprof
 .DS_Store
+Thumbs.db
 *.log
 __pycache__/
+.tmp/
+
+# Signing material, keystores, environment configs, and secrets.
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+.env
+.env.*
+/android/keystore.properties
+/android/app/google-services.json
 
 # Retail game data. Never commit an ISO, extract, or asset dump. The
 # extractor's output (public/maps, sides, common) is retail-derived too.

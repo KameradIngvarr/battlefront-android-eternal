@@ -1,0 +1,55 @@
+plugins {
+    id 'com.android.application' version '9.1.1'
+}
+
+android {
+    namespace = 'org.battlefronteternal.android'
+    compileSdk {
+        version = release(37) { minorApiLevel = 0 }
+    }
+    defaultConfig {
+        applicationId = 'org.battlefronteternal.android.dev'
+        minSdk = 29
+        targetSdk = 36
+        versionCode = 1
+        versionName = '0.1.0'
+    }
+    buildFeatures {
+        buildConfig = true
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.15.0'
+    implementation 'org.apache.commons:commons-compress:1.28.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20250517'
+}
+
+def engineRoot = rootProject.layout.projectDirectory.dir('..')
+def stageEngine = tasks.register('stageEngine', Sync) {
+    from(engineRoot.dir('dist-android')) {
+        include 'index.html', 'assets/**'
+    }
+    from(engineRoot) {
+        include 'LICENSE', 'THIRD-PARTY-NOTICES.md'
+        into 'licenses'
+    }
+    from(engineRoot.file('tools/content-version.json')) {
+        into 'licenses'
+    }
+    into layout.buildDirectory.dir('generated/bfeAssets')
+    doFirst {
+        def index = engineRoot.file('dist-android/index.html').asFile
+        if (!index.isFile() || !engineRoot.dir('dist-android/assets').asFile.isDirectory()) {
+            throw new GradleException('Run npm ci and npm run build:android from the repository root before assembling the APK.')
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.sources.assets.addStaticSourceDirectory('build/generated/bfeAssets')
+    }
+}
+tasks.named('preBuild').configure { dependsOn stageEngine }

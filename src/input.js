@@ -156,10 +156,11 @@ export const overlayChord = (event) => event.code === "Backquote" && (event.shif
 
 export class Controls {
   // bindings: the player's own keys (the keyBindings setting; setBindings).
-  constructor(element, { onLook = () => {}, onInput = null, bindings = null } = {}) {
+  constructor(element, { onLook = () => {}, onInput = null, bindings = null, pointerLock = true } = {}) {
     this.element = element;
     this.onLook = onLook;
     this.down = new Set();
+    this.touchDown = pointerLock ? null : new Set();
     this.queued = new ActionQueue();
     this.looks = [];
     // The spawn screen's choices (src/human-spawn.js), sent with the next
@@ -167,6 +168,7 @@ export class Controls {
     this.human = [];
     this.sequence = 0;
     this.onClear = null;
+    this.pointerLock = pointerLock;
     this.locked = false;
     this.enabled = true;
     this.lockListeners = new Set();
@@ -185,7 +187,7 @@ export class Controls {
     });
     window.addEventListener("blur", () => this.clear());
     element.addEventListener("click", () => {
-      if (this.enabled && !this.locked) this.lock();
+      if (this.pointerLock && this.enabled && !this.locked) this.lock();
     });
     element.addEventListener("contextmenu", (event) => event.preventDefault());
     window.addEventListener("mousedown", (event) => {
@@ -223,9 +225,7 @@ export class Controls {
     document.addEventListener("mousemove", (event) => {
       if (this.locked && this.enabled) {
         onInput?.(event);
-        if (this.looks.length >= 2048) { this.clear(); throw new Error("mouse command queue overflow"); }
-        this.looks.push([event.movementX, event.movementY]);
-        this.onLook(event.movementX, event.movementY);
+        this.look(event.movementX, event.movementY);
       }
     });
   }
@@ -235,6 +235,7 @@ export class Controls {
   // has one. Resolves whether the browser took the request (Chrome refuses
   // one without a user gesture, or too soon after Esc released the mouse).
   async lock() {
+    if (!this.pointerLock) return true;
     try {
       await this.element.requestPointerLock({ unadjustedMovement: true });
       return true;
@@ -289,8 +290,16 @@ export class Controls {
     return anyDown(this.down, plus) - anyDown(this.down, minus);
   }
 
+  look(dx, dy) {
+    if (!this.enabled || !Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    if (this.looks.length >= 2048) { this.clear(); throw new Error("look command queue overflow"); }
+    this.looks.push([dx, dy]);
+    this.onLook(dx, dy);
+  }
+
   clear() {
     this.down.clear();
+    this.touchDown?.clear();
     this.queued.clear();
     this.looks.length = 0;
     this.onClear?.();
@@ -300,8 +309,10 @@ export class Controls {
   // craft's keys while flying one.
   command(tick, epoch, generation) {
     const scheme = this.flightScheme?.();
+    const down = worldKeys(this.down, scheme ? flightKeys(scheme) : this.keys);
+    if (this.touchDown) for (const key of this.touchDown) if (!down.includes(key)) down.push(key);
     const command = { tick, epoch, generation, sequence: ++this.sequence,
-      down: worldKeys(this.down, scheme ? flightKeys(scheme) : this.keys), actions: [...this.queued], look: this.looks };
+      down, actions: [...this.queued], look: this.looks };
     if (this.human.length) command.human = this.human.splice(0);
     this.queued.clear(); this.looks = [];
     return this.decorateCommand?.(command) || command;

@@ -666,7 +666,7 @@ export class PageView {
     this.stage.frame(aspect, { x: top.x, top: top.y, bottom: bottom.y });
     if (map.w > 0 && map.h > 0) {
       const at = this.toNdc(map.x, map.y);
-      this.stage.placeMap({ x: at.x, y: at.y, w: (map.w / IW) * 2, h: (map.h / Math.max(this.hud.height, 1)) * 2 });
+      this.stage.placeMap({ x: at.x, y: at.y, w: (map.w / IW) * 2, h: (map.h / Math.max(this.hud.height, 1)) * 2, mobile: document.documentElement.classList.contains('bfe-android') });
     }
     const emblem = (node) => {
       const b = this.box(node);
@@ -1096,6 +1096,12 @@ html[data-bfe-theme="bf2"] .bfe-spawn { --bfe-spawn-mode: world; --bfe-spawn-pro
 .bfe-spawn-post-name.none { font-size: clamp(12px, 1.6vh, 15px); color: var(--bfe-text-faint); text-shadow: none; }
 .bfe-spawn-post-name.changed { animation: bfe-spawn-caption .45s cubic-bezier(.2, .8, .2, 1) both; }
 .bfe-spawn-map { position: relative; flex: 1 1 auto; min-height: 0; }
+@media (orientation: landscape) {
+  .bfe-android .bfe-spawn-frame { grid-template-columns: minmax(190px, 26%) minmax(0, 1fr) minmax(280px, 40%); }
+  .bfe-android .bfe-spawn-tactical { padding-top: 0; }
+  .bfe-android .bfe-spawn-tactical > .bfe-spawn-panel { display: none; }
+  .bfe-android .bfe-spawn-map { min-height: 0; }
+}
 
 /* SPAWN pressed: a flash as the camera drops in. */
 .bfe-spawn-flash { position: absolute; inset: 0; pointer-events: none; opacity: 0;

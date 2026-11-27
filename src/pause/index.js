@@ -52,7 +52,8 @@ const say = (strings, key, fallback) => String((key && strings[key]) || fallback
 // else's server).
 export function createPauseMenu({ hud, settings, controls = null, strings = {}, element = hud?.renderer?.domElement ?? null,
   onOpen = () => {}, onClose = () => {}, viewpoint = null, audioPanel = null, navigate = defaultNavigate,
-  closeWindow = () => window.close(), theme = new ClassicTheme(), clock = "auto", target = typeof window !== "undefined" ? window : null, restart = undefined } = {}) {
+  closeWindow = () => window.close(), theme = new ClassicTheme(), clock = "auto", target = typeof window !== "undefined" ? window : null,
+  restart = undefined, showExit = true } = {}) {
   let open = false;
   let openedAt = -Infinity;
   let openedBy = null;
@@ -78,7 +79,7 @@ export function createPauseMenu({ hud, settings, controls = null, strings = {}, 
       { id: "suicide", label: () => respawn?.label || say(strings, "game.pause.suicide", "RESPAWN"), action: () => ask("suicide") },
       ...(restart === false ? [] : [{ id: "restart", label: restart?.label || say(strings, "common.restart", "RESTART MISSION"), action: () => ask("restart") }]),
       { id: "quit", label: say(strings, "common.quit", "QUIT"), action: () => ask("quit") },
-      { id: "exit", label: say(strings, "common.quit2windows", "EXIT TO WINDOWS"), action: () => ask("exit") },
+      ...(showExit ? [{ id: "exit", label: say(strings, "common.quit2windows", "EXIT TO WINDOWS"), action: () => ask("exit") }] : []),
     ],
   });
   const screen = new MenuScreen({

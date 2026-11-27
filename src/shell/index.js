@@ -13,6 +13,7 @@ import { CanvasFonts } from "./text.js";
 import { showGate } from "./gate.js";
 import { reportPresence } from "../presence.js";
 import { pageGpu } from "../gpu-info.js";
+import { adoptAndroidDefaults, androidSuspended, isAndroid } from "../android/platform.js";
 
 // The front end: the page when the URL names no battle (src/launch.js;
 // docs/shell.md). Its menus are drawn by the page theme
@@ -83,7 +84,8 @@ export async function createShell({ query = location.search, parent = document.b
 
   const data = await loadShellData();
   const settings = new Settings();
-  settings.adoptGpuPreset(pageGpu().renderer);
+  if (isAndroid) adoptAndroidDefaults(settings);
+  else settings.adoptGpuPreset(pageGpu().renderer);
   const page = params.get("menus") !== "classic";
   const media = new ShellMedia({ data, settings, parent, screens: page ? PAGE_MEDIA : SCREEN_MEDIA });
   const fonts = new CanvasFonts({ fonts: data.fonts, pages: data.pages });
@@ -126,13 +128,13 @@ export async function createShell({ query = location.search, parent = document.b
   }
 
   // The sound's clock.
-  let last = performance.now();
+  let last = performance.now(), mediaFrame;
   const tick = (now) => {
     media.update(Math.min(Math.max((now - last) / 1000, 0), 0.25));
     last = now;
-    requestAnimationFrame(tick);
+    mediaFrame = requestAnimationFrame(tick);
   };
-  requestAnimationFrame(tick);
+  mediaFrame = requestAnimationFrame(tick);
 
   const first = params.get("screen") || "start";
   if (first === "start") {
@@ -178,6 +180,22 @@ export async function createShell({ query = location.search, parent = document.b
   stack.push(screens.main());
   if (initial !== "main" && screens[initial]) stack.push(screens[initial]());
   Object.assign(shell, { renderer, surface, stack, screens });
+  if (isAndroid) {
+    window.addEventListener("bfe-android-focus", () => {
+      if (androidSuspended()) media.audio.ctx?.suspend().catch(() => {});
+      else if (navigator.userActivation?.hasBeenActive) media.audio.unlock();
+    });
+    window.addEventListener("bfe-android-back", (event) => {
+      if (stack.screens.length > 1) {
+        event.preventDefault();
+        stack.key("Escape");
+      }
+    });
+    window.addEventListener("pagehide", () => {
+      shell.dispose();
+      media.audio.dispose();
+    }, { once: true });
+  }
   const mediaId = () => {
     const id = stack.screens.findLast((screen) => !screen.popup)?.id || "main";
     return id.startsWith("options") ? "options" : id.startsWith("mp") ? "mp" : id.startsWith("ia") ? "ia" : id;
@@ -216,6 +234,7 @@ export async function createShell({ query = location.search, parent = document.b
   };
   frame = requestAnimationFrame(draw);
   shell.dispose = () => {
+    cancelAnimationFrame(mediaFrame);
     cancelAnimationFrame(frame);
     unbind();
     theme?.dispose();

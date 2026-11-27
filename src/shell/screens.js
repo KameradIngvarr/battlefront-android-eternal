@@ -1,6 +1,7 @@
 import { onlineNotice } from './online-notice.js';
 import { MenuScreen, Rows, List, Button, Text, HorizontalButtons, optionsMenu, confirmPopup, okPopup } from "../menus/index.js";
 import { launchUrl, MAX_PLAYLIST } from "../launch.js";
+import { androidContentUrl, isAndroid } from "../android/platform.js";
 import { directConnect } from "./direct-connect.js";
 import { hostDialog } from "./host-dialog.js";
 import { profileDialog, cleanPlayerName, DEFAULT_PLAYER_NAME } from "./profile-dialog.js";
@@ -139,7 +140,7 @@ export function createScreens({ data, settings, media, query = "", navigate = (u
   ]);
   const integrations = globalThis.bfeDesktop?.integrations;
   const options = () => optionsMenu({ settings, strings,
-    online: push(browser ? serverList : () => network("ONLINE")),
+    online: isAndroid ? null : push(browser ? serverList : () => network("ONLINE")),
     integrations: integrations ? push(() => integrationsPage({ bridge: integrations, strings })) : null,
     credits: notice("BATTLEFRONT ETERNAL\nA fan-made mod for the Steam versions of\nStar Wars: Battlefront (2004) and Battlefront II (2005).\nBattlefront II support is planned."),
   });
@@ -222,12 +223,16 @@ export function createScreens({ data, settings, media, query = "", navigate = (u
   const main = () => {
     const screen = rowScreen("main", say("ifs.main.title", "MAIN MENU"), [
       { id: "sp", label: "SINGLEPLAYER", action: push(singleplayer) },
-      { id: "mp", label: "MULTIPLAYER", action: push(multiplayer) },
+      ...(isAndroid ? [] : [{ id: "mp", label: "MULTIPLAYER", action: push(multiplayer) }]),
       { id: "options", label: "OPTIONS", action: push(options) },
       { id: "profile", label: "PROFILE MANAGEMENT", action: push(profile) },
-      { id: "export-content", label: "EXPORT CONTENT", action: transferContent("export") },
-      { id: "import-content", label: "IMPORT CONTENT", action: transferContent("import") },
-      { id: "quit", label: "EXIT TO WINDOWS", action: exit },
+      ...(isAndroid
+        ? [{ id: "import-content", label: "IMPORT CONTENT", action: () => navigate(androidContentUrl) }]
+        : [
+          { id: "export-content", label: "EXPORT CONTENT", action: transferContent("export") },
+          { id: "import-content", label: "IMPORT CONTENT", action: transferContent("import") },
+          { id: "quit", label: "EXIT TO WINDOWS", action: exit },
+        ]),
     ], { at: [0.5, 0.65], y: 30, x: 0, width: 250, rotY: -30, rotX: -20, rotZ: 1, order: "XYZ" });
     screen.widget("rows").listCount = 7;
     screen.widgets.pop();

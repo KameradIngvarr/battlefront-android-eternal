@@ -7,6 +7,7 @@ const OVERRIDES = {
   tier: ["aiDifficulty", (v) => String(v)],
   heroes: ["aiHeroes", (v) => (v ? "1" : "0")],
   size: ["battleSize", (v) => String(v)],
+  rate: ["physicsRate", (v) => String(v)],
   scale: ["renderScale", (v) => String(v)],
   sens: ["mouseSensitivity", (v) => String(v)],
   invert: ["invertMouse", (v) => (v ? "1" : "0")],

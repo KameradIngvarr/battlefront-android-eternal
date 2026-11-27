@@ -282,6 +282,13 @@ export class SpawnStage {
     if (!at) return false;
     const t = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
     let radius = Math.max((slot.w / 2) * at.distanceTo(camera.position) * t * camera.aspect * MAP_FILL, 0.05);
+    if (slot.mobile) {
+      radius = Math.min(radius * 1.2, (slot.h / 2) * at.distanceTo(camera.position) * t * 1.1);
+      this.map.place(at, radius, camera.position);
+      this.mapPlaced = true;
+      this.rig.update(0);
+      return true;
+    }
     const floor = this.map.lampHeight + MAP_LIFT;
     const top = slot.y + slot.h / 2;
     const center = new THREE.Vector3();

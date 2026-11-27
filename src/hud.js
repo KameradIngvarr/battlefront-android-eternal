@@ -903,7 +903,8 @@ export class BattleHud extends InterfaceSurface {
     const age = line === this.prompt?.line ? this.prompt.age : 0;
     const font = "gamefont_small";
     const a = PROMPT_ALPHA * Math.min(1, age / PROMPT_FADE_IN);
-    this.fonts.draw(this.batch, this.anchor(0.5, PROMPT_Y, false), 0, -this.fonts.capsMiddle(font), line, font, alpha(WHITE, a), 2);
+    const y = this.touchLayout ? this.touchLayout.top - .045 : PROMPT_Y;
+    this.fonts.draw(this.batch, this.anchor(0.5, y, false), 0, -this.fonts.capsMiddle(font), line, font, alpha(WHITE, a), 2);
   }
 
   // The prompt's line for the craft he holds now, or null.
@@ -1016,7 +1017,10 @@ export class BattleHud extends InterfaceSurface {
   // second and blend back over the next. Gone once the game is over.
   drawStats() {
     if (!this.statValues || this.statsLeft <= 0 || this.battle?.gameOver) return;
-    const m = this.anchor(0, .5);
+    const touch = this.touchLayout;
+    const m = touch
+      ? this.anchor(Math.max(SAFE, touch.insetLeft) + .13, touch.top - .21, false)
+      : this.anchor(0, .5);
     const fade = Math.min(1, this.statsLeft);
     const fh = this.fonts.lineHeight("gamefont_small") * STAT_SCALE;
     const half = (STAT_ICON[1] - STAT_ICON[0]) / 2;
@@ -1034,7 +1038,8 @@ export class BattleHud extends InterfaceSurface {
 
   drawSquadCommand() {
     if (this.commandLeft <= 0) return;
-    const m = this.anchor(1, 1);
+    const touch = this.touchLayout;
+    const m = touch ? this.anchor(.95, touch.top - .02, false) : this.anchor(1, 1);
     ["MOVE OUT", "HOLD POSITION", "FOLLOW ME", "AT EASE"].forEach((label, i) => {
       this.fonts.draw(this.batch, m, 0, -80 + i * 18, label, "gamefont_tiny", alpha(WHITE, this.commandLeft / 2 * (i === this.command ? 1 : .5)), 1);
     });
@@ -1063,7 +1068,9 @@ export class BattleHud extends InterfaceSurface {
       const other = [...post.counts.keys()].find((team) => team !== post.toward && post.counts.get(team) > 0);
       if (post.contested && other && Math.floor(this.time * 2) % 2) top = RELATION[posts.relation(other)];
     }
-    const m = this.anchor(1, 0.5).multiply(translate(0, -30));
+    const touch = this.touchLayout;
+    const m = (touch ? this.anchor(.95, Math.min(.46, touch.top - .12), false) : this.anchor(1, .5))
+      .multiply(translate(0, -30));
     const texture = this.texture("hud_flag_timer");
     p = THREE.MathUtils.clamp(p, 0, 1);
     if (p > 0) this.batch.quad(m, -64, 0, 0, 64 * p, texture, [0, 0, 1, p], top);
@@ -1089,7 +1096,13 @@ export class BattleHud extends InterfaceSurface {
       return;
     }
 
-    const m = this.anchor(0, 1).multiply(translate(MINIMAP_CENTER, -MINIMAP_CENTER));
+    const touch = this.touchLayout;
+    const scale = touch ? Math.min(.82, .22 * this.height / MINIMAP_SIZE) : 1;
+    const m = touch
+      ? this.anchor(.25, .03, false)
+        .multiply(translate(MINIMAP_CENTER * scale, MINIMAP_CENTER * scale))
+        .scale(new THREE.Vector3(scale, scale, 1))
+      : this.anchor(0, 1).multiply(translate(MINIMAP_CENTER, -MINIMAP_CENTER));
     const half = MINIMAP_SIZE / 2;
     // The map's texture coordinates at the minimap's corners: the soldier at
     // the centre, mapRange to the rim, turned.
@@ -1266,15 +1279,21 @@ export class BattleHud extends InterfaceSurface {
   }
 
   drawMessages() {
-    const lh = this.fonts.lineHeight("gamefont_tiny");
+    const font = "gamefont_tiny";
+    const lh = this.fonts.lineHeight(font);
+    const touch = this.touchLayout;
     // Keep the command list legible while both bottom-right overlays live.
-    const m = this.anchor(1, 0.9).multiply(translate(0, this.commandLeft > 0 ? -76 : 0));
-    const lines = this.messages;
+    const m = touch ? this.anchor((touch.left + touch.right) / 2, touch.bottom - .065, false)
+      : this.anchor(1, 0.9).multiply(translate(0, this.commandLeft > 0 ? -76 : 0));
+    const lines = touch ? this.messages.slice(-3) : this.messages;
+    const maxWidth = touch ? Math.max(1, (touch.right - touch.left) * IW - 16) : Infinity;
     lines.forEach((line, i) => {
       const fromBottom = lines.length - 1 - i;
       const y = -lh - fromBottom * MESSAGE_PITCH + this.scroll;
       const a = Math.min((MESSAGE_LIFE - line.age) / 0.5, 1);
-      this.fonts.draw(this.batch, m, 0, y, line.text, "gamefont_tiny", alpha(line.color, a), 1);
+      const width = touch ? this.fonts.width(font, line.text) + line.text.length / 2 : 0;
+      const scale = touch ? Math.min(1, maxWidth / Math.max(1, width)) : 1;
+      this.fonts.draw(this.batch, m, 0, y, line.text, font, alpha(line.color, a), touch ? 2 : 1, scale, scale);
     });
   }
 

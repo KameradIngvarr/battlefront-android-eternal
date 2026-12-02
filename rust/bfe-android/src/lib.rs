@@ -1132,8 +1132,18 @@ impl RenderRuntime {
                     ACTION_SCOREBOARD => {
                         battle.handle_key("Tab", down, false, &mut self.settings);
                     }
-                    ACTION_HERO_ACCEPT if down => battle.respond_hero_offer(true),
-                    ACTION_HERO_DECLINE if down => battle.respond_hero_offer(false),
+                    ACTION_HERO_ACCEPT if down => {
+                        battle.respond_hero_offer(true);
+                        if let Ok(mut offer) = HERO_OFFER.lock() {
+                            offer.clear();
+                        }
+                    }
+                    ACTION_HERO_DECLINE if down => {
+                        battle.respond_hero_offer(false);
+                        if let Ok(mut offer) = HERO_OFFER.lock() {
+                            offer.clear();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1281,8 +1291,18 @@ impl RenderRuntime {
                 ACTION_BLOCK => {
                     trigger_input(&mut battle.input, Some(InputTrigger::Key(KeyCode::KeyF)), down);
                 }
-                ACTION_HERO_ACCEPT if down => battle.respond_hero_offer(true),
-                ACTION_HERO_DECLINE if down => battle.respond_hero_offer(false),
+                ACTION_HERO_ACCEPT if down => {
+                    battle.respond_hero_offer(true);
+                    if let Ok(mut offer) = HERO_OFFER.lock() {
+                        offer.clear();
+                    }
+                }
+                ACTION_HERO_DECLINE if down => {
+                    battle.respond_hero_offer(false);
+                    if let Ok(mut offer) = HERO_OFFER.lock() {
+                        offer.clear();
+                    }
+                }
                 ACTION_ZOOM => {
                     let trig = first_or(&battle.input.device.ground.zoom, InputTrigger::Key(KeyCode::KeyZ));
                     trigger_input(&mut battle.input, trig, down);
@@ -1542,7 +1562,14 @@ impl RenderRuntime {
                             Ordering::Release,
                         );
                         if let Ok(mut offer) = HERO_OFFER.lock() {
-                            *offer = battle.active_hero_offer().unwrap_or_default();
+                            *offer = if in_gameplay {
+                                battle
+                                    .active_hero_offer()
+                                    .map(|(hero, secs)| format!("{hero}|{secs}"))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
                         }
 
                         let fb = battle.scene.canvas.framebuffer;
@@ -1612,6 +1639,14 @@ impl RenderRuntime {
             }
         }
 
+        if !matches!(self.state, EngineState::Battle(_)) {
+            if let Ok(mut offer) = HERO_OFFER.lock() {
+                if !offer.is_empty() {
+                    offer.clear();
+                }
+            }
+        }
+
         match outcome {
             StepOutcome::None => {}
             StepOutcome::Shell(t) => self.apply_shell_transition(t),
@@ -1675,8 +1710,18 @@ impl RenderRuntime {
     }
 }
 
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "unknown panic"
+    }
+}
+
 fn ensure_render_thread(files_dir: PathBuf) -> Sender<RenderCommand> {
-    let mut host = host_state().lock().expect("host mutex poisoned");
+    let mut host = host_state().lock().unwrap_or_else(|e| e.into_inner());
     host.files_dir = Some(files_dir.clone());
     if host
         ._render_thread
@@ -1710,15 +1755,40 @@ fn render_thread_main(files_dir: PathBuf, rx: Receiver<RenderCommand>) {
 
         if should_sleep_block {
             let Ok(cmd) = rx.recv() else { break };
-            handle_command(&mut runtime, cmd);
-            while let Ok(cmd) = rx.try_recv() {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 handle_command(&mut runtime, cmd);
+            })) {
+                let msg = panic_text(&*payload);
+                log::error!("Recovered panic in bfe-render command: {msg}");
+                set_last_error(format!("Recovered render command panic: {msg}"));
+            }
+            while let Ok(cmd) = rx.try_recv() {
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_command(&mut runtime, cmd);
+                })) {
+                    let msg = panic_text(&*payload);
+                    log::error!("Recovered panic in bfe-render command: {msg}");
+                    set_last_error(format!("Recovered render command panic: {msg}"));
+                }
             }
         } else {
             while let Ok(cmd) = rx.try_recv() {
-                handle_command(&mut runtime, cmd);
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_command(&mut runtime, cmd);
+                })) {
+                    let msg = panic_text(&*payload);
+                    log::error!("Recovered panic in bfe-render command: {msg}");
+                    set_last_error(format!("Recovered render command panic: {msg}"));
+                }
             }
-            runtime.step_frame();
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.step_frame();
+            })) {
+                let msg = panic_text(&*payload);
+                log::error!("Recovered panic in bfe-render step_frame: {msg}");
+                set_last_error(format!("Recovered render frame panic: {msg}"));
+                runtime.state = EngineState::Shell;
+            }
             let wait = runtime.pacer.wait();
             if wait > 0.0005 {
                 thread::sleep(Duration::from_secs_f64(wait.min(0.016)));
@@ -1763,6 +1833,10 @@ fn handle_command(runtime: &mut RenderRuntime, cmd: RenderCommand) {
         RenderCommand::Pause => {
             runtime.paused = true;
             PAUSED_FLAG.store(true, Ordering::Release);
+            IN_GAMEPLAY.store(false, Ordering::Release);
+            if let Ok(mut offer) = HERO_OFFER.lock() {
+                offer.clear();
+            }
             runtime.stick_held = [false; 4];
             runtime.sprint_held = false;
             runtime.fire_primary_held = false;
@@ -1980,7 +2054,7 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeSurface
             return;
         }
         let tx = {
-            let mut host = host_state().lock().expect("host mutex poisoned");
+            let mut host = host_state().lock().unwrap_or_else(|e| e.into_inner());
             if host
                 ._render_thread
                 .as_ref()
@@ -2032,10 +2106,10 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeSurface
     _env: JNIEnv,
     _class: JClass,
 ) {
-    if let Some(tx) = host_state().lock().ok().and_then(|h| h.render_tx.clone()) {
+    if let Some(tx) = host_state().lock().unwrap_or_else(|e| e.into_inner()).render_tx.clone() {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         if tx.send(RenderCommand::SurfaceDestroyed(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(Duration::from_millis(2500));
+            let _ = ack_rx.recv_timeout(Duration::from_millis(1000));
         }
     }
 }

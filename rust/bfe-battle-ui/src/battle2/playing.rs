@@ -269,6 +269,11 @@ pub(super) const HERO_OFFER_KEY: &str = "add5467c";
 /// The game's hero offer (`player1.heroSelect`): "Play as <hero>?" and the whole seconds left to take
 /// it, while a hero is offered to the player, as its HUD shows them.
 fn hero_offer(p: &mut Painter<'_>, v: &BattleView<'_>, keys: &[String; 2]) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (p, v, keys);
+        return;
+    }
     let Some(offer) = v.hero_offer else {
         return;
     };

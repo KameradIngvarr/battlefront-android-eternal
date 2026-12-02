@@ -358,22 +358,17 @@ mod android_platform {
             .clone();
         quit.store(false, Ordering::Release);
         ACTIVE_ADAPTER.with(|slot| *slot.borrow_mut() = Some(adapter));
-        let mut init_err: Option<String> = None;
         PLATFORM_INIT.with(|init| {
             if !init.get() {
                 if let Err(e) = slint::platform::set_platform(Box::new(AndroidPlatform {
                     pending: pending.clone(),
                     quit: quit.clone(),
                 })) {
-                    init_err = Some(e.to_string());
-                } else {
-                    init.set(true);
+                    eprintln!("Slint platform already initialized: {e}");
                 }
+                init.set(true);
             }
         });
-        if let Some(err) = init_err {
-            return Err(err);
-        }
         Ok((pending, quit))
     }
 

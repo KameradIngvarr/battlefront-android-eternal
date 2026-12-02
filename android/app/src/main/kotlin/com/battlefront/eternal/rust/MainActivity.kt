@@ -1,12 +1,16 @@
 package com.battlefront.eternal.rust
 
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.SurfaceHolder
@@ -33,13 +37,16 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var importButton: Button
     private lateinit var heroCard: android.widget.LinearLayout
     private lateinit var heroText: TextView
+    private lateinit var heroTimerView: TextView
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private var activeHolder: SurfaceHolder? = null
     private var initSummary = ""
     private var lastImportResult = ""
     private var importing = false
     private var tickerRunning = false
+    private var heroDismissedUntilMs = 0L
 
     private val openPackPicker =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
@@ -85,33 +92,91 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         )
 
         heroText = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            gravity = Gravity.CENTER
+            setTextColor(Color.argb(0xFF, 0xFF, 0xF2, 0xD8))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(240)
         }
-        fun heroButton(title: String, color: Int, action: Int) = Button(this).apply {
+        heroTimerView = TextView(this).apply {
+            setTextColor(Color.argb(0xFF, 0xE7, 0xC9, 0x8E))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(6).toFloat()
+                setColor(Color.argb(0x88, 0x27, 0x33, 0x42))
+                setStroke(dp(1), Color.argb(0x70, 0xE7, 0xC9, 0x8E))
+            }
+        }
+        fun heroButton(title: String, fillColor: Int, strokeColor: Int, action: Int) = Button(this).apply {
             text = title
-            setTextColor(Color.WHITE)
-            setBackgroundColor(color)
+            isAllCaps = true
+            setTextColor(Color.argb(0xFF, 0xFF, 0xF2, 0xD8))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(11), 0, dp(11), 0)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(7).toFloat()
+                setColor(fillColor)
+                setStroke(dp(1), strokeColor)
+            }
             setOnClickListener {
+                heroDismissedUntilMs = SystemClock.uptimeMillis() + 600L
                 BfeNative.nativeGameplayAction(action, true)
                 BfeNative.nativeGameplayAction(action, false)
                 heroCard.visibility = View.GONE
             }
         }
         heroCard = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.argb(210, 10, 15, 28))
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            addView(heroText)
-            val row = android.widget.LinearLayout(context).apply {
-                orientation = android.widget.LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-                addView(heroButton("Принять", Color.argb(230, 22, 120, 70), BfeNative.ACTION_HERO_ACCEPT))
-                addView(heroButton("Отклонить", Color.argb(230, 140, 40, 40), BfeNative.ACTION_HERO_DECLINE))
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.argb(0xD9, 0x15, 0x1B, 0x24))
+                setStroke(dp(1), Color.argb(0xA8, 0xE7, 0xC9, 0x8E))
             }
-            addView(row)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            addView(heroText)
+            addView(
+                heroTimerView,
+                android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(dp(8), 0, dp(10), 0) }
+            )
+            addView(
+                heroButton(
+                    "ACCEPT",
+                    Color.argb(0xE6, 0x1E, 0x7E, 0x4A),
+                    Color.argb(0xC0, 0x7E, 0xE7, 0xAA),
+                    BfeNative.ACTION_HERO_ACCEPT
+                ),
+                android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                    dp(30)
+                ).apply { setMargins(0, 0, dp(6), 0) }
+            )
+            addView(
+                heroButton(
+                    "DECLINE",
+                    Color.argb(0xE6, 0x8C, 0x2D, 0x2D),
+                    Color.argb(0xC0, 0xF5, 0x9C, 0x9C),
+                    BfeNative.ACTION_HERO_DECLINE
+                ),
+                android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                    dp(30)
+                )
+            )
             visibility = View.GONE
         }
         root.addView(
@@ -120,7 +185,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            ).apply { setMargins(dp(14), dp(40), dp(14), dp(14)) }
+            ).apply { setMargins(dp(12), dp(8), dp(12), 0) }
         )
 
         statusView = TextView(this).apply {
@@ -142,7 +207,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         )
 
         importButton = Button(this).apply {
-            text = "Импортировать .bfepack (1–2 игры)"
+            text = "Import .bfepack (1–2 games)"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.argb(220, 29, 78, 216))
@@ -186,11 +251,19 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         val contentReady = BfeNative.nativeIsContentReady()
         touchOverlay.refreshGameplayState(inGameplay)
         touchOverlay.setJediMode(inGameplay && BfeNative.nativeIsJedi())
-        val offer = BfeNative.nativeGetHeroOffer()
-        if (offer.isEmpty()) {
+        val rawOffer = if (inGameplay) BfeNative.nativeGetHeroOffer() else ""
+        val nowMs = SystemClock.uptimeMillis()
+        if (rawOffer.isEmpty() || nowMs < heroDismissedUntilMs) {
             heroCard.visibility = View.GONE
         } else {
-            heroText.text = "Предложено играть за героя: $offer"
+            val sep = rawOffer.lastIndexOf('|')
+            val heroName = if (sep > 0) rawOffer.substring(0, sep) else rawOffer
+            val secs = if (sep > 0) rawOffer.substring(sep + 1) else ""
+            heroText.text = "HERO: $heroName"
+            heroTimerView.visibility = if (secs.isNotEmpty()) View.VISIBLE else View.GONE
+            if (secs.isNotEmpty()) {
+                heroTimerView.text = "${secs}s"
+            }
             heroCard.visibility = View.VISIBLE
         }
 
@@ -212,7 +285,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
                     openPackPicker.launch(arrayOf("*/*"))
                 }
             }
-            BfeNative.UI_REQ_QUIT -> finishAndRemoveTask()
+            BfeNative.UI_REQ_QUIT -> finish()
         }
     }
 
@@ -220,8 +293,8 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (importing || uris.isEmpty()) return
         importing = true
         importButton.isEnabled = false
-        importButton.text = "Импорт .bfepack..."
-        lastImportResult = "Подготовка импорта (${uris.size})..."
+        importButton.text = "Importing .bfepack..."
+        lastImportResult = "Preparing import (${uris.size})..."
         updateHudAndPoll()
 
         ioExecutor.execute {
@@ -231,7 +304,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
             for ((index, uri) in uris.withIndex()) {
                 val prefix = if (uris.size > 1) "[${index + 1}/${uris.size}] " else ""
                 runOnUiThread {
-                    lastImportResult = "${prefix}Копирование .bfepack..."
+                    lastImportResult = "${prefix}Copying .bfepack..."
                     updateHudAndPoll()
                 }
                 val tempFile = File(cacheDir, "import_$index.bfepack")
@@ -242,7 +315,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
                         }
                     } ?: throw IllegalStateException("Cannot open selected .bfepack URI")
                     runOnUiThread {
-                        lastImportResult = "${prefix}Распаковка .bfepack..."
+                        lastImportResult = "${prefix}Extracting .bfepack..."
                         updateHudAndPoll()
                     }
                     BfeNative.nativeImportPack(tempFile.absolutePath, destDir.absolutePath)
@@ -262,15 +335,11 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
             runOnUiThread {
                 importing = false
                 importButton.isEnabled = true
-                importButton.text = "Импортировать .bfepack (1–2 игры)"
+                importButton.text = "Import .bfepack (1–2 games)"
                 lastImportResult = finalMessage
                 updateHudAndPoll()
             }
         }
-    }
-
-    companion object {
-        private var activeHolder: SurfaceHolder? = null
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -315,7 +384,18 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         super.onPause()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        immersive()
+    }
+
     override fun onDestroy() {
+        tickerRunning = false
+        uiHandler.removeCallbacks(uiTicker)
+        if (isFinishing) {
+            BfeNative.nativeOnPause()
+        }
         ioExecutor.shutdownNow()
         super.onDestroy()
     }

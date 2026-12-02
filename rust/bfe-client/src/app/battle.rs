@@ -2504,13 +2504,34 @@ impl BattleController {
     /// The hero offer's keys, the 2005 game's (Accept: Page Up or F1, Decline: Page Down or F2, as bound):
     /// Accept leaves the player's soldier, as the pause menu's Respawn does, so the deployment screen opens with
     /// the hero's row picked (on that screen it picks the row again); Decline closes the offer for the player.
-    /// The hero class currently offered to the player and not yet declined.
-    pub fn active_hero_offer(&self) -> Option<String> {
+    /// The localized hero display name and remaining seconds currently offered to the player,
+    /// suppressed once accepted (`hero_pick_pending`), while dead, or while any overlay is open.
+    pub fn active_hero_offer(&self) -> Option<(String, u32)> {
+        if self.hero_pick_pending || self.options_open || self.is_overlay_open() {
+            return None;
+        }
         let receiver = self.authority.receiver();
+        if !receiver.own.alive {
+            return None;
+        }
         let (place, _) = receiver.mission_view.as_deref()?.local_character?;
-        let offer = receiver.mission_view.as_deref()?.hero_offers.iter()
-            .find(|s| s.place == place).map(|s| (s.place, s.class.clone()))?;
-        (receiver.declined_offer.as_ref() != Some(&offer)).then_some(offer.1)
+        let sight = receiver
+            .mission_view
+            .as_deref()?
+            .hero_offers
+            .iter()
+            .find(|s| s.place == place)?;
+        let key = (sight.place, sight.class.clone());
+        if receiver.declined_offer.as_ref() == Some(&key) {
+            return None;
+        }
+        let hero = if sight.hero.is_empty() {
+            sight.class.clone()
+        } else {
+            sight.hero.clone()
+        };
+        let seconds = sight.seconds.max(0.0).ceil() as u32;
+        Some((hero, seconds))
     }
 
     /// Touch answer to a hero offer: the same effect as the Accept / Decline keys.

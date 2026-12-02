@@ -1,0 +1,18 @@
+[package]
+name = "bfe-presentation"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+jsrt = { path = "../jsrt" }
+audio-control = { path = "../audio-control" }
+bfe-pose = { path = "../bfe-pose" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+three = { path = "../three" }
+v8math = { path = "../v8math" }
+
+[dev-dependencies]
+bfe-wide = { path = "../bfe-wide" }

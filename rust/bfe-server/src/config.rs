@@ -1,0 +1,2008 @@
+//! Server configuration loading, saving, defaults, and prepared content inspection.
+
+use crate::identity::write_mode_600;
+use bfe_content::files::DirFiles;
+use bfe_content::layout::{family_dir, is_swbf2_marked_dir};
+use bfe_content_native::fingerprint;
+use bfe_family::{swbf2, GameFamily};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Default online master directory URL (`defaults.master`).
+pub const DEFAULT_MASTER_URL: &str = "https://online.battlefronteternal.com";
+/// Default per-client outgoing snapshot budget in bytes/sec (`stateBytesPerSecond: 100000`).
+pub const DEFAULT_STATE_BYTES_PER_SECOND: usize = 100_000;
+/// Minimum valid per-client outgoing snapshot budget in bytes/sec.
+pub const MIN_STATE_BYTES_PER_SECOND: usize = 1024;
+/// Maximum valid per-client outgoing snapshot budget in bytes/sec.
+pub const MAX_STATE_BYTES_PER_SECOND: usize = 10_000_000;
+
+/// Embedded schema version manifest (`tools/content-version.json`) used to verify prepared data compatibility.
+const CONTENT_VERSION_JSON: &str = include_str!("../../../tools/content-version.json");
+
+#[derive(Clone, Debug, Deserialize)]
+struct ContentVersion {
+    #[allow(dead_code)]
+    state: u32,
+    maps: u32,
+    sides: u32,
+    common: u32,
+}
+
+fn content_version() -> &'static ContentVersion {
+    static VERSION: OnceLock<ContentVersion> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        serde_json::from_str(CONTENT_VERSION_JSON).expect("valid tools/content-version.json")
+    })
+}
+
+/// The server state directory when `--dir` is not given: `BFE_STATE_DIR`, else
+/// `$XDG_DATA_HOME/bfeserver`, else `~/.local/share/bfeserver`.
+pub fn state_dir() -> PathBuf {
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = set("BFE_STATE_DIR") {
+        return dir;
+    }
+    if let Some(dir) = set("XDG_DATA_HOME") {
+        return dir.join("bfeserver");
+    }
+    set("HOME").unwrap_or_else(|| PathBuf::from(".")).join(".local/share/bfeserver")
+}
+
+/// Returns the path to `config.json` inside `dir` (`join(directory, "config.json")`).
+pub fn config_path_in(dir: &Path) -> PathBuf {
+    dir.join("config.json")
+}
+
+/// Returns `true` if `config.json` exists inside `dir` (`existsSync(file)`).
+pub fn config_exists_in(dir: &Path) -> bool {
+    config_path_in(dir).exists()
+}
+
+/// Returns the default playlist (`defaults.rotation = ["swbf1/nab2:rep:conquest"]`).
+pub fn default_rotation() -> Vec<String> {
+    vec!["swbf1/nab2:rep:conquest".to_string()]
+}
+
+/// The initial playlist when an operator selects a library for a new server.
+pub fn library_rotation(data: &str) -> Vec<String> {
+    if data.is_empty() || resolve_content_root(data).is_ok() {
+        return default_rotation();
+    }
+    let Ok(library) = resolve_content_root_for(data, GameFamily::Swbf2) else {
+        return default_rotation();
+    };
+    if let Some(missions) = bfe_content_native::missions::playable(&library.root) {
+        return missions.into_iter().take(1).collect();
+    }
+    if library.root.join("missions.json").exists() {
+        return Vec::new();
+    }
+    // Older prepared libraries have the mission scripts before they have a menu catalog.
+    for map in library.maps {
+        let map_dir = library.root.join("maps").join(&map);
+        if !map_dir.join("map.json").is_file() {
+            continue;
+        }
+        let Ok(scripts) = fs::read_dir(map_dir.join("scripts")) else { continue };
+        let first = scripts.flatten().filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
+            let (era, mode) = name.strip_suffix(".json")?.split_once('-')?;
+            let id = format!("swbf2/{map}:{era}:{mode}");
+            (swbf2::Entry::parse_complete(&id).is_some() && !swbf2::mission_on_hold(&id)).then_some(id)
+        }).min();
+        if let Some(id) = first {
+            return vec![id];
+        }
+    }
+    Vec::new()
+}
+
+/// Complete dedicated server configuration (`defaults` merged with `config.json`).
+///
+/// Unknown top-level JSON keys are preserved in `extra` so round-tripping `config.json` through
+/// the interactive menu (`save()`) never strips operator-added fields.
+/// The environment variable a hosting client's server reads its password from
+/// (`bfe_desktop::host::PASSWORD_ENV` sets it).
+pub const PASSWORD_ENV: &str = "BFE_SERVER_PASSWORD";
+
+/// A server password: compared, never printed (its `Debug` says only that one
+/// is set), 1 to 64 characters.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Password(String);
+
+impl Password {
+    pub fn new(text: &str) -> Option<Self> {
+        (1..=64).contains(&text.chars().count()).then(|| Self(text.to_string()))
+    }
+
+    /// Whether `given` is this password: every byte is compared, wherever the
+    /// first difference is.
+    pub fn matches(&self, given: &str) -> bool {
+        let (ours, theirs) = (self.0.as_bytes(), given.as_bytes());
+        ours.len() == theirs.len() && ours.iter().zip(theirs).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(set)")
+    }
+}
+
+/// A Battlefront II mode's own values from the host's settings pages
+/// (`modeRules` in `config.json`): unset values keep the battle's own. Timers
+/// are minutes (0: off), reinforcements a percentage of the battle's own count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModeRules {
+    pub conquest_ai_units: Option<u32>,
+    pub conquest_timer: Option<u32>,
+    pub conquest_reinforcements: Option<u32>,
+    pub assault_ai_units: Option<u32>,
+    pub assault_score: Option<u32>,
+    pub hunt_timer: Option<u32>,
+    pub hunt_score: Option<u32>,
+    /// The Hero page (a Battlefront II battle's): heroes 1 on / 0 off, unlock 0 by points / 1 by
+    /// the timer, the points and the timer's seconds, assign 0 best / 1 worst / 2 random, and the
+    /// seconds before a fallen hero returns (0: never).
+    pub heroes: Option<u32>,
+    pub hero_unlock: Option<u32>,
+    pub hero_points: Option<u32>,
+    pub hero_seconds: Option<u32>,
+    pub hero_assign: Option<u32>,
+    pub hero_return: Option<u32>,
+}
+
+impl ModeRules {
+    // (key, field, lowest, highest), in the order they are read and written.
+    fn fields(&mut self) -> [(&'static str, &mut Option<u32>, u32, u32); 13] {
+        [
+            ("conquestAiUnits", &mut self.conquest_ai_units, 0, 64),
+            ("conquestTimer", &mut self.conquest_timer, 0, 600),
+            ("conquestReinforcements", &mut self.conquest_reinforcements, 1, 1000),
+            ("assaultAiUnits", &mut self.assault_ai_units, 0, 64),
+            ("assaultScore", &mut self.assault_score, 1, 100_000),
+            ("huntTimer", &mut self.hunt_timer, 0, 600),
+            ("huntScore", &mut self.hunt_score, 1, 100_000),
+            ("heroes", &mut self.heroes, 0, 1),
+            ("heroUnlock", &mut self.hero_unlock, 0, 1),
+            ("heroPoints", &mut self.hero_points, 0, 1000),
+            ("heroSeconds", &mut self.hero_seconds, 0, 3600),
+            ("heroAssign", &mut self.hero_assign, 0, 2),
+            ("heroReturn", &mut self.hero_return, 0, 3600),
+        ]
+    }
+
+    fn read(value: &Value, bad: &mut Vec<String>) -> Self {
+        let mut rules = Self::default();
+        let Some(object) = value.as_object() else {
+            bad.push("\"modeRules\" must be an object".to_string());
+            return rules;
+        };
+        for (key, field, low, high) in rules.fields() {
+            match object.get(key) {
+                None => {}
+                Some(v) => match serde_json::from_value::<u32>(v.clone()).ok().filter(|n| (low..=high).contains(n)) {
+                    Some(n) => *field = Some(n),
+                    None => bad.push(format!("\"modeRules.{key}\" must be a whole number from {low} to {high}")),
+                },
+            }
+        }
+        rules
+    }
+
+    fn to_json(mut self) -> Option<Value> {
+        let mut map = Map::new();
+        for (key, field, _, _) in self.fields() {
+            if let Some(n) = *field {
+                map.insert(key.to_string(), json!(n));
+            }
+        }
+        (!map.is_empty()).then_some(Value::Object(map))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+/// Resolved dedicated-server configuration matching the normalized runtime shape produced by
+/// `loadConfig(dir)` and consumed by.
+pub struct ServerConfig {
+    /// Server display name shown in `/info`, LAN discovery, and the online browser (`defaults.name`).
+    pub name: String,
+    /// Legacy engine path field preserved for `config.json` compatibility (`defaults.engine`).
+    pub engine: String,
+    /// Path to the prepared game data directory (`defaults.data` / `BFE_DATA_DIR`).
+    pub data: String,
+    /// Ordered mission playlist, e.g. `["swbf1/nab2:rep:conquest"]` (`defaults.rotation`).
+    pub rotation: Vec<String>,
+    /// HTTPS URL of the master directory and signaling service (`defaults.master`).
+    pub master: String,
+    /// Whether the operator has accepted the online processing notice (`defaults.onlineNoticeAccepted`).
+    pub online_notice_accepted: bool,
+    /// TURN relay policy: `"auto"`, `"never"`, or `"always"` (`defaults.relayPolicy`).
+    pub relay_policy: String,
+    /// Whether to enforce the signed master ban list (`defaults.honorGlobalBans`).
+    pub honor_global_bans: bool,
+    /// Maximum simultaneous human players (`config.maxPlayers ?? 64`).
+    pub max_players: Option<usize>,
+    /// Maximum simultaneous sessions from a single IPv4 `/32` or IPv6 `/64` (`config.maxPlayersPerAddress ?? 8`).
+    pub max_players_per_address: Option<usize>,
+    /// Per-client snapshot state budget in bytes/sec (`config.stateBytesPerSecond ?? 100000`).
+    pub state_bytes_per_second: usize,
+    /// Whether joining players spawn immediately instead of opening the spawn screen (`config.autoSpawn === true`).
+    pub auto_spawn: bool,
+    /// Whether joining players are assigned a team automatically (`config.autoAssignTeams === true`).
+    pub auto_assign_teams: bool,
+    /// The bots' difficulty (`aiDifficulty`: easy, medium, hard), when the
+    /// operator set one; the battle query then carries it (`tier`).
+    pub ai_difficulty: Option<String>,
+    /// The AI units each team fields in a Battlefront II battle (`aiUnitsPerTeam`,
+    /// 0 to 64), when set; the battle query then carries it (`bots`).
+    pub ai_units_per_team: Option<u32>,
+    /// The password a joining player must give (`password`); none: anyone may join.
+    pub password: Option<Password>,
+    /// The password came from the environment ([`PASSWORD_ENV`], a hosting client's): it is
+    /// never written back to `config.json`.
+    pub password_from_env: bool,
+    /// The Battlefront II mode pages' values (`modeRules`).
+    pub mode_rules: ModeRules,
+    /// Bot mode: `"enhanced"` (the default for a new config), `"classic"` or `"off"`, the words
+    /// the client's Instant Action gives its world (`aiMode`). A config.json written before
+    /// Enhanced was the default has no `"ai"` key and keeps the Classic bots it ran.
+    pub ai: String,
+    /// Whether a hit from the victim's own team hurts (`friendlyFire`, on by default as in the
+    /// 2004 game). Off adds `ff=0` to the battle query, which the world's admission reads.
+    pub friendly_fire: bool,
+    /// How many players must be in a battle before it starts (`minPlayers`, the game's
+    /// "Min Players to Start"): below it the battle's world waits, as the game's dedicated host
+    /// does, and its players are told "Waiting for players ...". 0, the default, starts at once.
+    pub min_players: u32,
+    /// Whether players see the names of other players over them (`showNames`, the game's "Show
+    /// Player Names", on by default): a session flag every client's drawing reads.
+    pub show_names: bool,
+    /// Let spectators see both armies and fly a camera. Otherwise send only the lobby table.
+    pub world_spectators: bool,
+    pub record_replays: bool,
+    /// Resolved by the operator when loading this configuration.
+    pub replay_directory: Option<PathBuf>,
+    /// Allow optional controller reticle slowdown for this server's matches.
+    pub pad_aim_assist: bool,
+    /// UDP game port and `/info` HTTP port (`config.gamePort ?? 18451`).
+    pub game_port: Option<u16>,
+    /// Optional bind address for the UDP game port and `/info` HTTP listener (`config.bind ?? null`).
+    pub bind: Option<String>,
+    /// Whether to run the `BFE-LAN/1` UDP discovery responder (`config.discovery !== false`).
+    pub discovery: bool,
+    /// UDP port for `BFE-LAN/1` discovery (`config.discoveryPort ?? 18452`).
+    pub discovery_port: u16,
+    /// Optional STUN server `host:port` override (`config.stun ?? "relay.battlefronteternal.com:3478"`).
+    pub stun: Option<String>,
+    /// Post-battle scoreboard pause in milliseconds before advancing the rotation (`config.rotationDelayMs`).
+    pub rotation_delay_ms: Option<u64>,
+    /// Whether the network endpoint runs on its own worker thread (`config.networkThread !== false`).
+    pub network_thread: bool,
+    /// Active content fingerprint override (`config.content`).
+    pub content: Option<String>,
+    /// Optional server description shown in the server browser (`config.description`, max 280 chars).
+    pub description: Option<String>,
+    /// Optional server sponsor block `{ name, url, logo }` (`config.sponsor`).
+    pub sponsor: Option<Value>,
+    /// Optional server geographic region/location tag (`config.location`, max 80 chars).
+    pub location: Option<String>,
+    /// The folder of the server's mods (`config.modsDir`; `<data>/mods` when absent), laid out
+    /// as a player's (docs/mods-internals.md). A rotation entry on a map an enabled mod there offers is
+    /// played from that mod's prepared root, and the server lists the mod.
+    pub mods_dir: Option<String>,
+    /// Whether players may keep their own cosmetic mods on this server (`config.allowClientMods`,
+    /// true when absent). Published only when false.
+    pub allow_client_mods: bool,
+    /// Unrecognized JSON properties preserved verbatim across `save_to_dir`.
+    pub extra: Map<String, Value>,
+    /// The games this server may host: [`bfe_family::Gate::BUILT`], which
+    /// only code that starts a server can replace; never read from or written
+    /// to `config.json`.
+    pub gate: bfe_family::Gate,
+}
+
+impl Default for ServerConfig {
+    /// Returns the default configuration, reading `BFE_ENGINE_DIR` and `BFE_DATA_DIR` from the
+    /// process environment when present (docs/native-server.md lists every key):
+    /// - `name`: `"Battlefront Eternal server"`
+    /// - `game_port` and `discovery_port`: unset, so `18451` (UDP game and `/info`) and `18452`
+    ///   (LAN discovery); the loopback operator port is `PORT`, default `18450`
+    /// - `max_players` and `max_players_per_address`: unset, so `64` and `8`
+    /// - `state_bytes_per_second`: [`DEFAULT_STATE_BYTES_PER_SECOND`]
+    /// - `rotation`: [`default_rotation`] (`swbf1/nab2:rep:conquest`)
+    fn default() -> Self {
+        let engine = std::env::var("BFE_ENGINE_DIR").unwrap_or_default();
+        let data = std::env::var("BFE_DATA_DIR").unwrap_or_default();
+        Self {
+            name: "Battlefront Eternal server".to_string(),
+            engine,
+            data,
+            rotation: default_rotation(),
+            master: DEFAULT_MASTER_URL.to_string(),
+            online_notice_accepted: false,
+            relay_policy: "auto".to_string(),
+            honor_global_bans: true,
+            max_players: None,
+            max_players_per_address: None,
+            state_bytes_per_second: DEFAULT_STATE_BYTES_PER_SECOND,
+            auto_spawn: false,
+            auto_assign_teams: false,
+            ai_difficulty: None,
+            ai_units_per_team: None,
+            password: None,
+            password_from_env: false,
+            mode_rules: ModeRules::default(),
+            ai: "enhanced".to_string(),
+            friendly_fire: true,
+            min_players: 0,
+            show_names: true,
+            world_spectators: false,
+            record_replays: false,
+            replay_directory: None,
+            pad_aim_assist: false,
+            game_port: None,
+            bind: None,
+            discovery: true,
+            discovery_port: 18452,
+            stun: None,
+            rotation_delay_ms: None,
+            network_thread: true,
+            content: None,
+            description: None,
+            sponsor: None,
+            location: None,
+            mods_dir: None,
+            allow_client_mods: true,
+            extra: Map::new(),
+            gate: bfe_family::Gate::BUILT,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Merges a parsed `config.json` value over `ServerConfig::default()`
+    /// (`{ ...defaults, ...JSON.parse(readFileSync(file, "utf8")) }`).
+    /// A known key with a value of the wrong type or out of range is an error naming the key,
+    /// never a silent fall back to its default; a JSON `null` counts as absent.
+    pub fn from_json_value(value: &Value) -> Result<Self, String> {
+        let mut cfg = Self::default();
+        let Some(obj) = value.as_object() else {
+            return Err("the configuration is not a JSON object".to_string());
+        };
+        let mut bad = Vec::new();
+        let get = |key: &str| obj.get(key).filter(|v| !v.is_null());
+        let text = |key: &str, bad: &mut Vec<String>| match get(key) {
+            None => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(v) => {
+                bad.push(format!("\"{key}\" must be a string, not {v}"));
+                None
+            }
+        };
+        let flag = |key: &str, bad: &mut Vec<String>| match get(key) {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(v) => {
+                bad.push(format!("\"{key}\" must be true or false, not {v}"));
+                None
+            }
+        };
+        // A whole number in `range`; 64.0 is 64, 1.9 is an error.
+        let number = |key: &str, range: std::ops::RangeInclusive<u64>, bad: &mut Vec<String>| {
+            let v = get(key)?;
+            let n = v.as_u64().or_else(|| {
+                v.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f <= u64::MAX as f64).map(|f| f as u64)
+            });
+            match n {
+                Some(n) if range.contains(&n) => Some(n),
+                _ => {
+                    bad.push(format!(
+                        "\"{key}\" must be a whole number from {} to {}, not {v}",
+                        range.start(),
+                        range.end()
+                    ));
+                    None
+                }
+            }
+        };
+        if let Some(s) = text("name", &mut bad) {
+            cfg.name = s;
+        }
+        if let Some(s) = text("engine", &mut bad) {
+            cfg.engine = s;
+        }
+        if let Some(s) = text("data", &mut bad) {
+            cfg.data = s;
+        }
+        match get("rotation") {
+            None => cfg.rotation = library_rotation(&cfg.data),
+            Some(Value::Array(arr)) if arr.len() > 1024 => bad.push("rotation exceeds 1024 entries".into()),
+            Some(Value::Array(arr)) if arr.iter().all(Value::is_string) => {
+                cfg.rotation = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            }
+            Some(v) => bad.push(format!("\"rotation\" must be a list of playlist entries (strings), not {v}")),
+        }
+        if let Some(s) = text("master", &mut bad) {
+            cfg.master = s;
+        }
+        if let Some(b) = flag("onlineNoticeAccepted", &mut bad) {
+            cfg.online_notice_accepted = b;
+        }
+        if let Some(s) = text("relayPolicy", &mut bad) {
+            if matches!(s.as_str(), "auto" | "never" | "always") {
+                cfg.relay_policy = s;
+            } else {
+                bad.push(format!("\"relayPolicy\" must be auto, never or always, not \"{s}\""));
+            }
+        }
+        if let Some(b) = flag("honorGlobalBans", &mut bad) {
+            cfg.honor_global_bans = b;
+        }
+        if let Some(n) = number("maxPlayers", 1..=64, &mut bad) {
+            cfg.max_players = Some(n as usize);
+        }
+        if let Some(n) = number("maxPlayersPerAddress", 1..=u32::MAX as u64, &mut bad) {
+            cfg.max_players_per_address = Some(n as usize);
+        }
+        if let Some(n) = number(
+            "stateBytesPerSecond",
+            MIN_STATE_BYTES_PER_SECOND as u64..=MAX_STATE_BYTES_PER_SECOND as u64,
+            &mut bad,
+        ) {
+            cfg.state_bytes_per_second = n as usize;
+        }
+        if let Some(b) = flag("autoSpawn", &mut bad) {
+            cfg.auto_spawn = b;
+        }
+        if let Some(b) = flag("autoAssignTeams", &mut bad) {
+            cfg.auto_assign_teams = b;
+        }
+        // Older servers wrote no "ai" for their default, Classic.
+        cfg.ai = match text("ai", &mut bad) {
+            Some(mode) if matches!(mode.as_str(), "enhanced" | "classic" | "off") => mode,
+            Some(mode) => {
+                bad.push(format!("\"ai\" must be enhanced, classic or off, not \"{mode}\""));
+                "classic".to_string()
+            }
+            None => "classic".to_string(),
+        };
+        if let Some(b) = flag("friendlyFire", &mut bad) {
+            cfg.friendly_fire = b;
+        }
+        // 0 to the game's 64 player slots.
+        if let Some(n) = number("minPlayers", 0..=64, &mut bad) {
+            cfg.min_players = n as u32;
+        }
+        if let Some(b) = flag("recordReplays", &mut bad) { cfg.record_replays = b; }
+        if let Some(b) = flag("worldSpectators", &mut bad) {
+            cfg.world_spectators = b;
+        }
+        if let Some(b) = flag("showNames", &mut bad) {
+            cfg.show_names = b;
+        }
+        if let Some(b) = flag("padAimAssist", &mut bad) {
+            cfg.pad_aim_assist = b;
+        }
+        cfg.ai_difficulty = match text("aiDifficulty", &mut bad) {
+            Some(tier) if matches!(tier.as_str(), "easy" | "medium" | "hard") => Some(tier),
+            Some(tier) => {
+                bad.push(format!("\"aiDifficulty\" must be easy, medium or hard, not \"{tier}\""));
+                None
+            }
+            None => None,
+        };
+        if let Some(n) = number("aiUnitsPerTeam", 0..=64, &mut bad) {
+            cfg.ai_units_per_team = Some(n as u32);
+        }
+        if let Some(rules) = get("modeRules") {
+            cfg.mode_rules = ModeRules::read(rules, &mut bad);
+        }
+        cfg.password = match text("password", &mut bad) {
+            Some(text) if text.is_empty() => None,
+            Some(text) => Password::new(&text).or_else(|| {
+                bad.push("\"password\" must be 1 to 64 characters".to_string());
+                None
+            }),
+            None => None,
+        };
+        if let Some(n) = number("gamePort", 1..=65535, &mut bad) {
+            cfg.game_port = Some(n as u16);
+        }
+        if let Some(s) = text("bind", &mut bad) {
+            cfg.bind = Some(s);
+        }
+        if let Some(b) = flag("discovery", &mut bad) {
+            cfg.discovery = b;
+        }
+        if let Some(n) = number("discoveryPort", 1..=65535, &mut bad) {
+            cfg.discovery_port = n as u16;
+        }
+        match get("stun") {
+            None => {}
+            Some(Value::String(s)) => cfg.stun = Some(s.clone()),
+            Some(Value::Array(arr)) if arr.iter().all(Value::is_string) => {
+                cfg.stun = arr.first().and_then(Value::as_str).map(str::to_string);
+            }
+            Some(v) => bad.push(format!("\"stun\" must be a host:port string, not {v}")),
+        }
+        if let Some(n) = number("rotationDelayMs", 0..=u32::MAX as u64, &mut bad) {
+            cfg.rotation_delay_ms = Some(n);
+        }
+        if let Some(b) = flag("networkThread", &mut bad) {
+            cfg.network_thread = b;
+        }
+        cfg.content = text("content", &mut bad);
+        cfg.description = text("description", &mut bad);
+        cfg.sponsor = get("sponsor").cloned();
+        cfg.location = text("location", &mut bad);
+        cfg.mods_dir = text("modsDir", &mut bad).filter(|dir| !dir.trim().is_empty());
+        if let Some(b) = flag("allowClientMods", &mut bad) {
+            cfg.allow_client_mods = b;
+        }
+        // Preserve any custom/future JSON keys in `extra` so `save_to_dir` is lossless.
+        let known: HashSet<&str> = [
+            "name",
+            "engine",
+            "data",
+            "rotation",
+            "master",
+            "onlineNoticeAccepted",
+            "relayPolicy",
+            "honorGlobalBans",
+            "maxPlayers",
+            "maxPlayersPerAddress",
+            "stateBytesPerSecond",
+            "autoSpawn",
+            "autoAssignTeams",
+            "ai",
+            "friendlyFire",
+            "minPlayers",
+            "worldSpectators",
+            "recordReplays",
+            "showNames",
+            "padAimAssist",
+            "aiDifficulty",
+            "aiUnitsPerTeam",
+            "password",
+            "modeRules",
+            "gamePort",
+            "bind",
+            "discovery",
+            "discoveryPort",
+            "stun",
+            "rotationDelayMs",
+            "networkThread",
+            "content",
+            "description",
+            "sponsor",
+            "location",
+            "modsDir",
+            "allowClientMods",
+        ]
+        .into_iter()
+        .collect();
+        for (k, v) in obj {
+            if !known.contains(k.as_str()) {
+                cfg.extra.insert(k.clone(), v.clone());
+            }
+        }
+        if bad.is_empty() {
+            Ok(cfg)
+        } else {
+            Err(bad.join("; "))
+        }
+    }
+
+    /// Serializes the configuration back to a JSON object for `config.json` (`save()`).
+    /// Serializes `self` into the exact camelCase JSON layout written to `<state_dir>/config.json`
+    /// by `saveConfig(dir, cfg)`.
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("name".to_string(), Value::String(self.name.clone()));
+        map.insert("engine".to_string(), Value::String(self.engine.clone()));
+        map.insert("data".to_string(), Value::String(self.data.clone()));
+        map.insert(
+            "rotation".to_string(),
+            Value::Array(
+                self.rotation
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+        map.insert("master".to_string(), Value::String(self.master.clone()));
+        map.insert(
+            "onlineNoticeAccepted".to_string(),
+            Value::Bool(self.online_notice_accepted),
+        );
+        map.insert(
+            "relayPolicy".to_string(),
+            Value::String(self.relay_policy.clone()),
+        );
+        map.insert(
+            "honorGlobalBans".to_string(),
+            Value::Bool(self.honor_global_bans),
+        );
+        if let Some(max_players) = self.max_players {
+            map.insert("maxPlayers".to_string(), json!(max_players));
+        }
+        if let Some(max_per_addr) = self.max_players_per_address {
+            map.insert("maxPlayersPerAddress".to_string(), json!(max_per_addr));
+        }
+        if self.state_bytes_per_second != DEFAULT_STATE_BYTES_PER_SECOND {
+            map.insert(
+                "stateBytesPerSecond".to_string(),
+                json!(self.state_bytes_per_second),
+            );
+        }
+        if self.auto_spawn {
+            map.insert("autoSpawn".to_string(), Value::Bool(true));
+        }
+        if self.auto_assign_teams {
+            map.insert("autoAssignTeams".to_string(), Value::Bool(true));
+        }
+        if !self.friendly_fire {
+            map.insert("friendlyFire".to_string(), Value::Bool(false));
+        }
+        if self.min_players != 0 {
+            map.insert("minPlayers".to_string(), json!(self.min_players));
+        }
+        if self.record_replays { map.insert("recordReplays".into(), Value::Bool(true)); }
+        if self.world_spectators {
+            map.insert("worldSpectators".into(), Value::Bool(true));
+        }
+        if !self.show_names {
+            map.insert("showNames".to_string(), Value::Bool(false));
+        }
+        if self.pad_aim_assist {
+            map.insert("padAimAssist".to_string(), Value::Bool(true));
+        }
+        if let Some(tier) = &self.ai_difficulty {
+            map.insert("aiDifficulty".to_string(), Value::String(tier.clone()));
+        }
+        if let Some(units) = self.ai_units_per_team {
+            map.insert("aiUnitsPerTeam".to_string(), json!(units));
+        }
+        if let Some(password) = self.password.as_ref().filter(|_| !self.password_from_env) {
+            map.insert("password".to_string(), Value::String(password.as_str().to_string()));
+        }
+        if let Some(rules) = self.mode_rules.to_json() {
+            map.insert("modeRules".to_string(), rules);
+        }
+        // Always written: a file without it reads as an older server's Classic.
+        map.insert("ai".to_string(), Value::String(self.ai.clone()));
+        if let Some(port) = self.game_port {
+            map.insert("gamePort".to_string(), json!(port));
+        }
+        if let Some(bind) = &self.bind {
+            map.insert("bind".to_string(), Value::String(bind.clone()));
+        }
+        if !self.discovery {
+            map.insert("discovery".to_string(), Value::Bool(false));
+        }
+        if self.discovery_port != 18452 {
+            map.insert("discoveryPort".to_string(), json!(self.discovery_port));
+        }
+        if let Some(stun) = &self.stun {
+            map.insert("stun".to_string(), Value::String(stun.clone()));
+        }
+        if let Some(delay) = self.rotation_delay_ms {
+            map.insert("rotationDelayMs".to_string(), json!(delay));
+        }
+        if !self.network_thread {
+            map.insert("networkThread".to_string(), Value::Bool(false));
+        }
+        if let Some(content) = &self.content {
+            map.insert("content".to_string(), Value::String(content.clone()));
+        }
+        if let Some(description) = &self.description {
+            map.insert(
+                "description".to_string(),
+                Value::String(description.clone()),
+            );
+        }
+        if let Some(sponsor) = &self.sponsor {
+            map.insert("sponsor".to_string(), sponsor.clone());
+        }
+        if let Some(location) = &self.location {
+            map.insert("location".to_string(), Value::String(location.clone()));
+        }
+        if let Some(dir) = &self.mods_dir {
+            map.insert("modsDir".to_string(), Value::String(dir.clone()));
+        }
+        if !self.allow_client_mods {
+            map.insert("allowClientMods".to_string(), Value::Bool(false));
+        }
+        for (k, v) in &self.extra {
+            map.insert(k.clone(), v.clone());
+        }
+        Value::Object(map)
+    }
+
+    /// Loads `config.json` from `dir`: the defaults when the file does not exist, an error naming
+    /// the file when it exists but cannot be read, is not a JSON object, or holds an unusable value.
+    pub fn load_checked(dir: &Path) -> Result<Self, String> {
+        Self::load_for_data(dir, None)
+    }
+
+    /// Load the operator's playlist. Choose the first available battle only when
+    /// the operator has not saved a rotation and the service supplies its library.
+    pub fn load_for_data(dir: &Path, data: Option<String>) -> Result<Self, String> {
+        let data = data.filter(|value| !value.trim().is_empty());
+        let path = config_path_in(dir);
+        let raw = match bfe_content::files::read_file(&path, 1024 * 1024) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(match data {
+                    Some(data) => Self { rotation: library_rotation(&data), data, ..Self::default() },
+                    None => Self::default(),
+                });
+            }
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+        match serde_json::from_slice::<Value>(&raw) {
+            Ok(val) if val.is_object() => {
+                let mut config = Self::from_json_value(&val).map_err(|e| format!("{}: {e}", path.display()))?;
+                if let Some(data) = data {
+                    if val.get("rotation").is_none_or(Value::is_null) {
+                        config.rotation = library_rotation(&data);
+                    }
+                    config.data = data;
+                }
+                Ok(config)
+            }
+            Ok(_) => Err(format!("{} is not a JSON object", path.display())),
+            Err(e) => Err(format!("{} is not valid JSON: {e}", path.display())),
+        }
+    }
+
+    /// Applies the documented environment overrides (`BFE_DATA_DIR`, `BFE_GAME_PORT`, `BFE_BIND`,
+    /// `BFE_DISCOVERY_PORT`, `BFE_MASTER_URL`, `BFE_ACCEPT_ONLINE=1`, `BFE_RELAY_POLICY`) through
+    /// `get`. Returns the variables that were set but not usable.
+    pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) -> Vec<String> {
+        let mut bad = Vec::new();
+        let var = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+        let port = |name: &str, bad: &mut Vec<String>| {
+            let raw = var(name)?;
+            match raw.trim().parse::<u16>() {
+                Ok(p) if p > 0 => Some(p),
+                _ => {
+                    bad.push(format!("{name}={raw}"));
+                    None
+                }
+            }
+        };
+        if let Some(v) = var("BFE_DATA_DIR") {
+            self.data = v;
+        }
+        if let Some(p) = port("BFE_GAME_PORT", &mut bad) {
+            self.game_port = Some(p);
+        }
+        if let Some(v) = var("BFE_BIND") {
+            self.bind = Some(v);
+        }
+        if let Some(p) = port("BFE_DISCOVERY_PORT", &mut bad) {
+            self.discovery_port = p;
+        }
+        if let Some(v) = var("BFE_MASTER_URL") {
+            self.master = v;
+        }
+        if let Some(v) = var("BFE_ACCEPT_ONLINE") {
+            match v.trim() {
+                "1" => self.online_notice_accepted = true,
+                "0" => self.online_notice_accepted = false,
+                _ => bad.push(format!("BFE_ACCEPT_ONLINE={v}")),
+            }
+        }
+        // A hosting client hands its server the password here, never in a file; a bad one is
+        // named, never printed.
+        if let Some(text) = get(PASSWORD_ENV).filter(|text| !text.is_empty()) {
+            match Password::new(&text) {
+                Some(password) => {
+                    self.password = Some(password);
+                    self.password_from_env = true;
+                }
+                None => bad.push(format!("{PASSWORD_ENV} (it must be 1 to 64 characters)")),
+            }
+        }
+        if let Some(v) = var("BFE_RELAY_POLICY") {
+            let policy = v.trim();
+            if matches!(policy, "auto" | "never" | "always") {
+                self.relay_policy = policy.to_string();
+            } else {
+                bad.push(format!("BFE_RELAY_POLICY={v}"));
+            }
+        }
+        bad
+    }
+
+    /// Writes `config.json` into `dir` with mode `0600` (`save()`:
+    /// `writeFileSync(file, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 })`).
+    pub fn save_to_dir(&self, dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create state dir: {e}"))?;
+        let mut json = serde_json::to_vec_pretty(&self.to_json_value())
+            .map_err(|e| format!("failed to serialize config.json: {e}"))?;
+        json.push(b'\n');
+        write_mode_600(&config_path_in(dir), &json)
+    }
+}
+
+/// The per-client snapshot budget in bytes per second: the default when unset, an error outside
+/// `MIN_STATE_BYTES_PER_SECOND..=MAX_STATE_BYTES_PER_SECOND`.
+pub fn check_state_budget(value: Option<usize>) -> Result<usize, String> {
+    let raw = value.unwrap_or(DEFAULT_STATE_BYTES_PER_SECOND);
+    if !(MIN_STATE_BYTES_PER_SECOND..=MAX_STATE_BYTES_PER_SECOND).contains(&raw) {
+        return Err(format!(
+            "stateBytesPerSecond {raw} is outside {MIN_STATE_BYTES_PER_SECOND} to {MAX_STATE_BYTES_PER_SECOND}"
+        ));
+    }
+    Ok(raw)
+}
+
+/// Resolves a rotation entry like `"swbf1/nab2:rep:conquest"` or `"swbf1/nab2/cw"` into a battle
+/// query (`launch()` and `battleQuery(map, side)`).
+pub fn with_friendly_fire(query: &str, friendly_fire: bool) -> String {
+    if friendly_fire { query.to_string() } else { format!("{query}&ff=0") }
+}
+
+/// The battle query with the operator's bot settings: the difficulty (`tier`,
+/// left out when it is the default, medium) and a Battlefront II battle's AI
+/// units per team (`bots`). A server that sets neither sends its query unchanged.
+pub fn with_ai_settings(query: &str, config: &ServerConfig) -> String {
+    let field = |key: &str| {
+        query.trim_start_matches('?').split('&').find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
+    };
+    // A Battlefront II battle also gets its mode page's values; a 2004 battle's query is as before.
+    let mode = field("map").filter(|map| map.starts_with("swbf2/")).map(|_| field("mode").unwrap_or("con"));
+    let rules = config.mode_rules;
+    let mut out = query.to_string();
+    if config.pad_aim_assist { out.push_str("&padAimAssist=1"); }
+    if let Some(tier) = config.ai_difficulty.as_deref().filter(|tier| *tier != "medium") {
+        out.push_str("&tier=");
+        out.push_str(tier);
+    }
+    let mode_units = match mode {
+        Some("con" | "conquest") => rules.conquest_ai_units,
+        Some("ass") => rules.assault_ai_units,
+        _ => None,
+    };
+    if let Some(units) = mode_units.or(config.ai_units_per_team) {
+        out.push_str(&format!("&bots={units}"));
+    }
+    let (time, limit, reinforcements) = match mode {
+        Some("con" | "conquest") => (rules.conquest_timer, None, rules.conquest_reinforcements.filter(|pct| *pct != 100)),
+        Some("ass") => (None, rules.assault_score, None),
+        Some("hunt") => (rules.hunt_timer, rules.hunt_score, None),
+        _ => (None, None, None),
+    };
+    if let Some(minutes) = time {
+        out.push_str(&format!("&time={minutes}"));
+    }
+    if let Some(points) = limit {
+        out.push_str(&format!("&limit={points}"));
+    }
+    if let Some(percent) = reinforcements {
+        out.push_str(&format!("&reinf={percent}"));
+    }
+    // The Hero page: heroes on or off and, when on, the award's rule (a 2004 battle as before).
+    if mode.is_some() {
+        if let Some(on) = rules.heroes {
+            out.push_str(&format!("&heroes={on}"));
+        }
+        if rules.heroes == Some(1) {
+            for (key, value) in [("heroUnlock", rules.hero_unlock), ("heroPoints", rules.hero_points),
+                ("heroSeconds", rules.hero_seconds), ("heroAssign", rules.hero_assign), ("heroReturn", rules.hero_return)] {
+                if let Some(value) = value {
+                    out.push_str(&format!("&{key}={value}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A bot mode word as the world's admission reads it: `"enhanced"`, `"off"`, else `"classic"`.
+pub fn ai_mode(ai: &str) -> &'static str {
+    match ai {
+        "enhanced" => "enhanced",
+        "off" => "off",
+        _ => "classic",
+    }
+}
+
+/// The game a rotation entry belongs to. The server has always read an entry
+/// with the literal prefix `swbf2/` as the 2005 game and every other entry,
+/// whatever its spelling, as the 2004 game. The entry's family is decided here
+/// once and travels with it (admission, publication); nothing reads it again
+/// from the battle query, which a 2004 entry can fill with any text.
+pub fn rotation_family(entry: &str) -> GameFamily {
+    if swbf2::is_entry(entry) {
+        GameFamily::Swbf2
+    } else {
+        GameFamily::Swbf1
+    }
+}
+
+/// The games a rotation plays, as family ids in a fixed order (`["swbf1",
+/// "swbf2"]` for a playlist of both), published as `games` in the directory
+/// entry, `/info` and the LAN reply. Readers that predate it ignore the key.
+pub fn rotation_games(rotation: &[String]) -> Vec<&'static str> {
+    [GameFamily::Swbf1, GameFamily::Swbf2]
+        .into_iter()
+        .filter(|family| rotation.iter().any(|entry| rotation_family(entry) == *family))
+        .map(GameFamily::as_str)
+        .collect()
+}
+
+/// The games published as `games` (directory entry, `/info`, the welcome, the LAN
+/// reply): only when the rotation reaches the 2005 game. A server of the 2004
+/// game alone publishes exactly what it always did, since an entry without
+/// `games` has always meant the 2004 game.
+pub fn published_games(rotation: &[String]) -> Option<Vec<&'static str>> {
+    let games = rotation_games(rotation);
+    games.contains(&GameFamily::Swbf2.as_str()).then_some(games)
+}
+
+/// The one family check of a server rotation: every entry must belong to a
+/// game `gate` lets the server host. It reads no content, so it can run first.
+pub fn check_families(rotation: &[String], gate: bfe_family::Gate) -> Result<(), String> {
+    for entry in rotation {
+        gate.require(rotation_family(entry)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The menu's check of an edited playlist entry (`choice === "3"` in
+/// `menu()`): a 2004 entry as `/^swbf1\/[a-z0-9_-]+:[a-z0-9_-]+:[a-z0-9_-]+$/`, a
+/// 2005 entry in the complete form of `bfe_family::swbf2`.
+pub fn valid_playlist_entry(entry: &str) -> bool {
+    if rotation_family(entry) == GameFamily::Swbf2 {
+        return swbf2::Entry::parse_complete(entry).is_some();
+    }
+    let Some(rest) = entry.strip_prefix("swbf1/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    parts.iter().all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    })
+}
+
+/// The rotation entry a battle plays from the prepared content under `data`. A
+/// complete 2005 entry that left its era empty (`swbf2/tat2::eli`, which a
+/// saved playlist keeps as written) plays the first era, `cw` then `gcw`, that
+/// has a mission of its mode in that content (`maps/<map>/scripts/<era>-<mode>.json`;
+/// the default mode takes any), so an entry that played before plays the same;
+/// without one, the era its side fights in ([`swbf2::Entry::played_era`]). The
+/// battle query, the battle and the online directory all read the result, so
+/// the directory lists the battle with all three parts. Any other entry is
+/// returned as written.
+pub fn played_entry(data: &str, entry: &str) -> String {
+    let Some(parsed) = swbf2::Entry::parse_complete(entry).filter(|parsed| parsed.era.is_none()) else {
+        return entry.to_string();
+    };
+    let scripts = match resolve_content_root(data) {
+        Ok(resolved) => Some(GameFamily::Swbf2.content_dir(&resolved.root)),
+        Err(_) => resolve_content_root_for(data, GameFamily::Swbf2).ok().map(|resolved| resolved.root),
+    }
+    .map(|dir| dir.join("maps").join(&parsed.map).join("scripts"));
+    let has = |era: &str| {
+        scripts.as_ref().is_some_and(|scripts| if parsed.mode == bfe_family::DEFAULT_MODE {
+            fs::read_dir(scripts).is_ok_and(|files| files.flatten().take(256).any(|file| {
+                file.file_name().to_str().is_some_and(|name| name.starts_with(&format!("{era}-")) && name.ends_with(".json"))
+            }))
+        } else {
+            scripts.join(format!("{era}-{}.json", parsed.mode)).is_file()
+        })
+    };
+    let era = ["cw", "gcw"].into_iter().find(|era| has(era)).unwrap_or(parsed.played_era());
+    format!("{}{}:{era}:{}", swbf2::PREFIX, parsed.map, parsed.mode)
+}
+
+/// The battle query of a rotation entry. A 2004 entry's map and side are
+/// copied as written, as they always were. A 2005 entry (complete form) names
+/// its map by the qualified id, so a released client refuses the battle before
+/// it reads content: `?map=swbf2/tat2&side=all&ai=enhanced&seed=1&mode=eli`.
+pub fn query_for_rotation(entry: &str, ai: &str) -> Result<String, String> {
+    query_for_rotation_family(rotation_family(entry), entry, ai)
+}
+
+pub fn query_for_rotation_family(family: GameFamily, entry: &str, ai: &str) -> Result<String, String> {
+    if family == GameFamily::Swbf2 {
+        let parsed = swbf2::Entry::parse_complete(entry).ok_or_else(|| format!("invalid rotation entry: {entry}"))?;
+        let mut query = format!("?map={}&side={}&ai={}&seed=1", parsed.qualified_map(), parsed.side(), ai_mode(ai));
+        if parsed.mode != bfe_family::DEFAULT_MODE {
+            query.push_str("&mode=");
+            query.push_str(&parsed.mode);
+        }
+        return Ok(query);
+    }
+    let ai_mode = ai_mode(ai);
+    let stripped = entry.strip_prefix("swbf1/").unwrap_or(entry);
+    if stripped.contains(':') {
+        let parts: Vec<&str> = stripped.split(':').collect();
+        let map = parts.first().copied().unwrap_or("");
+        let side = parts.get(1).copied().unwrap_or("");
+        if map.is_empty() || side.is_empty() {
+            return Err(format!("invalid rotation entry: {entry}"));
+        }
+        return Ok(format!("?map={map}&side={side}&ai={ai_mode}&seed=1"));
+    }
+    let parts: Vec<&str> = entry.split('/').collect();
+    if parts.len() == 3 && parts[0] == "swbf1" {
+        let map = parts[1];
+        let era = parts[2];
+        let side = if era == "cw" { "rep" } else { "all" };
+        return Ok(format!("?map={map}&side={side}&ai={ai_mode}&seed=1"));
+    }
+    Err(format!("invalid rotation entry: {entry}"))
+}
+
+/// Resolved prepared game data directory and list of available map IDs (`dataReader`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentRoot {
+    pub root: PathBuf,
+    pub maps: Vec<String>,
+}
+
+fn maps_in(family_root: &Path) -> Option<Vec<String>> {
+    let maps_path = family_root.join("maps.json");
+    if let Ok(raw) = bfe_content::files::read_file(&maps_path, 4 * 1024 * 1024) {
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&raw) {
+            if let Some(arr) = parsed.as_array() {
+                let maps: Vec<String> = arr
+                    .iter()
+                    .filter_map(|entry| {
+                        entry
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .or_else(|| entry.as_str())
+                            .map(|s| s.to_ascii_lowercase())
+                    })
+                    .collect();
+                if !maps.is_empty() {
+                    return Some(maps);
+                }
+            }
+        }
+    }
+    let maps_dir = family_root.join("maps");
+    if let Ok(entries) = fs::read_dir(&maps_dir) {
+        let mut maps = Vec::new();
+        for (i, entry) in entries.enumerate() {
+            if i >= 65_536 { return None; }
+            let Ok(entry) = entry else { continue };
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                maps.push(entry.file_name().to_string_lossy().to_ascii_lowercase());
+            }
+        }
+        if !maps.is_empty() {
+            maps.sort();
+            return Some(maps);
+        }
+    }
+    None
+}
+
+/// Resolves the prepared content directory for `family` under `dir`.
+///
+/// Accepts either the direct prepared content folder or its parent directory
+/// containing a `data/` subdirectory. For `swbf1` the family root is the
+/// content root itself; for `swbf2` it is `<root>/swbf2/.content` or a
+/// standalone 2005-marked folder directly.
+pub fn resolve_content_root_for(dir: &str, family: GameFamily) -> Result<ContentRoot, String> {
+    if dir.trim().is_empty() {
+        return Err("missing content path".to_string());
+    }
+    let base = PathBuf::from(dir);
+    let candidates = [base.clone(), base.join("data")];
+    for candidate in &candidates {
+        if !candidate.exists() {
+            continue;
+        }
+        if family == GameFamily::Swbf1 && is_swbf2_marked_dir(candidate) {
+            continue;
+        }
+        let family_root = family_dir(candidate, family);
+        if let Some(maps) = maps_in(&family_root) {
+            return Ok(ContentRoot {
+                root: family_root,
+                maps,
+            });
+        }
+        if family == GameFamily::Swbf2 && is_swbf2_marked_dir(candidate) {
+            if let Some(maps) = maps_in(candidate) {
+                return Ok(ContentRoot {
+                    root: candidate.clone(),
+                    maps,
+                });
+            }
+        }
+    }
+    Err(format!("no prepared content found under {dir}"))
+}
+
+/// Resolves the prepared 2004 (`swbf1`) content directory (`workerData.data`).
+pub fn resolve_content_root(dir: &str) -> Result<ContentRoot, String> {
+    resolve_content_root_for(dir, GameFamily::Swbf1)
+}
+
+/// The verified content digest of a battle: for a 2004 battle the released
+/// fingerprint of its query over the content root; for a 2005 battle the
+/// approved 2005 fingerprint of its content query (map, mode and mission) over
+/// the 2005 content folder.
+pub fn battle_digest(root: &Path, family: GameFamily, query: &str) -> Result<String, String> {
+    let (files, digest) = match family {
+        GameFamily::Swbf1 => {
+            let files = DirFiles::from_resolved_root(root, family);
+            let digest = fingerprint::hash(&files, query);
+            (files, digest)
+        }
+        GameFamily::Swbf2 => {
+            let (folder, content_query) = swbf2_content(root, query)?;
+            let files = DirFiles::from_resolved_root(&folder, family);
+            let digest = fingerprint::hash_for_family(&files, family, &content_query);
+            (files, digest)
+        }
+    };
+    files.check_budget()?;
+    digest
+}
+
+/// Where a 2005 battle's content is read and with which query: the 2005
+/// content folder, and the battle query naming the bare map. A standalone
+/// 2005-marked folder is already that folder and is not nested a second time.
+pub fn swbf2_content(root: &Path, query: &str) -> Result<(PathBuf, String), String> {
+    let bare = bfe_family::owner::query_map(query).and_then(swbf2::bare_map).ok_or("invalid Battlefront II battle query")?;
+    let content_query = swbf2::content_query(query, bare).ok_or("invalid Battlefront II battle query")?;
+    let folder = if is_swbf2_marked_dir(root) {
+        root.to_path_buf()
+    } else {
+        GameFamily::Swbf2.content_dir(root)
+    };
+    Ok((folder, content_query))
+}
+
+/// Validated content root, rotation queries, and initial content fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedContent {
+    /// The game of `rotation[0]`, the battle this content starts.
+    pub family: GameFamily,
+    pub root: PathBuf,
+    pub maps: Vec<String>,
+    pub rotation: Vec<String>,
+    pub queries: Vec<String>,
+    /// The content digest of the battle the rotation starts with. None for a
+    /// 2005 battle: its world load computes the one digest its start uses.
+    pub fingerprint: Option<String>,
+    pub first_query: String,
+    /// The enabled mod whose map the rotation starts with (its name, version and authors, as a
+    /// player is told it): `root` is its prepared root.
+    pub battle_mod: Option<String>,
+    /// The library's root (`root` unless the rotation starts on a mod's map).
+    pub library: PathBuf,
+}
+
+/// The root a rotation entry's battle is played from: the prepared root of the enabled mod
+/// under `mods` that offers its map, with any enabled prepared replacement mods overlaid
+/// in load order, else `library`.
+pub fn entry_root(mods: &Path, library: &Path, entry: &str, ai: &str) -> PathBuf {
+    entry_map(entry, ai)
+        .map(|(family, map)| bfe_content::mods::battle_content_root(mods, library, family, &map, None))
+        .unwrap_or_else(|| library.to_path_buf())
+}
+
+/// The game and map id (the 2005 map's bare id) a rotation entry plays, if its query builds.
+pub fn entry_map(entry: &str, ai: &str) -> Option<(GameFamily, String)> {
+    let query = query_for_rotation(entry, ai).ok()?;
+    let map = query.trim_start_matches('?').split('&').find_map(|p| p.strip_prefix("map="))?;
+    let family = rotation_family(entry);
+    let map = match family {
+        GameFamily::Swbf2 => swbf2::bare_map(map)?.to_string(),
+        GameFamily::Swbf1 => map.to_string(),
+    };
+    Some((family, map))
+}
+
+impl ServerConfig {
+    /// The folder of the server's mods: `modsDir`, else `<data>/mods`.
+    pub fn mods_path(&self) -> PathBuf {
+        self.mods_dir.as_ref().map_or_else(|| Path::new(&self.data).join("mods"), PathBuf::from)
+    }
+
+    /// The enabled, prepared mods this server's rotation plays (map mods for its maps and
+    /// enabled replacement mods for each game family in its rotation), each once: what it
+    /// lists in `/info`, the directory and LAN replies. Empty for a server without mods
+    /// (only the absence of `mods/state.json` is looked at).
+    pub fn rotation_mods(&self) -> Vec<bfe_content::mods::ModRecord> {
+        let mods = self.mods_path();
+        let mut out: Vec<bfe_content::mods::ModRecord> = Vec::new();
+        if !mods.join(bfe_content::mods::MOD_STATE_FILE).is_file() {
+            return out;
+        }
+        let mut families: Vec<GameFamily> = Vec::new();
+        for (family, map) in self.rotation.iter().filter_map(|entry| entry_map(entry, &self.ai)) {
+            if !families.contains(&family) {
+                families.push(family);
+            }
+            if let Some(record) = bfe_content::mods::map_mod(&mods, family, &map, None) {
+                if !out.iter().any(|known| known.id == record.id) {
+                    out.push(record);
+                }
+            }
+        }
+        for family in families {
+            for record in bfe_content::mods::replacement_overlays(&mods, family, None) {
+                if !out.iter().any(|known| known.id == record.id) {
+                    out.push(record);
+                }
+            }
+        }
+        out
+    }
+
+    /// [`check_content_with`] for this server's data, mods, rotation and AI.
+    pub fn check(&self) -> Result<CheckedContent, String> {
+        check_content_with(&self.data, &self.mods_path(), &self.rotation, &self.ai, self.gate)
+    }
+}
+
+/// Whether a rotation names a 2005 battle. Such a rotation passes over the
+/// entries a server has no prepared content for; a 2004-only one is checked
+/// and scheduled as released.
+pub fn names_swbf2(rotation: &[String]) -> bool {
+    rotation.iter().any(|entry| rotation_family(entry) == GameFamily::Swbf2)
+}
+
+/// [`entry_has_content`], where an enabled, prepared mod under `mods` that offers the
+/// entry's map holds it too.
+pub fn entry_has_content_with(data: &str, mods: &Path, entry: &str, ai: &str) -> bool {
+    let offered = entry_map(entry, ai)
+        .is_some_and(|(family, map)| bfe_content::mods::map_mod(mods, family, &map, None).is_some());
+    offered || entry_has_content(data, entry, ai)
+}
+
+/// Whether the prepared content under `data` holds the map of one rotation
+/// entry: a 2004 map in the flat root's map list, a 2005 map as a folder in
+/// the 2005 content folder. An entry whose query cannot be built has no
+/// content a battle could start from.
+pub fn entry_has_content(data: &str, entry: &str, ai: &str) -> bool {
+    let Ok(query) = query_for_rotation(entry, ai) else { return false };
+    let map = query.trim_start_matches('?').split('&').find_map(|p| p.strip_prefix("map=")).unwrap_or("");
+    // A content root that cannot be resolved at all decides nothing here: the
+    // battle load reports it as before, so the entry counts as present.
+    if rotation_family(entry) == GameFamily::Swbf2 {
+        let Some(bare) = swbf2::bare_map(map) else { return false };
+        let mut resolved_any = false;
+        if let Ok(resolved) = resolve_content_root(data) {
+            resolved_any = true;
+            if GameFamily::Swbf2.content_dir(&resolved.root).join("maps").join(bare).join("map.json").is_file() {
+                return true;
+            }
+        }
+        if let Ok(resolved) = resolve_content_root_for(data, GameFamily::Swbf2) {
+            resolved_any = true;
+            if resolved.root.join("maps").join(bare).join("map.json").is_file() {
+                return true;
+            }
+        }
+        return !resolved_any;
+    }
+    match resolve_content_root(data) {
+        Ok(resolved) => resolved.maps.iter().any(|m| m == map),
+        // A folder holding only the 2005 game resolves for that game: it
+        // plainly has no 2004 map. Only a folder that resolves for neither
+        // game decides nothing here.
+        Err(_) => resolve_content_root_for(data, GameFamily::Swbf2).is_err(),
+    }
+}
+
+/// Validates the prepared content directory and rotation, and computes the opening mission's
+/// `bfe-content-sha256-...` digest (`contentHash(workerData.query)`).
+/// Verifies that the content directory contains `version.json`, all required maps referenced by
+/// `rotation`, and valid mode/bot descriptors, porting `checkContent(data, rotation, ai)`.
+/// Mods are looked for in `<data>/mods` ([`check_content_with`]).
+pub fn check_content(data: &str, rotation: &[String], ai: &str, gate: bfe_family::Gate) -> Result<CheckedContent, String> {
+    check_content_with(data, &Path::new(data).join("mods"), rotation, ai, gate)
+}
+
+/// [`check_content`] with the server's mods in `mods`: a map an enabled, prepared mod there
+/// offers is present, and a rotation that starts with one is played from that mod's prepared
+/// root (`CheckedContent::root`, laid out as the library is; `battle_mod` names the mod).
+/// With no mod installed nothing but the absence of `mods/state.json` is looked at.
+pub fn check_content_with(data: &str, mods: &Path, rotation: &[String], ai: &str, gate: bfe_family::Gate) -> Result<CheckedContent, String> {
+    // A missing content folder must not hide that a game cannot be played.
+    check_families(rotation, gate)?;
+    let family = rotation.first().map(|entry| rotation_family(entry)).unwrap_or_default();
+    // The flat 2004 root and its map list stay separate from the 2005 content
+    // folder. A 2005-only folder has no 2004 maps, and a standalone 2005 folder
+    // already points directly at its prepared content without another
+    // `swbf2/.content` appended beneath it.
+    let (root, maps, swbf2_dir) = match resolve_content_root(data) {
+        Ok(resolved) => {
+            let swbf2_dir = GameFamily::Swbf2.content_dir(&resolved.root);
+            (resolved.root, resolved.maps, swbf2_dir)
+        }
+        Err(error) if family == GameFamily::Swbf2 => {
+            let resolved = resolve_content_root_for(data, GameFamily::Swbf2).map_err(|_| error)?;
+            let swbf2_dir = resolved.root.clone();
+            let root = resolved
+                .root
+                .parent()
+                .and_then(|p| p.parent())
+                .filter(|_| resolved.root.ends_with(Path::new("swbf2").join(".content")))
+                .map_or_else(|| resolved.root.clone(), Path::to_path_buf);
+            (root, Vec::new(), swbf2_dir)
+        }
+        Err(error) => return Err(error),
+    };
+    if rotation.is_empty() {
+        return Err("rotation must contain at least one map".to_string());
+    }
+    let map_set: HashSet<&str> = maps.iter().map(String::as_str).collect();
+    let ver = content_version();
+    let _ = (ver.common, ver.sides, ver.maps);
+    let passes_over = names_swbf2(rotation);
+    // A 2005 entry that left its era empty plays, and is reported, with the era it plays.
+    let rotation: Vec<String> = rotation.iter().map(|entry| played_entry(data, entry)).collect();
+    let mut queries = Vec::with_capacity(rotation.len());
+    for (at, entry) in rotation.iter().enumerate() {
+        let query = query_for_rotation(entry, ai)?;
+        let map = query
+            .trim_start_matches('?')
+            .split('&')
+            .find_map(|p| p.strip_prefix("map="))
+            .unwrap_or("");
+        // A 2005 map lives in the 2005 content folder under its bare id.
+        // The battle this content starts must be present. A later entry of a
+        // rotation that names a 2005 battle may have no content here: the
+        // rotation skips it, with a log line, when its turn comes. A 2004-only
+        // rotation keeps the released check of every entry.
+        let absent = if let Some(bare) = swbf2::bare_map(map).filter(|_| rotation_family(entry) == GameFamily::Swbf2) {
+            (!swbf2_dir.join("maps").join(bare).join("map.json").is_file()).then(|| swbf2_dir.clone())
+        } else {
+            (!map_set.contains(map)).then(|| root.clone())
+        };
+        let offered = || {
+            entry_map(entry, ai).is_some_and(|(family, map)| bfe_content::mods::map_mod(mods, family, &map, None).is_some())
+        };
+        if let Some(folder) = absent.filter(|_| !offered()) {
+            if at == 0 || !passes_over {
+                return Err(format!("map {map} is not present in {}", folder.display()));
+            }
+        }
+        queries.push(query);
+    }
+    let first_query = queries[0].clone();
+    // A battle on a mod's map or with enabled replacement mods is played from its composed
+    // prepared root, laid out as the library.
+    let first_entry = entry_map(&rotation[0], ai);
+    let battle_mod = first_entry
+        .as_ref()
+        .and_then(|(family, map)| {
+            bfe_content::mods::map_mod(mods, *family, map, None)
+                .filter(|record| record.active_prepared_dir(mods).is_some())
+                .or_else(|| bfe_content::mods::replacement_overlays(mods, *family, None).pop())
+        });
+    let library = root.clone();
+    let root = first_entry
+        .as_ref()
+        .map(|(family, map)| bfe_content::mods::battle_content_root(mods, &library, *family, map, None))
+        .unwrap_or(root);
+    let battle_mod = battle_mod.as_ref().map(bfe_content::mods::ModRecord::credit);
+    let fp = match rotation_family(&rotation[0]) {
+        GameFamily::Swbf1 => Some(battle_digest(&root, GameFamily::Swbf1, &first_query)?),
+        GameFamily::Swbf2 => None,
+    };
+    Ok(CheckedContent {
+        family,
+        root,
+        maps,
+        rotation,
+        queries,
+        fingerprint: fp,
+        first_query,
+        battle_mod,
+        library,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A password is read and written with the config; what a server publishes says only that one is
+    // needed (`/info`, the listing, the LAN reply), never the password; a bad one is refused.
+    // The mode pages' values reach only the Battlefront II battles of their mode; a 2004 battle's
+    // query is the one it always was, and a mode's AI units win over the Global count.
+    #[test]
+    fn a_battle_gets_its_own_modes_values() {
+        let config = ServerConfig::from_json_value(&serde_json::json!({"name": "Modes", "aiUnitsPerTeam": 12, "modeRules": {
+            "conquestAiUnits": 20, "conquestTimer": 15, "conquestReinforcements": 150, "assaultScore": 250, "huntTimer": 5, "huntScore": 40
+        }})).unwrap();
+        assert_eq!(ServerConfig::from_json_value(&config.to_json_value()).unwrap().mode_rules, config.mode_rules);
+        let q = |query: &str| with_ai_settings(query, &config);
+        assert_eq!(q("?map=nab2&side=rep&ai=enhanced&seed=1"), "?map=nab2&side=rep&ai=enhanced&seed=1&bots=12");
+        assert_eq!(q("?map=swbf2/kas2&side=rep&ai=enhanced&seed=1&mode=con"), "?map=swbf2/kas2&side=rep&ai=enhanced&seed=1&mode=con&bots=20&time=15&reinf=150");
+        assert_eq!(q("?map=swbf2/spa6&side=rep&ai=enhanced&seed=1&mode=ass"), "?map=swbf2/spa6&side=rep&ai=enhanced&seed=1&mode=ass&bots=12&limit=250");
+        assert_eq!(q("?map=swbf2/geo1&side=rep&ai=enhanced&seed=1&mode=hunt"), "?map=swbf2/geo1&side=rep&ai=enhanced&seed=1&mode=hunt&bots=12&time=5&limit=40");
+        assert_eq!(q("?map=swbf2/tat2&side=all&ai=enhanced&seed=1&mode=eli"), "?map=swbf2/tat2&side=all&ai=enhanced&seed=1&mode=eli&bots=12");
+        // The battle's own count (100 %) writes nothing; a bad value is refused.
+        let own = ServerConfig::from_json_value(&serde_json::json!({"modeRules": {"conquestReinforcements": 100}})).unwrap();
+        assert_eq!(with_ai_settings("?map=swbf2/kas2&mode=con", &own), "?map=swbf2/kas2&mode=con");
+        assert!(ServerConfig::from_json_value(&serde_json::json!({"modeRules": {"huntScore": 0}})).is_err());
+        assert!(ServerConfig::from_json_value(&serde_json::json!({"modeRules": 3})).is_err());
+    }
+
+    // Min Players to Start and Show Player Names: read from config.json with their ranges, kept
+    // on save, and absent at the game's start values (0, on), so an unchanged file is unchanged;
+    // Show Player Names off is the session flag in the server's reply, absent when on.
+    #[test]
+    fn controller_slowdown_is_an_explicit_match_setting_for_both_games() {
+        let on = ServerConfig::from_json_value(&json!({"padAimAssist": true})).unwrap();
+        assert_eq!(on.to_json_value()["padAimAssist"], true);
+        assert!(ServerConfig::from_json_value(&json!({"padAimAssist": "yes"})).is_err());
+        for query in ["?map=nab2", "?map=swbf2/kas2&mode=con"] {
+            assert_eq!(with_ai_settings(query, &on), format!("{query}&padAimAssist=1"));
+            assert_eq!(with_ai_settings(query, &ServerConfig::default()), query);
+        }
+    }
+
+    #[test]
+    fn min_players_and_show_names_are_read_kept_and_told() {
+        let config = ServerConfig::from_json_value(&json!({"minPlayers": 4, "showNames": false})).unwrap();
+        assert_eq!((config.min_players, config.show_names), (4, false));
+        let saved = config.to_json_value();
+        assert_eq!((saved["minPlayers"].clone(), saved["showNames"].clone()), (json!(4), json!(false)));
+        let start = ServerConfig::from_json_value(&json!({})).unwrap();
+        assert_eq!((start.min_players, start.show_names), (0, true));
+        let saved = start.to_json_value();
+        assert!(saved.get("minPlayers").is_none() && saved.get("showNames").is_none());
+        for (bad, key) in [(json!({"minPlayers": 65}), "minPlayers"), (json!({"minPlayers": -1}), "minPlayers"), (json!({"showNames": "no"}), "showNames")] {
+            let error = ServerConfig::from_json_value(&bad).unwrap_err();
+            assert!(error.contains(key), "{error}");
+        }
+        let names = std::collections::HashMap::new();
+        let told = crate::browser_info::browser_info(&config, "?map=nab2&side=rep", 0, &names, 0);
+        assert_eq!(serde_json::to_value(&told).unwrap()["showNames"], json!(false));
+        let told = crate::browser_info::browser_info(&start, "?map=nab2&side=rep", 0, &names, 0);
+        assert!(serde_json::to_value(&told).unwrap().get("showNames").is_none());
+    }
+
+    // The host's Hero page reaches a Battlefront II battle's query (heroes on, and then the award's
+    // rule); a 2004 battle's query never carries it; heroes off writes only that.
+    #[test]
+    fn the_hero_page_reaches_a_2005_battle_only() {
+        let on = ServerConfig::from_json_value(&serde_json::json!({"modeRules": {
+            "heroes": 1, "heroUnlock": 1, "heroPoints": 10, "heroSeconds": 45, "heroAssign": 2, "heroReturn": 0
+        }})).unwrap();
+        assert_eq!(ServerConfig::from_json_value(&on.to_json_value()).unwrap().mode_rules, on.mode_rules);
+        assert_eq!(with_ai_settings("?map=nab2&side=rep&ai=enhanced&seed=1", &on), "?map=nab2&side=rep&ai=enhanced&seed=1");
+        assert_eq!(with_ai_settings("?map=swbf2/kas2&mode=con", &on),
+            "?map=swbf2/kas2&mode=con&heroes=1&heroUnlock=1&heroPoints=10&heroSeconds=45&heroAssign=2&heroReturn=0");
+        let off = ServerConfig::from_json_value(&serde_json::json!({"modeRules": {"heroes": 0, "heroPoints": 10}})).unwrap();
+        assert_eq!(with_ai_settings("?map=swbf2/kas2&mode=con", &off), "?map=swbf2/kas2&mode=con&heroes=0");
+        assert!(ServerConfig::from_json_value(&serde_json::json!({"modeRules": {"heroAssign": 3}})).is_err());
+    }
+
+    #[test]
+    fn a_password_is_kept_and_only_its_presence_is_published() {
+        let locked = ServerConfig::from_json_value(&serde_json::json!({"name": "Locked", "password": "open sesame"})).unwrap();
+        assert!(locked.password.as_ref().is_some_and(|p| p.matches("open sesame")));
+        assert_eq!(locked.to_json_value()["password"], "open sesame");
+        assert_eq!(ServerConfig::from_json_value(&locked.to_json_value()).unwrap().password, locked.password);
+        assert!(!format!("{locked:?}").contains("sesame"), "the config's debug text hides it");
+        let open = ServerConfig::from_json_value(&serde_json::json!({"name": "Open", "password": ""})).unwrap();
+        assert!(open.password.is_none() && open.to_json_value().get("password").is_none());
+        assert!(ServerConfig::from_json_value(&serde_json::json!({"password": "x".repeat(65)})).is_err());
+        let names = std::collections::HashMap::new();
+        let rotation = vec!["swbf1/nab2:rep:conquest".to_string()];
+        let info = |config: &ServerConfig| {
+            let browser = crate::browser_info::browser_info(config, "?map=nab2&side=rep", 0, &names, 0);
+            crate::local_server::build_info_json("id", &config.name, "c", &rotation, 0, 8, "f", "?map=nab2", 18461, &browser)
+        };
+        let shown = info(&locked);
+        assert_eq!(shown["password"], serde_json::json!(true));
+        assert!(!shown.to_string().contains("sesame"));
+        assert!(info(&open).get("password").is_none(), "a server without one publishes what it always did");
+        // The released row reader takes a locked server's entry as any other.
+        let row: bfe_online::browser::ServerEntry = serde_json::from_value(shown).unwrap();
+        assert_eq!(row.name, "Locked");
+    }
+
+    // A hosting client's password arrives in the environment: the server asks for it, says only
+    // that one is needed, never writes it to config.json, and names a bad one without printing it.
+    #[test]
+    fn a_password_from_the_environment_is_used_and_never_saved() {
+        let mut cfg = ServerConfig::from_json_value(&serde_json::json!({"name": "Hosted"})).unwrap();
+        let bad = cfg.apply_env(|name| (name == PASSWORD_ENV).then(|| "open sesame".to_string()));
+        assert!(bad.is_empty());
+        assert!(cfg.password.as_ref().is_some_and(|p| p.matches("open sesame")));
+        assert!(cfg.to_json_value().get("password").is_none(), "never written back");
+        assert!(!cfg.to_json_value().to_string().contains("open sesame") && !format!("{cfg:?}").contains("open sesame"));
+        let mut long = ServerConfig::default();
+        let bad = long.apply_env(|name| (name == PASSWORD_ENV).then(|| "y".repeat(65)));
+        assert!(long.password.is_none() && bad.len() == 1 && !bad[0].contains("yyy"));
+    }
+
+    #[test]
+    fn the_games_of_a_playlist_are_published_and_the_released_row_reader_ignores_them() {
+        let both: Vec<String> = ["swbf1/nab2:rep:conquest", "swbf2/tat2:gcw:eli", "kas2:rep:conquest"].map(String::from).to_vec();
+        assert_eq!(rotation_games(&both), ["swbf1", "swbf2"]);
+        assert_eq!(rotation_games(&both[1..2]), ["swbf2"]);
+        assert_eq!(rotation_games(&both[2..]), ["swbf1"], "an entry with no prefix has always been the 2004 game's");
+        let info = crate::local_server::build_info_json(
+            "id", "Both games", "c", &both, 1, 8, "f", "?map=nab2", 18461, &crate::browser_info::BrowserInfo::default(),
+        );
+        assert_eq!(info["games"], serde_json::json!(["swbf1", "swbf2"]));
+        // A server of the 2004 game alone writes no `games`: its information is what it always was.
+        assert_eq!(published_games(&both[2..]), None);
+        assert_eq!(published_games(&both[1..2]), Some(vec!["swbf2"]));
+        let only_2004 = crate::local_server::build_info_json(
+            "id", "Naboo", "c", &both[..1], 1, 8, "f", "?map=nab2", 18461, &crate::browser_info::BrowserInfo::default(),
+        );
+        assert!(only_2004.get("games").is_none());
+        // The browser's row reader has no `games` field: it takes the entry as it always did.
+        let row: bfe_online::browser::ServerEntry = serde_json::from_value(info).unwrap();
+        assert_eq!((row.name.as_str(), row.max_players), ("Both games", 8));
+    }
+
+    #[test]
+    fn environment_overrides_config_values() {
+        let mut cfg = ServerConfig { data: "/old".into(), game_port: Some(1), ..Default::default() };
+        let env = |name: &str| {
+            match name {
+                "BFE_DATA_DIR" => Some("/new"),
+                "BFE_GAME_PORT" => Some("19000"),
+                "BFE_DISCOVERY_PORT" => Some("nope"),
+                "BFE_ACCEPT_ONLINE" => Some("1"),
+                "BFE_RELAY_POLICY" => Some("never"),
+                _ => None,
+            }
+            .map(str::to_string)
+        };
+        let bad = cfg.apply_env(env);
+        assert_eq!(cfg.data, "/new");
+        assert_eq!(cfg.game_port, Some(19000));
+        assert_eq!(cfg.discovery_port, 18452);
+        assert!(cfg.online_notice_accepted);
+        assert_eq!(cfg.relay_policy, "never");
+        assert_eq!(bad, vec!["BFE_DISCOVERY_PORT=nope".to_string()]);
+    }
+
+    #[test]
+    fn broken_config_file_is_an_error_and_missing_is_defaults() {
+        let dir = std::env::temp_dir().join(format!("bfe-config-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(ServerConfig::load_checked(&dir).is_ok());
+        fs::write(config_path_in(&dir), "{\"data\": ").unwrap();
+        assert!(ServerConfig::load_checked(&dir).unwrap_err().contains("not valid JSON"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_content_root_reads_flat_swbf1_and_nested_swbf2_without_moving() {
+        let dir = std::env::temp_dir().join(format!(
+            "bfe-server-layout-families-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("maps/qq7")).unwrap();
+        fs::write(dir.join("maps/qq7/map.json"), b"{}").unwrap();
+        fs::create_dir_all(dir.join("common")).unwrap();
+        fs::write(dir.join("common/common.json"), b"{}").unwrap();
+
+        let bf2_dir = family_dir(&dir, GameFamily::Swbf2);
+        fs::create_dir_all(bf2_dir.join("maps/zz1")).unwrap();
+        fs::write(bf2_dir.join("maps/zz1/map.json"), b"{}").unwrap();
+
+        let resolved1 = resolve_content_root(&dir.to_string_lossy()).unwrap();
+        assert_eq!(resolved1.root, dir);
+        assert_eq!(resolved1.maps, vec!["qq7".to_string()]);
+        assert!(!dir.join("swbf1").exists());
+
+        let resolved2 = resolve_content_root_for(&dir.to_string_lossy(), GameFamily::Swbf2).unwrap();
+        assert_eq!(resolved2.root, bf2_dir);
+        assert_eq!(resolved2.maps, vec!["zz1".to_string()]);
+        // Passing the already-resolved family root to DirFiles::from_resolved_root reads once without double-nesting.
+        use bfe_content::files::Files as _;
+        let bf2_files = DirFiles::from_resolved_root(&resolved2.root, GameFamily::Swbf2);
+        assert_eq!(
+            bf2_files.read("maps/zz1/map.json").as_deref(),
+            Some(&b"{}"[..])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_content_root_reads_read_only_2004_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| s.lines().find(|l| l.starts_with("Uid:")).map(str::to_string))
+            .is_some_and(|line| line.split_whitespace().nth(2) == Some("0"))
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "bfe-server-layout-ro-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("maps/qq7")).unwrap();
+        fs::write(dir.join("maps/qq7/map.json"), b"{}").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let resolved = resolve_content_root(&dir.to_string_lossy()).unwrap();
+        assert_eq!(resolved.root, dir);
+        assert_eq!(resolved.maps, vec!["qq7".to_string()]);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unusable_values_are_errors_naming_the_key() {
+        for (bad, key) in [
+            (json!({"ai": "Enhanced"}), "\"ai\""),
+            (json!({"ai": "enahnced"}), "\"ai\""),
+            (json!({"ai": false}), "\"ai\""),
+            (json!({"gamePort": 0}), "gamePort"),
+            (json!({"gamePort": 70000}), "gamePort"),
+            (json!({"gamePort": "18451"}), "gamePort"),
+            (json!({"discoveryPort": 0}), "discoveryPort"),
+            (json!({"maxPlayers": 1.9}), "maxPlayers"),
+            (json!({"maxPlayers": 0}), "maxPlayers"),
+            (json!({"stateBytesPerSecond": 0}), "stateBytesPerSecond"),
+            (json!({"stateBytesPerSecond": 100}), "stateBytesPerSecond"),
+            (json!({"stateBytesPerSecond": 20_000_000}), "stateBytesPerSecond"),
+            (json!({"rotation": ["swbf1/nab2:rep:conquest", 3]}), "rotation"),
+            (json!({"friendlyFire": "no"}), "friendlyFire"),
+            (json!({"relayPolicy": "sometimes"}), "relayPolicy"),
+        ] {
+            let err = ServerConfig::from_json_value(&bad).unwrap_err();
+            assert!(err.contains(key), "{bad}: {err}");
+        }
+        // Whole numbers written as floats and nulls are fine.
+        let ok = ServerConfig::from_json_value(&json!({"maxPlayers": 64.0, "bind": null, "gamePort": 18451})).unwrap();
+        assert_eq!((ok.max_players, ok.bind, ok.game_port), (Some(64), None, Some(18451)));
+    }
+
+    #[test]
+    fn a_config_file_with_an_unusable_value_does_not_load() {
+        let dir = std::env::temp_dir().join(format!("bfe-config-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(config_path_in(&dir), "{\"ai\": \"Enhanced\"}").unwrap();
+        let err = ServerConfig::load_checked(&dir).unwrap_err();
+        assert!(err.contains("config.json") && err.contains("\"ai\""), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_budget_outside_its_bounds_is_an_error() {
+        assert_eq!(check_state_budget(None), Ok(DEFAULT_STATE_BYTES_PER_SECOND));
+        assert_eq!(check_state_budget(Some(MIN_STATE_BYTES_PER_SECOND)), Ok(MIN_STATE_BYTES_PER_SECOND));
+        for bad in [0, MIN_STATE_BYTES_PER_SECOND - 1, MAX_STATE_BYTES_PER_SECOND + 1] {
+            assert!(check_state_budget(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unusable_environment_values_are_reported() {
+        let mut cfg = ServerConfig { online_notice_accepted: true, ..Default::default() };
+        let env = |name: &str| {
+            match name {
+                "BFE_ACCEPT_ONLINE" => Some("yes"),
+                "BFE_RELAY_POLICY" => Some(" never "),
+                _ => None,
+            }
+            .map(str::to_string)
+        };
+        let bad = cfg.apply_env(env);
+        assert!(cfg.online_notice_accepted, "unchanged by an unusable value");
+        assert_eq!(cfg.relay_policy, "never");
+        assert_eq!(bad, vec!["BFE_ACCEPT_ONLINE=yes".to_string()]);
+    }
+
+    #[test]
+    fn new_configs_field_enhanced_bots_and_old_ones_keep_theirs() {
+        // A new server: Enhanced, written out, read back the same.
+        let fresh = ServerConfig::default();
+        assert_eq!(fresh.ai, "enhanced");
+        assert_eq!(ServerConfig::from_json_value(&fresh.to_json_value()).unwrap().ai, "enhanced");
+        // A config.json from before: Classic was its unwritten default.
+        assert_eq!(ServerConfig::from_json_value(&json!({"name": "Old"})).unwrap().ai, "classic");
+        for mode in ["enhanced", "classic", "off"] {
+            assert_eq!(ServerConfig::from_json_value(&json!({"ai": mode})).unwrap().ai, mode);
+            let query = query_for_rotation("swbf1/nab2:rep:conquest", mode).unwrap();
+            assert!(query.contains(&format!("&ai={mode}&")), "{query}");
+        }
+    }
+
+    // Released outputs of the rotation query builder and the menu check for
+    // 2004 entries, including entries whose side field carries query text and
+    // entries that spell a family other than with the literal `swbf2/` prefix.
+    #[test]
+    fn a_2004_rotation_entry_keeps_the_released_query_and_menu_answer() {
+        for (entry, query, menu) in [
+            ("swbf1/nab2:rep:conquest", "?map=nab2&side=rep&ai=enhanced&seed=1", true),
+            ("swbf1/nab2:cw:conquest", "?map=nab2&side=cw&ai=enhanced&seed=1", true),
+            ("swbf1/nab2:rep:duel", "?map=nab2&side=rep&ai=enhanced&seed=1", true),
+            ("swbf1/end1:ewk:conquest", "?map=end1&side=ewk&ai=enhanced&seed=1", true),
+            ("swbf1/nab2/cis", "?map=nab2&side=all&ai=enhanced&seed=1", false),
+            ("swbf1/hot1/XYZ", "?map=hot1&side=all&ai=enhanced&seed=1", false),
+            ("swbf1/nab2:cis:conquest:backup", "?map=nab2&side=cis&ai=enhanced&seed=1", false),
+            ("swbf1/nab2:imp&side=rep:duel", "?map=nab2&side=imp&side=rep&ai=enhanced&seed=1", false),
+            ("swbf1/tat2:all&family=swbf2:duel", "?map=tat2&side=all&family=swbf2&ai=enhanced&seed=1", false),
+            ("swbf1/nab2:r%65p:conquest", "?map=nab2&side=r%65p&ai=enhanced&seed=1", false),
+            ("SWBF1/NAB2:REP:CONQUEST", "?map=SWBF1/NAB2&side=REP&ai=enhanced&seed=1", false),
+            ("SWBF2/kam9:gcw:hunt", "?map=SWBF2/kam9&side=gcw&ai=enhanced&seed=1", false),
+            (" swbf2/kam9:rep:hunt", "?map= swbf2/kam9&side=rep&ai=enhanced&seed=1", false),
+        ] {
+            assert_eq!(rotation_family(entry), GameFamily::Swbf1, "{entry}");
+            assert_eq!(query_for_rotation(entry, "enhanced").as_deref(), Ok(query), "{entry}");
+            assert_eq!(valid_playlist_entry(entry), menu, "{entry}");
+        }
+        // The menu trims an edited entry before it checks it.
+        assert!(valid_playlist_entry(" swbf2/kam9:gcw:hunt".trim()));
+    }
+
+    #[test]
+    fn a_new_server_chooses_from_its_library_and_keeps_a_saved_playlist() {
+        let dir = std::env::temp_dir().join(format!("bfe-default-playlist-{}", std::process::id()));
+        let game = dir.join("swbf2/.content");
+        let state = dir.join("server");
+        fs::create_dir_all(game.join("maps/loom")).unwrap();
+        fs::write(game.join("maps/loom/map.json"), b"{}").unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let id = "swbf2/loom:cw:spin";
+        fs::write(game.join("missions.json"), serde_json::json!({"missions": [
+            {"id": id, "prepared": true, "map": "loom", "era": "cw", "mode": "spin",
+             "script": "loomc_spin", "plays": false, "drawn": false}
+        ]}).to_string()).unwrap();
+        let data = dir.to_string_lossy().into_owned();
+        assert_eq!(library_rotation(&data), [id]);
+        assert_eq!(ServerConfig::load_for_data(&state, Some(data.clone())).unwrap().rotation, [id]);
+        fs::write(config_path_in(&state), serde_json::json!({"data": data}).to_string()).unwrap();
+        assert_eq!(ServerConfig::load_checked(&state).unwrap().rotation, [id]);
+        fs::write(config_path_in(&state), serde_json::json!({"rotation": default_rotation()}).to_string()).unwrap();
+        assert_eq!(ServerConfig::load_for_data(&state, Some(data.clone())).unwrap().rotation, default_rotation());
+        fs::remove_file(game.join("missions.json")).unwrap();
+        fs::create_dir_all(game.join("maps/loom/scripts")).unwrap();
+        fs::write(game.join("maps/loom/scripts/cw-spin.json"), b"{}").unwrap();
+        assert_eq!(library_rotation(&data), [id]);
+        fs::create_dir_all(dir.join("maps/nab2")).unwrap();
+        fs::write(dir.join("maps/nab2/map.json"), b"{}").unwrap();
+        assert_eq!(library_rotation(&data), default_rotation());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_2005_entry_uses_the_shared_grammar_and_a_qualified_map() {
+        assert_eq!(rotation_family("swbf2/kam9:gcw:hunt"), GameFamily::Swbf2);
+        assert_eq!(
+            query_for_rotation("swbf2/kam9:gcw:hunt", "enhanced").as_deref(),
+            Ok("?map=swbf2/kam9&side=all&ai=enhanced&seed=1&mode=hunt")
+        );
+        assert_eq!(
+            query_for_rotation("swbf2/kam9::conquest", "classic").as_deref(),
+            Ok("?map=swbf2/kam9&side=rep&ai=classic&seed=1")
+        );
+        for bad in ["swbf2/kam9:rep:hunt", "swbf2/kam9:gcw", "swbf2/Kam9:gcw:hunt", "swbf2/kam9:gcw:hu-nt"] {
+            assert_eq!(query_for_rotation(bad, "enhanced"), Err(format!("invalid rotation entry: {bad}")));
+            assert!(!valid_playlist_entry(bad), "{bad}");
+        }
+        assert!(valid_playlist_entry("swbf2/kam9::hunt"));
+    }
+
+    #[test]
+    fn the_family_check_comes_first_and_keeps_the_released_order_for_2004() {
+        use bfe_family::{Availability, GameFamily, Gate};
+        struct Only2004;
+        impl Availability for Only2004 {
+            fn plays(&self, family: GameFamily) -> bool { family == GameFamily::Swbf1 }
+            fn name(&self) -> &'static str { "the 2004 game only" }
+        }
+        let only_2004 = Gate::new(&Only2004);
+        let unavailable = "Battlefront II (2005) is not available in this build".to_string();
+        // A missing content folder does not hide a gate's refusal; the build's
+        // own gate plays both games and goes on to the content.
+        for data in ["", "/nonexistent/content", " "] {
+            let rotation = ["swbf1/nab2:rep:conquest".to_string(), "swbf2/kam9:gcw:hunt".to_string()];
+            assert_eq!(check_content(data, &rotation, "enhanced", only_2004).err(), Some(unavailable.clone()));
+            assert_eq!(check_families(&rotation, only_2004), Err(unavailable.clone()));
+            assert_eq!(check_families(&rotation, Gate::BUILT), Ok(()));
+            assert_eq!(check_families(&rotation, ServerConfig::default().gate), Ok(()));
+            assert!(check_content(data, &rotation, "enhanced", Gate::BUILT).err().is_some_and(|e| e != unavailable));
+        }
+        // A 2004 rotation reports what the released server reported, in its order.
+        assert_eq!(check_content("", &[], "enhanced", Gate::BUILT).err().as_deref(), Some("missing content path"));
+        assert_eq!(check_content("", &["swbf1/nab2:rep:conquest".to_string()], "enhanced", Gate::BUILT).err().as_deref(), Some("missing content path"));
+        assert_eq!(check_families(&["SWBF2/kam9:gcw:hunt".to_string()], Gate::BUILT), Ok(()));
+    }
+
+    struct OpenGate;
+    impl bfe_family::Availability for OpenGate {
+        fn plays(&self, _: GameFamily) -> bool { true }
+        fn name(&self) -> &'static str { "test-open" }
+    }
+    const OPEN: bfe_family::Gate = bfe_family::Gate::new(&OpenGate);
+
+    #[test]
+    fn check_content_does_not_leak_2005_maps_into_2004_map_list() {
+        let dir = std::env::temp_dir().join(format!("bfe-config-2005-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bf2 = family_dir(&dir, GameFamily::Swbf2);
+        fs::create_dir_all(bf2.join("maps/tat2")).unwrap();
+        fs::write(bf2.join("maps/tat2/map.json"), b"{}").unwrap();
+        fs::write(bf2.join(bfe_content::layout::SWBF2_MARKER_FILE), bfe_content::layout::SWBF2_MARKER_BODY).unwrap();
+
+        let data = dir.to_string_lossy().into_owned();
+        let rotation = vec!["swbf2/tat2:gcw:eli".to_string(), "swbf1/tat2:all:conquest".to_string()];
+        let checked = check_content(&data, &rotation, "off", OPEN).unwrap();
+        assert_eq!(checked.family, GameFamily::Swbf2);
+        assert!(checked.maps.is_empty(), "2005 maps leaked into 2004 map list: {:?}", checked.maps);
+        assert!(entry_has_content(&data, "swbf2/tat2:gcw:eli", "off"));
+        assert!(!entry_has_content(&data, "swbf1/tat2:all:conquest", "off"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A hand-written 2005 entry that left its era empty is played, checked and listed with the
+    // era whose mission of its mode the content holds, cw first, so an entry that played before
+    // plays the same; the saved playlist keeps it as written.
+    #[test]
+    fn an_entry_without_an_era_plays_the_era_that_has_its_mode() {
+        let dir = std::env::temp_dir().join(format!("bfe-config-empty-era-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let standalone = dir.join("standalone-bf2");
+        let scripts = standalone.join("maps/tat2/scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        fs::write(standalone.join("maps/tat2/map.json"), b"{}").unwrap();
+        fs::write(standalone.join(bfe_content::layout::SWBF2_PREPARE_STATE_FILE), b"{}").unwrap();
+        for script in ["cw-con.json", "gcw-con.json", "gcw-eli.json"] {
+            fs::write(scripts.join(script), b"{}").unwrap();
+        }
+        let data = standalone.to_string_lossy().into_owned();
+        assert_eq!(played_entry(&data, "swbf2/tat2::eli"), "swbf2/tat2:gcw:eli");
+        assert_eq!(played_entry(&data, "swbf2/tat2::con"), "swbf2/tat2:cw:con");
+        assert_eq!(played_entry(&data, "swbf2/tat2::conquest"), "swbf2/tat2:cw:conquest");
+        assert_eq!(played_entry(&data, "swbf2/tat2::hunt"), "swbf2/tat2:cw:hunt", "no mission: its side's era, as before");
+        for entry in ["swbf2/tat2:cw:eli", "swbf1/nab2:rep:conquest", "swbf2/kam9"] {
+            assert_eq!(played_entry(&data, entry), entry);
+        }
+        let checked = check_content(&data, &["swbf2/tat2::eli".to_string()], "off", OPEN).unwrap();
+        assert_eq!(checked.rotation, ["swbf2/tat2:gcw:eli"]);
+        assert_eq!(checked.first_query, "?map=swbf2/tat2&side=all&ai=off&seed=1&mode=eli");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_content_accepts_standalone_2005_folder_without_double_nesting() {
+        let dir = std::env::temp_dir().join(format!("bfe-config-standalone-2005-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let standalone = dir.join("standalone-bf2");
+        fs::create_dir_all(standalone.join("maps/tat2")).unwrap();
+        fs::write(standalone.join("maps/tat2/map.json"), b"{}").unwrap();
+        fs::write(standalone.join(bfe_content::layout::SWBF2_PREPARE_STATE_FILE), b"{}").unwrap();
+
+        let data = standalone.to_string_lossy().into_owned();
+        let rotation = vec!["swbf2/tat2:gcw:eli".to_string()];
+        let checked = check_content(&data, &rotation, "off", OPEN).unwrap();
+        assert_eq!(checked.family, GameFamily::Swbf2);
+        assert!(checked.maps.is_empty(), "standalone 2005 folder must not populate 2004 maps: {:?}", checked.maps);
+        let (folder, query) = swbf2_content(&checked.root, &checked.first_query).unwrap();
+        assert_eq!(folder, standalone);
+        assert_eq!(query, "?map=tat2&side=all&ai=off&seed=1&mode=eli&era=gcw");
+        assert!(entry_has_content(&data, "swbf2/tat2:gcw:eli", "off"));
+        assert!(!entry_has_content(&data, "swbf1/tat2:all:conquest", "off"));
+
+        // Pointing directly at a nested swbf2/.content folder also avoids double nesting.
+        let nested_parent = dir.join("nested");
+        let nested_bf2 = family_dir(&nested_parent, GameFamily::Swbf2);
+        fs::create_dir_all(nested_bf2.join("maps/tat2")).unwrap();
+        fs::write(nested_bf2.join("maps/tat2/map.json"), b"{}").unwrap();
+        fs::write(nested_bf2.join(bfe_content::layout::SWBF2_MARKER_FILE), bfe_content::layout::SWBF2_MARKER_BODY).unwrap();
+        let nested_checked = check_content(&nested_bf2.to_string_lossy(), &rotation, "off", OPEN).unwrap();
+        assert!(nested_checked.maps.is_empty());
+        assert_eq!(swbf2_content(&nested_checked.root, &nested_checked.first_query).unwrap().0, nested_bf2);
+
+        // A 2004-only folder with a map of the same bare id must never be read as 2005.
+        let flat_2004 = dir.join("flat-2004");
+        fs::create_dir_all(flat_2004.join("maps/tat2")).unwrap();
+        fs::write(flat_2004.join("maps/tat2/map.json"), b"{}").unwrap();
+        assert!(check_content(&flat_2004.to_string_lossy(), &rotation, "off", OPEN).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_with_replacement_mod_lists_it_and_plays_from_composed_root() {
+        use bfe_content::mods::{
+            ModKind, ModRecord, ModReplacement, ModState, MOD_RECORD_FILE, MOD_RECORD_SCHEMA, MOD_STATE_FILE,
+        };
+        let dir = std::env::temp_dir().join(format!("bfe-config-repl-mod-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let bf2 = family_dir(&data, GameFamily::Swbf2);
+        fs::create_dir_all(bf2.join("maps/tat2")).unwrap();
+        fs::create_dir_all(bf2.join("sides/cis")).unwrap();
+        fs::write(bf2.join("maps/tat2/map.json"), b"{}").unwrap();
+        fs::write(bf2.join("sides/cis/units.json"), b"stock-cis").unwrap();
+        fs::write(bf2.join(bfe_content::layout::SWBF2_PREPARE_STATE_FILE), b"{}").unwrap();
+
+        let mods = dir.join("mods");
+        let rec = ModRecord {
+            schema: MOD_RECORD_SCHEMA,
+            id: "cis-overhaul".into(),
+            name: "CIS Overhaul".into(),
+            version: "1.0".into(),
+            authors: vec!["Invented Author".into()],
+            game: GameFamily::Swbf2,
+            kinds: vec![ModKind::Side],
+            source_url: None,
+            page_url: None,
+            archive_sha256: Some("a".repeat(64)),
+            archive_bytes: 1024.0,
+            licence: None,
+            description: String::new(),
+            addon_dirs: Vec::new(),
+            data_roots: vec![".".into()],
+            missions: Vec::new(),
+            replaces: vec![ModReplacement { kind: ModKind::Side, target: "side/cis.lvl".into() }],
+            problems: Vec::new(),
+            requires: Vec::new(),
+            prepared_hash: Some("b".repeat(64)),
+            prepared_generation: Some(14),
+            prepared_bytes: 64.0,
+            local_picture: None,
+            installed_at: None,
+        };
+        let prep = mods.join("cis-overhaul/prepared/14/swbf2/.content/sides/cis");
+        fs::create_dir_all(&prep).unwrap();
+        fs::write(prep.join("units.json"), b"mod-cis").unwrap();
+        fs::write(mods.join("cis-overhaul").join(MOD_RECORD_FILE), serde_json::to_vec(&rec).unwrap()).unwrap();
+        let mut state = ModState::default();
+        state.default.enabled = vec!["cis-overhaul".into()];
+        fs::write(mods.join(MOD_STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
+
+        let cfg = ServerConfig {
+            data: data.to_string_lossy().into_owned(),
+            mods_dir: Some(mods.to_string_lossy().into_owned()),
+            rotation: vec!["swbf2/tat2:gcw:eli".to_string()],
+            gate: OPEN,
+            ..ServerConfig::default()
+        };
+        let listed = cfg.rotation_mods();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "cis-overhaul");
+
+        let checked = cfg.check().unwrap();
+        assert_eq!(checked.battle_mod.as_deref(), Some("CIS Overhaul 1.0 by Invented Author"));
+        assert_eq!(fs::read(family_dir(&checked.root, GameFamily::Swbf2).join("sides/cis/units.json")).unwrap(), b"mod-cis");
+        assert_eq!(fs::read(bf2.join("sides/cis/units.json")).unwrap(), b"stock-cis", "library untouched");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+}

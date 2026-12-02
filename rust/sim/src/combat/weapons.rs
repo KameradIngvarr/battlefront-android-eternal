@@ -1,0 +1,1206 @@
+//! Weapons (Weapon and Arsenal, with src/heroes.js's melee
+//! swing and src/seats.js seatWeaponPolicy): a weapon's clip, reserve, heat
+//! and kick, its trigger's timers, salvos, throws and charges, the spread
+//! each round draws, a launcher's lock, and a soldier's two channels. The
+//! same code serves a soldier's weapons, a seat's and a turret's: a weapon
+//! is the store's record (`gen::Weapon`, rust/sim/schema/combat.json) held by
+//! value by its owner, named by its place among its owner's weapons.
+
+use super::defs::{WeaponBase, Js, Level, WeaponClass, WeaponDefs, K};
+use crate::gen::{Melee, Posture, Weapon};
+use crate::store::DefId;
+use jsrt::conv::{js_max, js_min, js_trunc};
+use jsrt::rng::Mulberry32;
+
+/// givePowerup and Station.serve keep the loaded round out of the reserve
+/// capacity. The small change threshold is deliberate; a pickup which gives
+/// no ammunition must remain available to the next target in list order.
+pub(crate) fn supply(weapon: &mut Weapon, level: &Level, amount: f64, powerup: bool) -> bool {
+    let ammo = level.get(K::Ammo).num();
+    if (powerup && level.powerup_dispenser) || weapon.bottomless || !(ammo > 0.0) { return false; }
+    let loaded = if weapon.clip >= weapon.per_shot - 1e-6 { 1.0 } else { 0.0 };
+    let next = three::clamp(weapon.reserve + amount, 0.0, ammo - loaded);
+    if !(v8math::abs(next - weapon.reserve) > 0.0001) { return false; }
+    weapon.reserve = next;
+    true
+}
+
+/// Degrees to radians (`Math.PI / 180`).
+pub const DEG: f64 = std::f64::consts::PI / 180.0;
+/// s; a press landing on the end of the lockout counts.
+pub const EPSILON: f64 = 1e-6;
+
+/// A trigger as a weapon's update reads it: held, pressed this tick, the
+/// press's spread seed (a network player's predicted press, spreadSeed) and
+/// how late the press reached the authority (s).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Trigger {
+    pub held: bool,
+    pub pressed: bool,
+    pub seed: Option<f64>,
+    pub late: f64,
+}
+
+/// What a weapon's update reads of its holder: the stick's push, his
+/// posture (undefined for a droideka: it spreads as standing), whether he
+/// is zoomed, and whether a repair tool has a target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aim {
+    pub stick: f64,
+    pub posture: Option<Posture>,
+    pub zoomed: bool,
+    pub repair_target: bool,
+}
+
+/// What an authority says of a shot it may refuse (weapon.admitShot: a
+/// recon droid's launch, counted by the network's world): yes, no, or a
+/// token the launch hands back (its slot, by the world's numbering).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Admission {
+    Yes,
+    No,
+    Token(f64),
+}
+
+/// A shot (a repair tick :293, a melee swing's
+/// steps src/heroes.js:44-58), its weapon by its place among its owner's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shot {
+    pub weapon: u32,
+    pub kind: ShotKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShotKind {
+    /// A round: its spread (and pattern) offsets in radians, the charge it
+    /// was fired at, a launcher's lock (target id, or -1, and generation),
+    /// and an admitted launch's token.
+    Round { yaw: f64, pitch: f64, charge: f64, target_id: f64, target_generation: f64, admission: Option<f64> },
+    Repair,
+    /// A swing begins (its number, from 1).
+    MeleeStart { swing: f64 },
+    MeleeHit,
+    MeleeEnd,
+}
+
+/// Where a weapon's draws come from: its generator (weapon.random: the
+/// AI's, or a world stream), the legacy spread stream (Math.random) for one
+/// without, and the authority that admits its shots. A press's seeded draws
+/// are the weapon's own (salvoRandom); `seeded` tells the caller of each.
+pub trait WeaponDraws {
+    /// weapon.random() (the weapon at `weapon` among its owner's).
+    fn draw(&mut self, weapon: u32) -> f64;
+    /// The legacy spread stream's next number (a weapon with no generator).
+    fn legacy(&mut self, weapon: u32) -> f64;
+    /// A seeded draw was made (its seed and value).
+    fn seeded(&mut self, seed: f64, value: f64);
+    /// weapon.admitShot(weapon), for a weapon that has one.
+    fn admit(&mut self, weapon: u32) -> Admission;
+    /// A level assignment occurred, including a write of the current level.
+    /// Private checkpoints can restore a definition without its numeric field.
+    fn level_written(&mut self, _weapon: u32, _level: f64) {}
+    /// Ordinary authority callbacks can inspect and change the weapon at
+    /// the call site. Private and replay hosts keep the original callbacks.
+    /// `first` captures one round's generator; nested updates need their
+    /// own invocation frame so they cannot replace an outer round's `r`.
+    fn draw_visible(&mut self, weapon: u32, _state: &mut Weapon, _first: bool) -> f64 { self.draw(weapon) }
+    fn legacy_visible(&mut self, weapon: u32, _state: &mut Weapon) -> f64 { self.legacy(weapon) }
+    fn admit_visible(&mut self, weapon: u32, _state: &mut Weapon) -> Admission { self.admit(weapon) }
+    /// A new press replaces its retained generator before any admission.
+    fn salvo_started(&mut self, _weapon: u32, _state: &Weapon) {}
+    /// The authority may retain a separately consumed seeded closure.
+    /// Default hosts retain the original diagnostic event and value.
+    fn seeded_visible(&mut self, _weapon: u32, _state: &mut Weapon, _first: bool, seed: f64, value: f64) -> f64 {
+        self.seeded(seed, value); value
+    }
+}
+
+/// `a < b` where `a` is a class's field (ToNumber; undefined is NaN).
+#[inline]
+fn lt(a: &Js, b: f64) -> bool {
+    a.num() < b
+}
+
+impl Weapon {
+    /// The class at the level it is at (`this.def`).
+    #[inline]
+    pub fn level<'d>(&self, class: &'d WeaponClass) -> &'d Level {
+        &class.levels[self.level as usize]
+    }
+
+    /// `new Weapon(def, { player })`: its generator none
+    /// (random), which the owner binds.
+    pub fn create(def: DefId, defs: &WeaponDefs, player: bool) -> Weapon {
+        let d = defs.class(def).base();
+        let rounds = d.get(K::RoundsPerClip).num();
+        let bottomless = !(rounds >= 1.0);
+        let ammo = d.get(K::Ammo).num();
+        let floor = if player { -d.get(K::SpreadThreshold).or(0.0) } else { 0.0 };
+        Weapon {
+            def,
+            level: 0.0,
+            admit_shot: false,
+            deployed: false,
+            firing: false,
+            timer: 0.0,
+            bottomless,
+            per_shot: if bottomless { 0.0 } else { 1.0 / (rounds + 0.0001) },
+            clip: 1.0,
+            reserve: if ammo > 0.0 { ammo - 1.0 } else { f64::INFINITY },
+            heat: 0.0,
+            overheated: false,
+            floor,
+            kick: floor,
+            random: false,
+            spread_scale: 1.0,
+            sniper_scale: 0.0,
+            enhanced_floor: false,
+            yaw_spread_override: None,
+            wait: 0.0,
+            reload_left: 0.0,
+            throw_time: -1.0,
+            released: false,
+            hidden: false,
+            charging: false,
+            held: 0.0,
+            charge: 1.0,
+            limit: 1.0,
+            pattern: 0.0,
+            salvos_left: 0.0,
+            salvo_wait: 0.0,
+            salvo_seed: None,
+            salvo_count: 0.0,
+            lock_target_id: -1.0,
+            lock_generation: -1.0,
+            lock_elapsed: 0.0,
+            lock_complete: false,
+            melee: None,
+        }
+    }
+
+    /// prepareMelee on one weapon: a melee weapon's clip is
+    /// bottomless and its update is its swing's.
+    pub fn prepare_melee(&mut self, class: &WeaponClass) {
+        if class.base().kind!=WeaponBase::Melee {
+            return;
+        }
+        self.bottomless = true;
+        self.clip = 1.0;
+        self.reserve = f64::INFINITY;
+        self.melee = Some(Melee { time: -1.0, index: 0.0, active: false });
+    }
+
+    pub fn channel(&self, defs: &WeaponDefs) -> f64 {
+        defs.class(self.def).base().get(K::Channel).num()
+    }
+
+    /// Whether `def.channel === c`.
+    pub fn in_channel(&self, defs: &WeaponDefs, c: f64) -> bool {
+        matches!(defs.class(self.def).base().get(K::Channel), Js::Num(x) if *x == c)
+    }
+
+    /// Thrown: grenades, dispensers' mines and power-ups, recon droids.
+    pub fn thrown(&self, defs: &WeaponDefs) -> bool {
+        defs.class(self.def).base().kind.thrown()
+    }
+
+    pub fn repair(&self, defs: &WeaponDefs) -> bool {
+        defs.class(self.def).base().kind==WeaponBase::Repair
+    }
+
+    pub fn reloading(&self) -> bool {
+        self.reload_left > 0.0
+    }
+
+    pub fn busy(&self) -> bool {
+        self.throw_time >= 0.0 || self.firing || self.salvos_left > 0.0
+    }
+
+    pub fn can_shoot(&self) -> bool {
+        self.bottomless || self.clip >= self.per_shot - 1e-6
+    }
+
+    pub fn empty(&self) -> bool {
+        !self.can_shoot() && self.clip + self.reserve < self.per_shot - 1e-6
+    }
+
+    pub fn hand_empty(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn base_level(&mut self) {
+        self.level = 0.0;
+    }
+
+    /// deselect().
+    pub fn deselect(&mut self) {
+        self.clear_lock();
+        self.reload_left = 0.0;
+        self.charging = false;
+        self.held = 0.0;
+        if !self.busy() {
+            self.base_level();
+        }
+    }
+
+    /// clearLock().
+    pub fn clear_lock(&mut self) {
+        self.lock_target_id = -1.0;
+        self.lock_generation = -1.0;
+        self.lock_elapsed = 0.0;
+        self.lock_complete = false;
+    }
+
+    /// updateLock(dt, target): launcher state 4. `target`:
+    /// the picked unit's id, generation and whether it lives, or none.
+    pub fn update_lock(&mut self, class: &WeaponClass, dt: f64, target: Option<LockTarget>) {
+        let d = self.level(class);
+        let launcher = d.kind==WeaponBase::Launcher && d.missile;
+        let Some(t) = target.filter(|t| launcher && t.alive) else {
+            self.clear_lock();
+            return;
+        };
+        if self.lock_target_id != t.id || self.lock_generation != t.generation {
+            self.clear_lock();
+            self.lock_target_id = t.id;
+            self.lock_generation = t.generation;
+        }
+        if self.busy() || self.reloading() || self.wait > EPSILON {
+            return;
+        }
+        let lock_time = d.get(K::LockTime);
+        let duration = if lock_time.num() > 0.0 { lock_time.num() } else { d.get(K::MaxPressedTime).or(0.0) };
+        self.lock_elapsed = js_min(duration, self.lock_elapsed + dt);
+        self.lock_complete = duration > 0.0 && self.lock_elapsed >= duration - EPSILON;
+    }
+
+    /// startReload().
+    pub fn start_reload(&mut self, class: &WeaponClass) -> bool {
+        if self.bottomless || self.clip >= 1.0 || self.reloading() {
+            return false;
+        }
+        if self.clip + self.reserve < self.per_shot - 1e-6 {
+            return false;
+        }
+        self.reserve += self.clip;
+        self.clip = 0.0;
+        self.reload_left = js_max(self.level(class).get(K::ReloadTime).num(), 0.01);
+        self.limit = self.reload_left;
+        true
+    }
+
+    /// spread(stick, posture, zoomed): degrees per axis.
+    pub fn spread(&self, class: &WeaponClass, stick: f64, posture: Option<Posture>, zoomed: bool) -> [f64; 2] {
+        let d = self.level(class);
+        let (still_k, aim_k, move_k) = match posture {
+            Some(Posture::Crouch) => (K::CrouchStillSpread, K::CrouchAimSpread, K::CrouchMoveSpread),
+            Some(Posture::Prone) => (K::ProneStillSpread, K::ProneAimSpread, K::ProneMoveSpread),
+            _ => (K::StandStillSpread, K::StandAimSpread, K::StandMoveSpread),
+        };
+        let still = if zoomed {
+            let aimed = d.get(aim_k);
+            if aimed.is_nullish() {
+                d.get(still_k)
+            } else {
+                aimed
+            }
+        } else {
+            d.get(still_k)
+        };
+        let mv = d.get(move_k).nn(0.0);
+        let s = still.nn(0.0);
+        let pose = s + (mv - s) * js_min(stick, 1.0);
+        let kick = js_max(self.kick, 0.0);
+        let yaw = match self.yaw_spread_override {
+            Some(v) => v,
+            None => d.get(K::YawSpread).or(0.0),
+        };
+        [kick + pose + yaw, kick + pose + d.get(K::PitchSpread).or(0.0)]
+    }
+
+    /// climb(most): up through the charge levels the held
+    /// time has passed.
+    fn climb(&mut self, class: &WeaponClass, most: f64) {
+        let mut level = self.level as usize;
+        while level + 1 < class.levels.len() && lt(class.levels[level + 1].get(K::At), self.held / most) {
+            level += 1;
+        }
+        self.level = level as f64;
+    }
+
+    /// The press's seeded generator's number `n` (from 0: salvoRandom(),
+    /// seededRandom(salvoSeed) drawn n + 1 times).
+    fn seeded_draw(seed: f64, n: f64) -> (f64, f64) {
+        let seed = jsrt::conv::to_uint32(seed) as f64;
+        let mut m = Mulberry32::new(seed);
+        let mut v = 0.0;
+        for _ in 0..=(n as u64) {
+            v = m.next_f64();
+        }
+        (seed, v)
+    }
+
+    /// The `k`th of a round's four draws: its press's (salvoCount was
+    /// counted on by four as the round began), else its generator's.
+    fn salvo_draw(&mut self, index: u32, k: f64, seed: Option<f64>, start: f64, draws: &mut dyn WeaponDraws) -> f64 {
+        if let Some(seed) = seed {
+            let (seed, value) = Self::seeded_draw(seed, start + k);
+            draws.seeded_visible(index, self, k == 0.0, seed, value)
+        } else {
+            draws.draw_visible(index, self, k == 0.0)
+        }
+    }
+
+    /// shoot(shots, aim): a salvo: the ammo spent, the heat,
+    /// each round's offsets, then the kick.
+    fn shoot(&mut self, index: u32, class: &WeaponClass, aim: &Aim, draws: &mut dyn WeaponDraws, out: &mut Vec<Shot>) {
+        let d = self.level(class);
+        let count = js_max(d.get(K::ShotsPerSalvo).or(1.0), 1.0);
+        let [yaw, pitch] = self.spread(class, aim.stick, aim.posture, aim.zoomed);
+        let pattern = d.get(K::ShotPatternPitchYaw);
+        let length = pattern.len() as f64;
+        let entries = if pattern.len() > 0 { js_min(d.get(K::ShotPatternCount).or(length), length) } else { 0.0 };
+        let first = if entries != 0.0 { length - entries } else { 0.0 };
+        let target_id = if self.lock_complete { self.lock_target_id } else { -1.0 };
+        let target_generation = self.lock_generation;
+        let before = out.len();
+        let mut i = 0.0;
+        while i < count && self.can_shoot() {
+            let admission = if self.admit_shot { draws.admit_visible(index, self) } else { Admission::Yes };
+            if admission == Admission::No {
+                break;
+            }
+            let admitted = match admission {
+                Admission::Token(t) => Some(t),
+                _ => None,
+            };
+            if !self.bottomless {
+                self.clip = js_max(self.clip - self.per_shot, 0.0);
+            }
+            self.heat += d.get(K::HeatPerShot).or(0.0);
+            let (mut down, mut aside) = (0.0, 0.0);
+            if entries != 0.0 {
+                let entry = pattern.at((first + jsrt::conv::js_mod(self.pattern, entries)) as usize);
+                down = entry.at(0).num();
+                aside = entry.at(1).num();
+                self.pattern = jsrt::conv::js_mod(self.pattern + 1.0, entries);
+            }
+            // JavaScript retains `r` for all four draws of this round.
+            // A callback can re-enter and replace the weapon's generator.
+            let seed = self.salvo_seed;
+            let start = self.salvo_count;
+            if seed.is_some() || self.random {
+                // A press's seeded draws or the AI's generator, in the
+                // original game's order: pitch, then yaw.
+                if seed.is_some() {
+                    self.salvo_count += 4.0;
+                }
+                let a = self.salvo_draw(index, 0.0, seed, start, draws);
+                let tipped = a - self.salvo_draw(index, 1.0, seed, start, draws);
+                let b = self.salvo_draw(index, 2.0, seed, start, draws);
+                let turned = b - self.salvo_draw(index, 3.0, seed, start, draws);
+                out.push(Shot { weapon: index, kind: ShotKind::Round { yaw: (aside + yaw * turned) * DEG, pitch: (-down + pitch * tipped) * DEG, charge: self.charge, target_id, target_generation, admission: admitted } });
+                i += 1.0;
+                continue;
+            }
+            let a = draws.legacy_visible(index, self);
+            let turned = a - draws.legacy_visible(index, self);
+            let shot_yaw = (aside + yaw * turned) * DEG;
+            let b = draws.legacy_visible(index, self);
+            let tipped = b - draws.legacy_visible(index, self);
+            out.push(Shot { weapon: index, kind: ShotKind::Round { yaw: shot_yaw, pitch: (-down + pitch * tipped) * DEG, charge: self.charge, target_id, target_generation, admission: admitted } });
+            i += 1.0;
+        }
+        if self.admit_shot && out.len() == before {
+            return;
+        }
+        self.kick = js_min(self.kick + d.get(K::SpreadPerShot).or(0.0) * self.spread_scale, d.get(K::SpreadLimit).nn(f64::INFINITY));
+    }
+
+    /// startBurst(shots, aim, seed).
+    fn start_burst(&mut self, index: u32, class: &WeaponClass, aim: &Aim, seed: Option<f64>, swbf2: bool, draws: &mut dyn WeaponDraws, out: &mut Vec<Shot>) {
+        self.salvo_seed = seed;
+        self.salvo_count = 0.0;
+        draws.salvo_started(index, self);
+        let d = self.level(class);
+        self.salvos_left = js_max(1.0, jsrt::conv::js_floor(d.get(K::SalvoCount).or(1.0)));
+        self.salvo_wait = js_max(0.0, d.get(K::InitialSalvoDelay).or(0.0));
+        self.limit = d.get(K::ShotDelay).or(0.0);
+        self.salvo_step(index, class, aim, false, swbf2, draws, out);
+    }
+
+    /// salvoStep(shots, aim, cooldown).
+    fn salvo_step(&mut self, index: u32, class: &WeaponClass, aim: &Aim, cooldown: bool, swbf2: bool, draws: &mut dyn WeaponDraws, out: &mut Vec<Shot>) {
+        while self.salvos_left > 0.0 && self.salvo_wait <= EPSILON {
+            if !self.can_shoot() {
+                self.salvos_left = 0.0;
+                break;
+            }
+            self.shoot(index, class, aim, draws, out);
+            self.salvos_left -= 1.0;
+            self.salvo_wait += js_max(0.0, self.level(class).get(K::SalvoDelay).or(0.0));
+        }
+        if self.salvos_left == 0.0 {
+            let d = self.level(class);
+            if cooldown {
+                let trailing = if swbf2 { 0.0 } else { self.salvo_wait };
+                self.wait = js_max(self.wait, trailing + d.get(K::ShotDelay).or(0.0));
+            }
+            if d.kind==WeaponBase::Launcher && !matches!(d.get(K::ClearLockOnFire), Js::Num(x) if *x == 0.0) {
+                self.lock_elapsed = 0.0;
+                self.lock_complete = false;
+            }
+        }
+    }
+
+    /// How long a throw keeps the weapon busy, from the press, by the 2004
+    /// game's rules. A grenade waits InitialSalvoDelay to let go and its
+    /// ShotDelay more. A dispenser, and a recon droid's remote (which throws
+    /// the way a dispenser does), counts its ShotDelay from the press as
+    /// well, so it is busy for the longer of the two, and that ShotDelay is
+    /// never under 0.01 s. A dispenser that lets go at once is still busy for
+    /// a tick after the item leaves, which is what starts the thrower's toss.
+    fn throw_length(d: &Level) -> f64 {
+        let initial = d.get(K::InitialSalvoDelay).num();
+        let shot_delay = d.get(K::ShotDelay).num();
+        if matches!(d.kind, WeaponBase::Dispenser | WeaponBase::Remote) {
+            js_max(initial, js_max(shot_delay, 0.01))
+        } else {
+            initial + shot_delay
+        }
+    }
+
+    fn throw_length_for_family(swbf2: bool, d: &Level) -> f64 {
+        if !swbf2 {
+            return Self::throw_length(d);
+        }
+        let initial = d.get(K::InitialSalvoDelay).num();
+        let shot_delay = d.get(K::ShotDelay).num();
+        if matches!(d.kind, WeaponBase::Dispenser | WeaponBase::Detonator | WeaponBase::Remote) {
+            js_max(initial, js_max(shot_delay, 0.01))
+        } else {
+            initial + shot_delay
+        }
+    }
+
+    /// startThrow(shots, aim).
+    fn start_throw(&mut self, index: u32, class: &WeaponClass, swbf2: bool, aim: &Aim, draws: &mut dyn WeaponDraws, out: &mut Vec<Shot>) {
+        let d = self.level(class);
+        self.throw_time = 0.0;
+        self.released = false;
+        self.wait = Self::throw_length_for_family(swbf2, d);
+        self.limit = d.get(K::ShotDelay).or(0.0);
+        self.throw_step(index, class, swbf2, aim, draws, out);
+    }
+
+    /// throwStep(shots, aim).
+    fn throw_step(&mut self, index: u32, class: &WeaponClass, swbf2: bool, aim: &Aim, draws: &mut dyn WeaponDraws, out: &mut Vec<Shot>) {
+        let d = self.level(class);
+        let initial = d.get(K::InitialSalvoDelay).num();
+        let length = Self::throw_length_for_family(swbf2, d);
+        let hide = !matches!(d.get(K::HideOnFire), Js::Num(x) if *x == 0.0);
+        if !self.released && self.throw_time >= initial {
+            let before = out.len();
+            self.shoot(index, class, aim, draws, out);
+            if self.admit_shot && out.len() == before {
+                self.throw_time = -1.0;
+                self.wait = 0.0;
+                self.hidden = false;
+                self.base_level();
+                draws.level_written(index, self.level);
+                return;
+            }
+            self.released = true;
+            self.hidden = hide;
+        }
+        if self.throw_time >= length {
+            self.throw_time = -1.0;
+            if self.can_shoot() {
+                self.hidden = false;
+            }
+            self.base_level();
+            draws.level_written(index, self.level);
+        }
+    }
+
+    /// update(dt, selected, trigger, reload, aim): one tick;
+    /// the shots fired go to `out`. A melee weapon's update is its swing's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(&mut self, index: u32, class: &WeaponClass, dt: f64, selected: bool, trigger: &Trigger, reload: bool, aim: &Aim, draws: &mut dyn WeaponDraws, out: &mut Vec<Shot>) {
+        self.update_for_family(index, class, bfe_family::GameFamily::Swbf1, dt, selected, trigger, reload, aim, draws, out);
+    }
+
+    /// Family-aware weapon tick: Battlefront II starts `ShotDelay` immediately
+    /// after the last round of a multi-shot salvo rather than adding a trailing
+    /// `SalvoDelay`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_for_family(&mut self, index: u32, class: &WeaponClass, family: bfe_family::GameFamily, dt: f64, selected: bool, trigger: &Trigger, reload: bool, aim: &Aim, draws: &mut dyn WeaponDraws, out: &mut Vec<Shot>) {
+        let swbf2 = family == bfe_family::GameFamily::Swbf2;
+        if self.melee.is_some() {
+            self.melee_update(index, class, dt, selected, trigger, draws, out);
+            return;
+        }
+        let d = self.level(class);
+        let heat_recover = d.get(K::HeatRecoverRate).or(0.0);
+        let heat_threshold = d.get(K::HeatThreshold).nn(1.0);
+        let spread_recover = d.get(K::SpreadRecoverRate).or(0.0);
+        let shot_delay = d.get(K::ShotDelay).clone();
+        let warm_up_time = if swbf2 { js_max(d.get(K::WarmUpTime).or(0.0), 0.0) } else { 0.0 };
+        let cool_down_rate = if warm_up_time > 0.0 {
+            let cool = d.get(K::CoolDownTime).or(0.0);
+            if cool > 0.0 { warm_up_time / cool } else { 1.0 }
+        } else {
+            0.0
+        };
+        if self.heat >= 1.0 {
+            self.overheated = true;
+        }
+        self.heat = js_max(self.heat - heat_recover * dt, 0.0);
+        if self.overheated && self.heat <= heat_threshold {
+            self.overheated = false;
+        }
+        self.kick = js_max(self.kick - spread_recover * dt, self.floor);
+        self.wait -= dt;
+        if !selected {
+            self.clear_lock();
+            self.salvos_left = 0.0;
+            if self.wait < 0.0 {
+                self.wait = 0.0;
+            }
+            if warm_up_time > 0.0 {
+                self.timer = js_max(0.0, self.timer - cool_down_rate * dt);
+            }
+            self.firing = false;
+            return;
+        }
+
+        if self.salvos_left > 0.0 {
+            self.salvo_wait -= dt;
+            self.salvo_step(index, class, aim, true, swbf2, draws, out);
+            return;
+        }
+
+        if self.repair_of(class) {
+            let can = trigger.held && !self.overheated && aim.repair_target;
+            if self.firing {
+                self.timer += dt;
+            } else if can {
+                self.firing = true;
+                self.timer = 0.0;
+                out.push(Shot { weapon: index, kind: ShotKind::Repair });
+            }
+            while self.firing && self.timer >= shot_delay.num() {
+                if can {
+                    self.timer -= shot_delay.num();
+                    out.push(Shot { weapon: index, kind: ShotKind::Repair });
+                } else {
+                    self.firing = false;
+                }
+            }
+            return;
+        }
+
+        if self.throw_time >= 0.0 {
+            self.throw_time += dt;
+            self.throw_step(index, class, swbf2, aim, draws, out);
+            return;
+        }
+
+        if self.reloading() {
+            self.reload_left -= dt;
+            if self.reload_left <= 0.0 {
+                self.reload_left = 0.0;
+                let take = js_min(1.0, self.reserve);
+                self.clip = take;
+                self.reserve -= take;
+                self.hidden = false;
+            }
+            if self.wait < 0.0 {
+                self.wait = 0.0;
+            }
+            if warm_up_time > 0.0 {
+                self.timer = js_max(0.0, self.timer - cool_down_rate * dt);
+            }
+            return;
+        }
+        if !self.can_shoot() || (reload && self.clip < 1.0 && self.reserve >= self.per_shot) {
+            self.start_reload(class);
+            if self.wait < 0.0 {
+                self.wait = 0.0;
+            }
+            if warm_up_time > 0.0 {
+                self.timer = js_max(0.0, self.timer - cool_down_rate * dt);
+            }
+            return;
+        }
+
+        let single = d.get(K::TriggerSingle).num() > 0.0;
+        let most = class.base().get(K::MaxPressedTime).or(0.0);
+        let thrown=class.base().kind.thrown();
+        if most > 0.0 {
+            if self.charging {
+                if trigger.held {
+                    self.held = js_min(self.held + dt, most);
+                    self.climb(class, most);
+                    draws.level_written(index, self.level);
+                    return;
+                }
+                // Let go: fire at the charge reached.
+                self.charging = false;
+                self.charge = self.held / most;
+                self.held = 0.0;
+                if thrown {
+                    self.start_throw(index, class, swbf2, aim, draws, out);
+                } else {
+                    self.start_burst(index, class, aim, None, swbf2, draws, out);
+                    self.wait = self.level(class).get(K::ShotDelay).num();
+                }
+                return;
+            }
+            if !self.busy() {
+                self.base_level();
+                draws.level_written(index, self.level);
+            }
+            if trigger.held && self.wait <= EPSILON && !self.overheated {
+                self.charging = true;
+                self.limit = most;
+                self.held = js_min(dt, most);
+                self.climb(class, most);
+                draws.level_written(index, self.level);
+            }
+            if self.wait < 0.0 {
+                self.wait = 0.0;
+            }
+            return;
+        }
+        if thrown {
+            if trigger.pressed && self.wait <= EPSILON && !self.deployed {
+                self.charge = 1.0;
+                self.start_throw(index, class, swbf2, aim, draws, out);
+            }
+            return;
+        }
+        if self.overheated {
+            if self.wait < 0.0 {
+                self.wait = 0.0;
+            }
+            if warm_up_time > 0.0 {
+                self.timer = js_max(0.0, self.timer - cool_down_rate * dt);
+            }
+            return;
+        }
+        if warm_up_time > 0.0 {
+            if trigger.held {
+                self.timer = js_min(warm_up_time, self.timer + dt);
+                if self.timer < warm_up_time - EPSILON {
+                    if self.wait < 0.0 {
+                        self.wait = 0.0;
+                    }
+                    return;
+                }
+            } else {
+                self.timer = js_max(0.0, self.timer - cool_down_rate * dt);
+                if self.wait < 0.0 {
+                    self.wait = 0.0;
+                }
+                return;
+            }
+        }
+        if single {
+            if trigger.pressed && self.wait <= EPSILON {
+                self.start_burst(index, class, aim, trigger.seed, swbf2, draws, out);
+                let late = if trigger.late != 0.0 && !trigger.late.is_nan() { trigger.late } else { 0.0 };
+                self.wait = shot_delay.num() - js_min(late, shot_delay.or(0.0) * 0.5);
+            }
+        } else if trigger.held {
+            if trigger.pressed && self.wait < 0.0 {
+                self.wait = 0.0;
+            }
+            // Only the press's own cycle has its seed; held repeats draw as before.
+            let mut seed = if trigger.pressed { trigger.seed } else { None };
+            while self.wait <= EPSILON && self.can_shoot() {
+                self.start_burst(index, class, aim, seed, swbf2, draws, out);
+                seed = None;
+                self.wait += js_max(shot_delay.or(0.0), EPSILON);
+                if self.salvos_left > 0.0 || !(shot_delay.num() > 0.0) {
+                    break;
+                }
+            }
+        }
+        if self.wait < 0.0 {
+            self.wait = 0.0;
+        }
+    }
+
+    fn repair_of(&self, class: &WeaponClass) -> bool {
+        class.base().kind==WeaponBase::Repair
+    }
+
+    /// MeleeSwing.update(dt, selected, trigger): a press
+    /// starts a swing; holding and presses during it do nothing. The entry
+    /// update sets the time to zero without advancing it; the hit lands
+    /// when old <= hit < old + dt; the swing ends strictly past its length.
+    fn melee_update(&mut self, index: u32, class: &WeaponClass, dt: f64, selected: bool, trigger: &Trigger, draws: &mut dyn WeaponDraws, out: &mut Vec<Shot>) {
+        let d = self.level(class);
+        let swings = d.swings.entries();
+        let mut m = self.melee.clone().expect("a melee weapon's swing");
+        if m.active && m.time > swings[m.index as usize].duration {
+            m.active = false;
+            self.firing = false;
+            out.push(Shot { weapon: index, kind: ShotKind::MeleeEnd });
+        }
+        if !m.active && selected && trigger.pressed {
+            self.melee = Some(m);
+            let r = if self.random { draws.draw_visible(index, self, true) } else { draws.legacy_visible(index, self) };
+            m = self.melee.clone().expect("a melee weapon's swing");
+            let n = swings.len() as f64;
+            m.index = js_max(0.0, js_min(n - 1.0, js_trunc(r * n - 0.001)));
+            m.active = true;
+            m.time = -1.0;
+            self.firing = true;
+            out.push(Shot { weapon: index, kind: ShotKind::MeleeStart { swing: m.index + 1.0 } });
+        }
+        if m.active {
+            if m.time < 0.0 {
+                m.time = 0.0;
+            } else {
+                let before = m.time;
+                m.time += js_max(dt, 0.0);
+                let hit = swings[m.index as usize].hit;
+                if before <= hit && hit < m.time {
+                    out.push(Shot { weapon: index, kind: ShotKind::MeleeHit });
+                }
+            }
+        }
+        self.melee = Some(m);
+    }
+}
+
+/// What a lock is on (a unit's id, generation and whether it lives).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LockTarget {
+    pub id: f64,
+    pub generation: f64,
+    pub alive: bool,
+}
+
+/// seatWeaponPolicy(weapon, human, random): a seat's weapon
+/// as its occupant fires it.
+pub fn seat_weapon_policy(w: &mut Weapon, defs: &WeaponDefs, human: bool, random: bool) {
+    w.floor = if human { -defs.class(w.def).level_of(w).get(K::SpreadThreshold).or(0.0) } else { 0.0 };
+    if w.kick < w.floor {
+        w.kick = w.floor;
+    }
+    w.spread_scale = 1.0;
+    w.sniper_scale = 0.0;
+    w.yaw_spread_override = None;
+    w.random = random;
+}
+
+impl WeaponClass {
+    /// The level a weapon of this class is at.
+    pub fn level_of(&self, w: &Weapon) -> &Level {
+        &self.levels[w.level as usize]
+    }
+}
+
+/// An arsenal's two channels (Arsenal): its weapons, in
+/// order, and each channel's selection (an index among that channel's).
+pub struct Arsenal<'a> {
+    pub weapons: &'a mut [Weapon],
+    pub selected: &'a mut [f64; 2],
+}
+
+/// The input an arsenal's update reads (combat-weapon-input.js
+/// readWeaponInput, with each press's seed and lateness).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ArsenalInput {
+    pub primary: Trigger,
+    pub secondary: Trigger,
+    pub reload: bool,
+}
+
+/// `new Arsenal(loadout, { player })` with prepareMelee: its weapons.
+pub fn arm(loadout: &[DefId], defs: &WeaponDefs, player: bool) -> Vec<Weapon> {
+    let mut weapons = Vec::with_capacity(loadout.len());
+    arm_into(loadout,defs,player,&mut weapons);
+    weapons
+}
+
+/// Arsenal's constructor resets every weapon, including its prepared melee
+/// state. World-owned recon reuses the slot's storage when launching again.
+pub fn arm_into(loadout: &[DefId], defs: &WeaponDefs, player: bool, weapons: &mut Vec<Weapon>) {
+    weapons.clear();
+    for &def in loadout {
+        let mut weapon = Weapon::create(def,defs,player);
+        weapon.prepare_melee(defs.class(def));
+        weapons.push(weapon);
+    }
+}
+
+impl Arsenal<'_> {
+    /// The weapons of a channel (`channels[c]`): their places, in order.
+    pub fn channel(&self, defs: &WeaponDefs, c: usize) -> Vec<usize> {
+        (0..self.weapons.len()).filter(|&i| self.weapons[i].in_channel(defs, c as f64)).collect()
+    }
+
+    /// current(channel): the selected weapon's place.
+    pub fn current(&self, defs: &WeaponDefs, c: usize) -> Option<usize> {
+        let selected = self.selected[c];
+        if !(selected >= 0.0 && selected.fract() == 0.0) { return None; }
+        let mut index = 0;
+        for i in 0..self.weapons.len() {
+            if !self.weapons[i].in_channel(defs, c as f64) { continue; }
+            if index as f64 == selected { return Some(i); }
+            index += 1;
+        }
+        None
+    }
+
+    /// next(channel, direction).
+    pub fn next(&mut self, defs: &WeaponDefs, c: usize, direction: f64) -> bool {
+        let count = self.weapons.iter().filter(|w| w.in_channel(defs, c as f64)).count();
+        if count < 2 { return false; }
+        if let Some(old) = self.current(defs, c) {
+            if self.weapons[old].busy() { return false; }
+            self.weapons[old].deselect();
+        }
+        let n = count as f64;
+        self.selected[c] = jsrt::conv::js_mod(self.selected[c] + direction + n, n);
+        true
+    }
+
+    /// update(dt, input, aim): every weapon's tick, the
+    /// selected ones' triggers given (only one channel fires at a time).
+    pub fn update(&mut self, defs: &WeaponDefs, dt: f64, input: &ArsenalInput, aim: &Aim, blocked: bool, draws: &mut dyn WeaponDraws, out: &mut Vec<Shot>) {
+        self.update_for_family(defs, bfe_family::GameFamily::Swbf1, dt, input, aim, blocked, draws, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_for_family(&mut self, defs: &WeaponDefs, family: bfe_family::GameFamily, dt: f64, input: &ArsenalInput, aim: &Aim, blocked: bool, draws: &mut dyn WeaponDraws, out: &mut Vec<Shot>) {
+        let primary = self.current(defs, 0);
+        let secondary = self.current(defs, 1);
+        let none = Trigger::default();
+        let second_busy = match secondary {
+            Some(s) => self.weapons[s].busy() || (input.secondary.pressed && !self.weapons[s].empty()),
+            None => false,
+        };
+        for i in 0..self.weapons.len() {
+            let mut trigger = none;
+            if !blocked && Some(i) == secondary {
+                trigger = input.secondary;
+            }
+            if !blocked && Some(i) == primary && !second_busy {
+                trigger = input.primary;
+            }
+            let selected = Some(i) == primary || Some(i) == secondary;
+            let reload = Some(i) == primary && input.reload;
+            let class = defs.class(self.weapons[i].def);
+            self.weapons[i].update_for_family(i as u32, class, family, dt, selected, &trigger, reload, aim, draws, out);
+        }
+    }
+}
+
+/// Arsenal.select, shared by native AI and the unit command boundary.
+pub fn select(c: &mut crate::gen::Combat, defs: &WeaponDefs, i: usize) -> bool {
+    if i >= c.weapons.len() {
+        return false;
+    }
+    let channel = crate::store::word_u32(c.weapons[i].channel(defs)) as usize;
+    let arsenal = Arsenal { weapons: &mut c.weapons, selected: &mut c.selected };
+    let mut at = 0;
+    for w in &arsenal.weapons[..i] { if w.in_channel(defs, channel as f64) { at += 1; } }
+    if !arsenal.weapons[i].in_channel(defs, channel as f64) { return false; }
+    let old = arsenal.current(defs, channel);
+    if old == Some(i) {
+        return true;
+    }
+    if let Some(o) = old {
+        if c.weapons[o].busy() {
+            return false;
+        }
+        c.weapons[o].deselect();
+    }
+    c.selected[channel] = at as f64;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::defs::JsObj;
+    use std::rc::Rc;
+
+    struct Draws;
+    impl WeaponDraws for Draws {
+        fn draw(&mut self, _: u32) -> f64 { 0.5 }
+        fn legacy(&mut self, _: u32) -> f64 { 0.5 }
+        fn seeded(&mut self, _: f64, _: f64) {}
+        fn admit(&mut self, _: u32) -> Admission { Admission::Yes }
+    }
+
+    /// The ticks at 60 Hz from a tap of the trigger until the thrown thing
+    /// leaves the hand, and until the weapon is no longer busy.
+    fn throw_ticks(base: &str, initial: f64, shot_delay: f64) -> (usize, usize) {
+        let fields = [("base", Js::Str(base.into())), ("InitialSalvoDelay", Js::Num(initial)), ("ShotDelay", Js::Num(shot_delay)),
+            ("RoundsPerClip", Js::Num(1.0)), ("ammo", Js::Num(4.0)), ("ReloadTime", Js::Num(1.0)), ("TriggerSingle", Js::Num(1.0))];
+        let fields = fields.into_iter().map(|(k, v)| (Rc::from(k), v)).collect();
+        let mut defs = WeaponDefs::default();
+        defs.set(DefId(0), WeaponClass::new(Rc::new(JsObj { fields, def: None })));
+        let class = defs.class(DefId(0));
+        let mut weapon = Weapon::create(DefId(0), &defs, true);
+        let aim = Aim { stick: 0.0, posture: None, zoomed: false, repair_target: false };
+        let (mut out, mut left, mut idle) = (Vec::new(), None, None);
+        for tick in 0..300 {
+            let trigger = Trigger { held: tick == 0, pressed: tick == 0, seed: None, late: 0.0 };
+            weapon.update(0, class, 1.0 / 60.0, true, &trigger, false, &aim, &mut Draws, &mut out);
+            if left.is_none() && !out.is_empty() { left = Some(tick); }
+            if idle.is_none() && !weapon.busy() { idle = Some(tick); }
+        }
+        (left.expect("a throw"), idle.expect("an end to the throw"))
+    }
+
+    #[test]
+    fn a_dispenser_counts_its_shot_delay_from_the_press() {
+        // The rebel mine: lets go after 0.3 s, ready again (but for its
+        // reload) 1.5 s after the press, not 1.8 s.
+        let (left, idle) = throw_ticks("dispenser", 0.3, 1.5);
+        assert!((18..=19).contains(&left), "{left}");
+        assert!((90..=91).contains(&idle), "{idle}");
+        // The republic mine lets go at once and is still busy for the next
+        // tick, long enough for the thrower's toss to start.
+        assert_eq!(throw_ticks("dispenser", 0.0, 0.0), (0, 1));
+        // A dispenser that lets go after its ShotDelay is over is done when
+        // the item leaves.
+        let (left, idle) = throw_ticks("dispenser", 0.5, 0.2);
+        assert!((30..=31).contains(&left), "{left}");
+        assert_eq!(idle, left);
+        // A recon droid's remote throws the way a dispenser does: 1.4 s.
+        let (left, idle) = throw_ticks("remote", 0.3, 1.4);
+        assert!((18..=19).contains(&left), "{left}");
+        assert!((84..=85).contains(&idle), "{idle}");
+        // A grenade waits InitialSalvoDelay and then its whole ShotDelay.
+        let (left, idle) = throw_ticks("grenade", 0.3, 1.4);
+        assert!((18..=19).contains(&left), "{left}");
+        assert!((102..=103).contains(&idle), "{idle}");
+    }
+
+    #[test]
+    fn swbf2_salvo_starts_shot_delay_without_extra_salvo_delay() {
+        let fields = [
+            ("base", Js::Str("cannon".into())),
+            ("SalvoCount", Js::Num(3.0)),
+            ("SalvoDelay", Js::Num(0.10)),
+            ("ShotDelay", Js::Num(0.40)),
+            ("RoundsPerClip", Js::Num(12.0)),
+            ("ammo", Js::Num(4.0)),
+            ("TriggerSingle", Js::Num(1.0)),
+        ];
+        let fields = fields.into_iter().map(|(k, v)| (Rc::from(k), v)).collect();
+        let mut defs = WeaponDefs::default();
+        defs.set(DefId(0), WeaponClass::new(Rc::new(JsObj { fields, def: None })));
+        let class = defs.class(DefId(0));
+        let aim = Aim { stick: 0.0, posture: None, zoomed: false, repair_target: false };
+
+        let run = |family: bfe_family::GameFamily| -> Vec<usize> {
+            let mut weapon = Weapon::create(DefId(0), &defs, true);
+            let mut fired = Vec::new();
+            for tick in 0..80 {
+                let mut out = Vec::new();
+                // Tap on tick 0, then tap every tick to observe earliest next burst.
+                let trigger = Trigger { held: true, pressed: true, seed: None, late: 0.0 };
+                weapon.update_for_family(0, class, family, 1.0 / 60.0, true, &trigger, false, &aim, &mut Draws, &mut out);
+                if !out.is_empty() {
+                    fired.push(tick);
+                }
+            }
+            fired
+        };
+
+        let bf1 = run(bfe_family::GameFamily::Swbf1);
+        let bf2 = run(bfe_family::GameFamily::Swbf2);
+        // First 3 rounds fire at identical salvo spacing (ticks 0, 6, 12).
+        assert_eq!(&bf1[..3], &[0, 6, 12]);
+        assert_eq!(&bf2[..3], &[0, 6, 12]);
+        // Second burst starts after ShotDelay (24 ticks -> tick 36) in SWBF2,
+        // whereas SWBF1 waits SalvoDelay + ShotDelay (30 ticks -> tick 42).
+        assert_eq!(bf1[3] - bf1[2], 30);
+        assert_eq!(bf2[3] - bf2[2], 24);
+    }
+
+    #[test]
+    fn charged_weapon_fan_at_base_and_center_at_charge_tier() {
+        let pair = |p: f64, y: f64| Js::Arr(Rc::new(vec![Js::Num(p), Js::Num(y)]));
+        let charge_fields = vec![
+            (Rc::from("at"), Js::Num(0.55)),
+            (Rc::from("ShotsPerSalvo"), Js::Num(1.0)),
+            (Rc::from("ShotPatternCount"), Js::Num(1.0)),
+            (Rc::from("ShotPatternPitchYaw"), Js::Arr(Rc::new(Vec::new()))),
+        ];
+        let base_fields = vec![
+            (Rc::from("base"), Js::Str("cannon".into())),
+            (Rc::from("MaxPressedTime"), Js::Num(1.4)),
+            (Rc::from("ShotDelay"), Js::Num(0.35)),
+            (Rc::from("RoundsPerClip"), Js::Num(18.0)),
+            (Rc::from("ammo"), Js::Num(3.0)),
+            (Rc::from("TriggerSingle"), Js::Num(1.0)),
+            (Rc::from("ShotsPerSalvo"), Js::Num(3.0)),
+            (Rc::from("ShotPatternCount"), Js::Num(3.0)),
+            (
+                Rc::from("ShotPatternPitchYaw"),
+                Js::Arr(Rc::new(vec![
+                    pair(-0.2, -1.3),
+                    pair(0.1, 0.2),
+                    pair(0.0, 1.9),
+                ])),
+            ),
+            (
+                Rc::from("charges"),
+                Js::Arr(Rc::new(vec![Js::Obj(Rc::new(JsObj {
+                    fields: charge_fields,
+                    def: None,
+                }))])),
+            ),
+        ];
+        let mut defs = WeaponDefs::default();
+        defs.set(DefId(0), WeaponClass::new(Rc::new(JsObj { fields: base_fields, def: None })));
+        let class = defs.class(DefId(0));
+        let aim = Aim { stick: 0.0, posture: None, zoomed: false, repair_target: false };
+
+        // Quick tap: releases at base level -> 3 bolts matching the invented asymmetric pattern.
+        let mut weapon = Weapon::create(DefId(0), &defs, true);
+        let mut tap_shots = Vec::new();
+        weapon.update_for_family(
+            0, class, bfe_family::GameFamily::Swbf2, 1.0 / 60.0, true,
+            &Trigger { held: true, pressed: true, seed: None, late: 0.0 }, false, &aim, &mut Draws, &mut tap_shots,
+        );
+        weapon.update_for_family(
+            0, class, bfe_family::GameFamily::Swbf2, 1.0 / 60.0, true,
+            &Trigger { held: false, pressed: false, seed: None, late: 0.0 }, false, &aim, &mut Draws, &mut tap_shots,
+        );
+        assert_eq!(weapon.level, 0.0);
+        assert_eq!(tap_shots.len(), 3);
+        let angles: Vec<(f64, f64)> = tap_shots
+            .iter()
+            .map(|s| match s.kind { ShotKind::Round { pitch, yaw, .. } => (pitch / DEG, yaw / DEG), _ => panic!() })
+            .collect();
+        for ((gp, gy), (wp, wy)) in angles.iter().zip([(0.2, -1.3), (-0.1, 0.2), (0.0, 1.9)]) {
+            assert!((gp - wp).abs() < 1e-9 && (gy - wy).abs() < 1e-9, "got ({gp}, {gy}), want ({wp}, {wy})");
+        }
+
+        // Hold past 0.55 * 1.4 = 0.77 s (55 ticks): releases at charge level 1 -> 1 bolt dead-center.
+        let mut weapon = Weapon::create(DefId(0), &defs, true);
+        let mut charged_shots = Vec::new();
+        for tick in 0..55 {
+            weapon.update_for_family(
+                0, class, bfe_family::GameFamily::Swbf2, 1.0 / 60.0, true,
+                &Trigger { held: true, pressed: tick == 0, seed: None, late: 0.0 }, false, &aim, &mut Draws, &mut charged_shots,
+            );
+        }
+        assert!(charged_shots.is_empty());
+        assert_eq!(weapon.level, 1.0);
+        weapon.update_for_family(
+            0, class, bfe_family::GameFamily::Swbf2, 1.0 / 60.0, true,
+            &Trigger { held: false, pressed: false, seed: None, late: 0.0 }, false, &aim, &mut Draws, &mut charged_shots,
+        );
+        assert_eq!(weapon.level, 1.0);
+        assert_eq!(charged_shots.len(), 1);
+        match charged_shots[0].kind {
+            ShotKind::Round { yaw, pitch, .. } => {
+                assert!(yaw.abs() < 1e-9, "expected center yaw, got {yaw}");
+                assert!(pitch.abs() < 1e-9, "expected center pitch, got {pitch}");
+            }
+            _ => panic!("expected round"),
+        }
+    }
+
+    #[test]
+    fn detonator_base_stays_other_in_2004_and_throws_as_detonator_in_2005() {
+        use super::super::defs::{Js, JsObj, WeaponBase, WeaponClass};
+        use std::rc::Rc;
+
+        let def = Rc::new(JsObj {
+            fields: vec![
+                (Rc::from("base"), Js::Str(Rc::from("detonator"))),
+                (Rc::from("InitialSalvoDelay"), Js::Num(0.2)),
+                (Rc::from("ShotDelay"), Js::Num(0.6)),
+            ],
+            def: None,
+        });
+        let swbf1 = WeaponClass::new_for_family(bfe_family::GameFamily::Swbf1, def.clone());
+        assert_eq!(swbf1.base().kind, WeaponBase::Other);
+        assert!(!swbf1.base().kind.thrown());
+        assert!((Weapon::throw_length_for_family(false, swbf1.base()) - 0.8).abs() < 1e-9);
+
+        let swbf2 = WeaponClass::new_for_family(bfe_family::GameFamily::Swbf2, def);
+        assert_eq!(swbf2.base().kind, WeaponBase::Detonator);
+        assert!(swbf2.base().kind.thrown());
+        assert!((Weapon::throw_length_for_family(true, swbf2.base()) - 0.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn swbf2_warmup_holds_fire_until_spun_up_and_cools_down() {
+        let fields = [
+            ("base", Js::Str("cannon".into())),
+            ("ShotDelay", Js::Num(0.05)),
+            ("WarmUpTime", Js::Num(0.5)),
+            ("CoolDownTime", Js::Num(1.5)),
+            ("RoundsPerClip", Js::Num(0.0)),
+            ("TriggerSingle", Js::Num(0.0)),
+        ];
+        let fields = fields.into_iter().map(|(k, v)| (Rc::from(k), v)).collect();
+        let mut defs = WeaponDefs::default();
+        defs.set(DefId(0), WeaponClass::new(Rc::new(JsObj { fields, def: None })));
+        let class = defs.class(DefId(0));
+        let aim = Aim { stick: 0.0, posture: None, zoomed: false, repair_target: false };
+
+        // 2004 ignores WarmUpTime and fires on the very first tick.
+        let mut w1 = Weapon::create(DefId(0), &defs, true);
+        let mut out1 = Vec::new();
+        w1.update_for_family(
+            0, class, bfe_family::GameFamily::Swbf1, 1.0 / 60.0, true,
+            &Trigger { held: true, pressed: true, seed: None, late: 0.0 }, false, &aim, &mut Draws, &mut out1,
+        );
+        assert_eq!(out1.len(), 1);
+
+        // 2005 spins up for 0.5 s (30 ticks at 60 Hz) before the first round leaves.
+        let mut w2 = Weapon::create(DefId(0), &defs, true);
+        let mut first_fire = None;
+        for tick in 0..40 {
+            let mut out = Vec::new();
+            w2.update_for_family(
+                0, class, bfe_family::GameFamily::Swbf2, 1.0 / 60.0, true,
+                &Trigger { held: true, pressed: tick == 0, seed: None, late: 0.0 }, false, &aim, &mut Draws, &mut out,
+            );
+            if first_fire.is_none() && !out.is_empty() {
+                first_fire = Some(tick);
+            }
+        }
+        assert_eq!(first_fire, Some(29), "0.5 s warm-up reaches full speed on tick 29 (30 * 1/60 s)");
+
+        // Release for half of CoolDownTime (0.75 s = 45 ticks): warm-up drops to half (0.25 s).
+        for _ in 0..45 {
+            let mut out = Vec::new();
+            w2.update_for_family(
+                0, class, bfe_family::GameFamily::Swbf2, 1.0 / 60.0, true,
+                &Trigger { held: false, pressed: false, seed: None, late: 0.0 }, false, &aim, &mut Draws, &mut out,
+            );
+            assert!(out.is_empty());
+        }
+        assert!((w2.timer - 0.25).abs() < 1e-6, "half cooled down: timer={}", w2.timer);
+
+        // Holding again only needs 0.25 s (15 ticks) to resume firing.
+        let mut resumed = None;
+        for tick in 0..25 {
+            let mut out = Vec::new();
+            w2.update_for_family(
+                0, class, bfe_family::GameFamily::Swbf2, 1.0 / 60.0, true,
+                &Trigger { held: true, pressed: tick == 0, seed: None, late: 0.0 }, false, &aim, &mut Draws, &mut out,
+            );
+            if resumed.is_none() && !out.is_empty() {
+                resumed = Some(tick);
+            }
+        }
+        assert_eq!(resumed, Some(14), "half-warm barrel resumes after 15 ticks");
+    }
+}

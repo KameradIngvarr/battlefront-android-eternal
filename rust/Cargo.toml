@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["bfe-family", "bfe-test-alloc", "bfe-wide", "bfe-script", "bfe-storage", "bfe-ui", "bfe-video", "bfe-transport", "bfe-online", "bfe-shell", "bfe-render", "bfe-presentation", "bfe-pose", "bfe-client", "bfe-content-native", "bfe-battle-ui", "sim", "sim-gen", "content", "v8math", "jsrt", "three", "audio", "audio-decode", "basis-transcode", "bfe-environment", "audio-control", "bfe-desktop", "bfe-packer", "xtask", "bfe-interface", "bfe-server", "bfe-test-gate", "bfe-parity", "bfe-android"]
+
+[workspace.dependencies]
+# Slint is used under its GPL-3.0-only option. Keep compiler and runtime in
+# lockstep; platform backends are enabled by the host crate (Winit on desktop).
+slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-18", "renderer-femtovg"] }
+slint-build = "=1.18.1"
+i-slint-core = { version = "=1.18.1", default-features = false }
+
+[patch.crates-io]
+# gilrs finds controllers through /dev/input on Linux; no libudev is linked (see the crate).
+libudev-sys = { path = "libudev-none" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Native builds unwind on a panic: `cargo test --release` builds a crate's
+# library once for its tests and its bins alike, which it cannot do with
+# the test harness unwinding and the bins aborting (the two builds collide
+# in one output file).
+debug = false
+
+[profile.android-release]
+inherits = "release"
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+

@@ -1,0 +1,98 @@
+[package]
+name = "bfe-client"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+default-run = "bfe-client"
+description = "Window, input and audio device host for the native renderer"
+
+[features]
+# Lets a build for screen pictures stand an invented answer in for the relay service's address check
+# (`BFE_DEV_HOST_CHECK`). Never part of a release.
+host-stills = []
+# Trusts one more update key for trying the updater against a stand-in feed
+# (bfe-desktop's `update-test-key`). Never part of a release.
+update-test-key = ["bfe-desktop/update-test-key"]
+
+[dependencies]
+arrayvec = "0.7"
+gilrs = "0.11"
+bfe-wide = { path = "../bfe-wide" }
+smallvec = "1"
+slint.workspace = true
+bfe-ui = { path = "../bfe-ui" }
+i-slint-core.workspace = true
+bfe-render = { path = "../bfe-render" }
+bfe-battle-ui = { path = "../bfe-battle-ui" }
+bfe-family = { path = "../bfe-family" }
+bfe-interface = { path = "../bfe-interface" }
+audio = { path = "../audio" }
+glow = "0.18"
+serde_json = "1"
+
+serde = { version = "1", features = ["derive"] }
+bfe-content-native = { path = "../bfe-content-native" }
+bfe-presentation = { path = "../bfe-presentation", default-features = false }
+bfe-pose = { path = "../bfe-pose" }
+bfe-shell = { path = "../bfe-shell" }
+sha2 = "0.10"
+png = "0.18"
+# Mod card pictures published as WebP (lossy or lossless); the same decoder the renderer uses.
+image-webp = "=0.2.4"
+fontdue = "0.9"
+
+audio-control = { path = "../audio-control" }
+audio-decode = { path = "../audio-decode" }
+three = { path = "../three" }
+jsrt = { path = "../jsrt" }
+
+bfe-environment = { path = "../bfe-environment" }
+bfe-storage = { path = "../bfe-storage" }
+
+bfe-transport = { path = "../bfe-transport" }
+bfe-online = { path = "../bfe-online" }
+sim = { path = "../sim" }
+content = { path = "../content" }
+
+base64 = "0.22"
+bfe-desktop = { path = "../bfe-desktop" }
+# The 2005 mission recorder the preparation tools run (`bfe-client --mission-recorder`).
+bfe-script = { path = "../bfe-script" }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { workspace = true, features = ["backend-winit"] }
+libloading = "0.8"
+glutin = { version = "0.32", default-features = false, features = ["egl", "glx", "x11", "wayland", "wgl"] }
+glutin-winit = { version = "0.5", default-features = false, features = ["egl", "glx", "x11", "wayland", "wgl"] }
+winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "rwh_06"] }
+raw-window-handle = "0.6"
+cpal = "0.15"
+# Native clipboard text only; image support is unnecessary for single-line fields.
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
+[dev-dependencies]
+bfe-test-alloc = { path = "../bfe-test-alloc" }
+# The rotation tests run a server, which hosts 2005 battles under the test-only open gate.
+bfe-server = { path = "../bfe-server" }
+bfe-test-gate = { path = "../bfe-test-gate" }
+
+[target.'cfg(unix)'.dependencies]
+# Free disk space before a preparation starts (statvfs through a safe wrapper).
+rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+i-slint-renderer-femtovg = { version = "=1.18.1", default-features = false, features = ["opengl"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Reuse the Xlib connection behind winit's X11 window; other backends do not load it.
+x11-dl = "2.21"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The menu bar; the versions winit's AppKit window already brings.
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-foundation = { version = "0.2", default-features = false, features = ["std", "NSString", "NSThread"] }
+
+[build-dependencies]
+slint-build.workspace = true

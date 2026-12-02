@@ -1,0 +1,445 @@
+name: CI
+
+# Runs on GitHub-hosted runners only. No job in this repository may target a
+# self-hosted runner: pull requests from forks run the workflow files they
+# carry, so a self-hosted label here would hand a stranger's code a machine.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      package_run_id:
+        description: "Package smoke only: ID of a Release run whose packages to install on clean machines"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces its running check. A run on a branch always finishes and
+# the next one waits, so a commit whose run started gets a result on every platform.
+concurrency:
+  # The package smoke (package_run_id given) queues apart from the test runs, so starting one never
+  # replaces the other while it waits.
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.package_run_id != '' && 'packages' || 'tests' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  linux:
+    name: Linux Native (x86_64)
+    if: ${{ inputs.package_run_id == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux audio headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libasound2-dev alsa-utils \
+            python3-numpy python3-fonttools python3-pil
+
+      - name: Install Rust toolchain
+        run: bash build/ci/install-rust.sh
+
+      - name: Cache Cargo registry and build target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target/
+          key: cargo-linux-x64-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-linux-x64-${{ hashFiles('rust/rust-toolchain.toml') }}-
+
+      - name: Check generated Rust files
+        run: bash build/ci/check-generated.sh
+
+      - name: Run Linux native lint, tests, and startup checks
+        run: bash build/ci/linux.sh
+
+  linux-arm64:
+    name: Linux Native (arm64)
+    if: ${{ inputs.package_run_id == '' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install audio and software OpenGL dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libasound2-dev libegl1 libegl-mesa0 libgl1-mesa-dri libglx-mesa0 \
+            libwayland-client0 libwayland-cursor0 libwayland-egl1 \
+            libxcb-xkb1 libxcursor1 libxi6 libxinerama1 libxkbcommon0 \
+            libxkbcommon-x11-0 libxrandr2 xvfb xauth
+
+      - name: Install Rust toolchain
+        run: bash build/ci/install-rust.sh --minimal
+
+      - name: Cache Cargo registry and build target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target/
+          key: cargo-linux-arm64-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-linux-arm64-${{ hashFiles('rust/rust-toolchain.toml') }}-
+
+      - name: Run arm64 native determinism gate and workspace tests
+        run: bash build/ci/linux-arm64.sh
+
+      - name: Build release client for the ARM64 app smoke
+        run: cargo build --manifest-path rust/Cargo.toml --locked --release -p bfe-client --bin bfe-client
+
+      - name: Run release app on ARM64 llvmpipe
+        run: python3 tools/platform-smoke-native.py --client-bin rust/target/release/bfe-client --output-dir platform-smoke-linux-arm64
+
+      - name: Upload ARM64 app smoke PNGs and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: platform-smoke-linux-arm64
+          path: platform-smoke-linux-arm64/
+          if-no-files-found: error
+
+  windows:
+    name: Windows Native (x86_64 MSVC)
+    if: ${{ inputs.package_run_id == '' }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: bash
+        env:
+          CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+        run: bash build/ci/install-rust.sh --minimal
+
+      - name: Cache Cargo registry and build target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target/
+          key: cargo-windows-x64-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-windows-x64-${{ hashFiles('rust/rust-toolchain.toml') }}-
+
+      - name: Build and test Windows native crates
+        shell: bash
+        env:
+          CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+        run: bash build/ci/windows.sh
+
+      - name: Build release client for the Windows app smoke
+        shell: bash
+        run: cargo build --manifest-path rust/Cargo.toml --locked --release --target x86_64-pc-windows-msvc -p bfe-client --bin bfe-client
+
+      - name: Install pinned and hash-checked Mesa llvmpipe
+        shell: pwsh
+        run: ./build/ci/windows-mesa.ps1 -Destination rust/target/x86_64-pc-windows-msvc/release
+
+      - name: Run release app on Windows llvmpipe
+        shell: pwsh
+        run: python tools/platform-smoke-native.py --client-bin rust/target/x86_64-pc-windows-msvc/release/bfe-client.exe --output-dir platform-smoke-windows-x64
+
+      - name: Upload Windows app smoke PNGs and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: platform-smoke-windows-x64
+          path: platform-smoke-windows-x64/
+          if-no-files-found: error
+
+  macos:
+    name: macOS Native (arm64)
+    if: ${{ inputs.package_run_id == '' }}
+    # GitHub's standard Apple silicon runner: three cores, 7 GB of memory.
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        env:
+          CARGO_BUILD_TARGET: aarch64-apple-darwin
+        run: bash build/ci/install-rust.sh
+
+      - name: Cache Cargo registry and build target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target/
+          key: cargo-macos-arm64-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-macos-arm64-${{ hashFiles('rust/rust-toolchain.toml') }}-
+
+      - name: Cache toolchain downloads (mac-arm64)
+        uses: actions/cache@v6
+        with:
+          path: toolchain/.downloads
+          key: toolchain-mac-arm64-${{ hashFiles('build/native/fetch-toolchain.py', 'build/toolchain/ffmpeg.json') }}
+
+      - name: Fetch pinned content preparation toolchain (mac-arm64)
+        run: python3 build/native/fetch-toolchain.py mac arm64
+
+      - name: Run macOS native lint, tests, and startup checks
+        env:
+          BFE_CI_PYTHON: toolchain/mac-arm64/python/bin/python3
+          # tests/test_ffmpeg_invocations.py runs every ffmpeg command of the tools against the
+          # ffmpeg the Mac package carries, and checks it is the LGPL build.
+          BFE_FFMPEG_DIR: ${{ github.workspace }}/toolchain/mac-arm64/bin
+          BFE_TOOLCHAIN_FFMPEG: "1"
+        run: bash build/ci/macos.sh
+
+      # The release profile's LTO link needs more memory than this runner has; the release
+      # workflow builds the shipped programs. This build checks the package that holds them.
+      - name: Build, package and check the app bundle and disk image
+        run: bash build/ci/macos-package.sh darwin-arm64 0.1.0-preview.0 ci
+
+      - name: Run the packaged app
+        run: python3 tools/platform-smoke-native.py --client-bin "release/macos-arm64/Battlefront Eternal.app/Contents/MacOS/bfe-client" --output-dir platform-smoke-macos-arm64
+
+      - name: Upload macOS app smoke PNGs and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: platform-smoke-macos-arm64
+          path: platform-smoke-macos-arm64/
+          if-no-files-found: warn
+
+  # Not a required check. It rehearses the one formatting commit on every change
+  # (build/ci/format.sh) so the tooling keeps working until that commit lands: rustfmt,
+  # generated files kept as generated, and the same tokens in every formatted file.
+  format-rehearsal:
+    name: Formatting rehearsal (not required)
+    if: ${{ inputs.package_run_id == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: bash build/ci/install-rust.sh
+
+      - name: Format, then check tokens and generated files
+        run: bash build/ci/format.sh
+
+  renderer-smoke-native:
+    name: Native Software-GL Renderer Smoke
+    if: ${{ inputs.package_run_id == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Mesa software OpenGL and Xvfb dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libasound2-dev \
+            libegl1 \
+            libegl-mesa0 \
+            libgl1-mesa-dri \
+            libglx-mesa0 \
+            libwayland-client0 \
+            libwayland-cursor0 \
+            libwayland-egl1 \
+            libxcb-xkb1 \
+            libxcursor1 \
+            libxi6 \
+            libxinerama1 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libxrandr2 \
+            mesa-utils \
+            xvfb
+
+      - name: Install Rust toolchain
+        run: bash build/ci/install-rust.sh --minimal
+
+      - name: Cache Cargo registry and build target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target/
+          key: cargo-smoke-linux-x64-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-smoke-linux-x64-${{ hashFiles('rust/rust-toolchain.toml') }}-
+            cargo-linux-x64-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.lock') }}
+            cargo-linux-x64-${{ hashFiles('rust/rust-toolchain.toml') }}-
+
+      - name: Build native renderer smoke binary
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked -p bfe-client --bin render-smoke
+
+      - name: Run native software-OpenGL renderer smoke
+        run: |
+          python3 tools/renderer-smoke-native.py \
+            --output renderer-smoke-native.jsonl \
+            --png-out renderer-smoke-native.png
+
+      - name: Upload renderer-smoke-native artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: renderer-smoke-native
+          path: |
+            renderer-smoke-native.png
+            renderer-smoke-native.jsonl
+          if-no-files-found: error
+
+  # Package smoke (workflow_dispatch with package_run_id only): installs a Release run's packages as a
+  # player would on clean hosted machines, starts them, runs the platform smoke on the installed
+  # client, uploads screenshots and logs, and uninstalls.
+  package-smoke-windows:
+    name: Package smoke, Windows installer (${{ matrix.name }})
+    if: ${{ inputs.package_run_id != '' }}
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-2022, os: windows-2022, from: "" }
+          - { name: windows-2025, os: windows-2025, from: "" }
+          # A player who installs the new installer over the Electron preview-331 install.
+          - { name: windows-2025-over-331, os: windows-2025, from: preview-331 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the Release run's Windows packages
+        uses: actions/download-artifact@v7
+        with:
+          name: release-windows
+          path: packages
+          run-id: ${{ inputs.package_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download the earlier release's installer
+        if: ${{ matrix.from != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${{ matrix.from }}" --repo "$GITHUB_REPOSITORY" --pattern '*-win-x64.exe' --dir old
+
+      - name: Install, start, smoke and uninstall
+        shell: pwsh
+        run: ./build/ci/package-smoke-windows.ps1 -Packages packages -Output package-smoke-${{ matrix.name }} -OldInstallerDir "${{ matrix.from != '' && 'old' || '' }}"
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-smoke-${{ matrix.name }}
+          path: package-smoke-${{ matrix.name }}/
+          if-no-files-found: error
+
+  package-smoke-linux-arm64:
+    name: Package smoke, Linux ARM64 (Ubuntu 24.04)
+    if: ${{ inputs.package_run_id != '' }}
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the Release run's ARM64 packages
+        uses: actions/download-artifact@v7
+        with:
+          name: release-linux-arm64
+          path: packages
+          run-id: ${{ inputs.package_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Install, start, smoke and uninstall
+        run: bash build/ci/package-smoke-linux.sh packages package-smoke-linux-arm64
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-smoke-linux-arm64
+          path: package-smoke-linux-arm64/
+          if-no-files-found: error
+
+  package-smoke-macos:
+    name: Package smoke, macOS (${{ matrix.os }})
+    if: ${{ inputs.package_run_id != '' }}
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the Release run's macOS build
+        uses: actions/download-artifact@v7
+        with:
+          name: macos-build-input-arm64
+          path: packages
+          run-id: ${{ inputs.package_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Install, start, smoke and remove
+        run: bash build/ci/package-smoke-macos.sh packages package-smoke-${{ matrix.os }}
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-smoke-${{ matrix.os }}
+          path: package-smoke-${{ matrix.os }}/
+          if-no-files-found: error

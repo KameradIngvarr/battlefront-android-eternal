@@ -1,0 +1,1459 @@
+//! Slint model synchronization and action routing for page-look battle screens:
+//! spawn screen, scoreboard, and pause menu.
+
+use super::{
+    battle::BattleController,
+    settings::AppSettingsStore,
+    slint_ui::{
+        BattleChatLine, BattleClassModel, BattleModel, BattlePauseActionModel, BattlePinModel,
+        BattleScorePlayerModel, BattleStatLineModel, BattleTeamModel, GameUi, ListEntry,
+        Theme,
+    },
+};
+use bfe_battle_ui::{
+    pause::{PauseHitTarget, PauseHotspot, PauseScreenState},
+    scoreboard::{BoardPage, BoardState, ScoreboardAction, ScoreboardHitTarget, ScoreboardPort, SortMode},
+    shapes::HudBatchSurface,
+    spawn::{SpawnHitTarget, SpawnPort, TeamSwitchSource},
+};
+use bfe_shell::page::SpawnBattleStatus;
+use super::slint_models::sync_rows;
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::{cell::RefCell, rc::Rc};
+
+/// The lists the battle screens repeat over. They live as long as the window does and are handed to the
+/// `BattleModel` global once; each sync brings them up to date row by row (slint_models.rs), so the rows
+/// keep their hover, held press and double-click state.
+pub(super) struct BattleLists {
+    chat_lines: Rc<VecModel<BattleChatLine>>,
+    chat_caret: slint::Timer,
+    classes: Rc<VecModel<BattleClassModel>>,
+    objectives: Rc<VecModel<SharedString>>,
+    pins: Rc<VecModel<BattlePinModel>>,
+    team1_rows: Rc<VecModel<BattleScorePlayerModel>>,
+    team2_rows: Rc<VecModel<BattleScorePlayerModel>>,
+    detail_lines: Rc<VecModel<BattleStatLineModel>>,
+    award_lines: Rc<VecModel<BattleStatLineModel>>,
+    pause_rows: Rc<VecModel<BattlePauseActionModel>>,
+    pause_players: Rc<VecModel<ListEntry>>,
+    // A player row's cells are a model of their own, so the rows are rebuilt only when the names change.
+    player_names: RefCell<Vec<String>>,
+}
+
+impl BattleLists {
+    pub(super) fn new(root: &GameUi) -> Self {
+        let bm = root.global::<BattleModel>();
+        let lists = Self {
+            chat_lines: Rc::default(),
+            chat_caret: slint::Timer::default(),
+            classes: Rc::default(),
+            objectives: Rc::default(),
+            pins: Rc::default(),
+            team1_rows: Rc::default(),
+            team2_rows: Rc::default(),
+            detail_lines: Rc::default(),
+            award_lines: Rc::default(),
+            pause_rows: Rc::default(),
+            pause_players: Rc::default(),
+            player_names: RefCell::default(),
+        };
+        bm.set_classes(ModelRc::from(lists.classes.clone()));
+        bm.set_chat_lines(ModelRc::from(lists.chat_lines.clone()));
+        bm.set_objectives(ModelRc::from(lists.objectives.clone()));
+        bm.set_pins(ModelRc::from(lists.pins.clone()));
+        bm.set_score_team1_rows(ModelRc::from(lists.team1_rows.clone()));
+        bm.set_score_team2_rows(ModelRc::from(lists.team2_rows.clone()));
+        bm.set_score_detail_lines(ModelRc::from(lists.detail_lines.clone()));
+        bm.set_score_award_lines(ModelRc::from(lists.award_lines.clone()));
+        bm.set_pause_main_rows(ModelRc::from(lists.pause_rows.clone()));
+        bm.set_pause_players(ModelRc::from(lists.pause_players.clone()));
+        lists
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum BattleUiAction {
+    SpawnSelectTeam(u8),
+    SpawnToggleTeam,
+    SpawnSelectClass(usize),
+    SpawnSelectPin(String),
+    SpawnClicked,
+    Spectate,
+    SpawnFigureDown(f32, f32),
+    SpawnFigureMove(f32, f32),
+    SpawnFigureUp,
+    ScoreSelectPage(String),
+    ScoreSortClicked(String),
+    ScoreRowClicked(i32, i32),
+    ScoreRowDoubleClicked(i32, i32),
+    ScoreTeamScrolled(i32, i32),
+    ScoreLeftFootClicked,
+    ScoreMidFootClicked,
+    ScoreRightFootClicked,
+    PauseRowHovered(usize),
+    PauseRowActivated(usize),
+    PauseOptionHovered(usize),
+    PauseOptionActivated(usize),
+    PausePlayerSelected(usize),
+    PauseBackHovered,
+    PauseBackActivated,
+    PauseConfirmHovered(usize),
+    PauseConfirmAccepted,
+    PauseConfirmCancelled,
+    PauseThemeChanged(usize),
+}
+
+pub(super) fn register_battle_callbacks(
+    root: &GameUi,
+    actions: &Rc<RefCell<Vec<BattleUiAction>>>,
+) {
+    let bm = root.global::<BattleModel>();
+    let push = |a: &Rc<RefCell<Vec<BattleUiAction>>>, act: BattleUiAction| {
+        a.borrow_mut().push(act);
+    };
+
+    let q = Rc::clone(actions);
+    bm.on_select_team(move |team| push(&q, BattleUiAction::SpawnSelectTeam(team.clamp(1, 2) as u8)));
+    let q = Rc::clone(actions);
+    bm.on_toggle_team(move || push(&q, BattleUiAction::SpawnToggleTeam));
+    let q = Rc::clone(actions);
+    bm.on_select_class(move |idx| push(&q, BattleUiAction::SpawnSelectClass(idx.max(0) as usize)));
+    let q = Rc::clone(actions);
+    bm.on_select_pin(move |id| push(&q, BattleUiAction::SpawnSelectPin(id.into())));
+    let q = Rc::clone(actions);
+    bm.on_spectate(move || push(&q, BattleUiAction::Spectate));
+    let q = Rc::clone(actions);
+    bm.on_spawn_clicked(move || push(&q, BattleUiAction::SpawnClicked));
+    let q = Rc::clone(actions);
+    bm.on_figure_pointer_down(move |x, y| push(&q, BattleUiAction::SpawnFigureDown(x, y)));
+    let q = Rc::clone(actions);
+    bm.on_figure_pointer_move(move |x, y| push(&q, BattleUiAction::SpawnFigureMove(x, y)));
+    let q = Rc::clone(actions);
+    bm.on_figure_pointer_up(move || push(&q, BattleUiAction::SpawnFigureUp));
+
+    let q = Rc::clone(actions);
+    bm.on_score_select_page(move |p| push(&q, BattleUiAction::ScoreSelectPage(p.into())));
+    let q = Rc::clone(actions);
+    bm.on_score_sort_clicked(move |k| push(&q, BattleUiAction::ScoreSortClicked(k.into())));
+    let q = Rc::clone(actions);
+    bm.on_score_row_clicked(move |slot, tid| push(&q, BattleUiAction::ScoreRowClicked(slot, tid)));
+    let q = Rc::clone(actions);
+    bm.on_score_row_double_clicked(move |slot, tid| {
+        push(&q, BattleUiAction::ScoreRowDoubleClicked(slot, tid));
+    });
+    let q = Rc::clone(actions);
+    bm.on_score_team_scrolled(move |tid, dir| {
+        push(&q, BattleUiAction::ScoreTeamScrolled(tid, dir));
+    });
+    let q = Rc::clone(actions);
+    bm.on_score_left_foot_clicked(move || push(&q, BattleUiAction::ScoreLeftFootClicked));
+    let q = Rc::clone(actions);
+    bm.on_score_mid_foot_clicked(move || push(&q, BattleUiAction::ScoreMidFootClicked));
+    let q = Rc::clone(actions);
+    bm.on_score_right_foot_clicked(move || push(&q, BattleUiAction::ScoreRightFootClicked));
+
+    let q = Rc::clone(actions);
+    bm.on_pause_row_hovered(move |idx| {
+        push(&q, BattleUiAction::PauseRowHovered(idx.max(0) as usize));
+    });
+    let q = Rc::clone(actions);
+    bm.on_pause_row_activated(move |idx| {
+        push(&q, BattleUiAction::PauseRowActivated(idx.max(0) as usize));
+    });
+    let q = Rc::clone(actions);
+    bm.on_pause_option_hovered(move |idx| {
+        push(&q, BattleUiAction::PauseOptionHovered(idx.max(0) as usize));
+    });
+    let q = Rc::clone(actions);
+    bm.on_pause_option_activated(move |idx| {
+        push(&q, BattleUiAction::PauseOptionActivated(idx.max(0) as usize));
+    });
+    let q = Rc::clone(actions);
+    bm.on_pause_player_selected(move |idx| {
+        push(&q, BattleUiAction::PausePlayerSelected(idx.max(0) as usize));
+    });
+    let q = Rc::clone(actions);
+    bm.on_pause_back_hovered(move || push(&q, BattleUiAction::PauseBackHovered));
+    let q = Rc::clone(actions);
+    bm.on_pause_back_activated(move || push(&q, BattleUiAction::PauseBackActivated));
+    let q = Rc::clone(actions);
+    bm.on_pause_confirm_hovered(move |idx| {
+        push(&q, BattleUiAction::PauseConfirmHovered(idx.max(0) as usize));
+    });
+    let q = Rc::clone(actions);
+    bm.on_pause_confirm_accepted(move || push(&q, BattleUiAction::PauseConfirmAccepted));
+    let q = Rc::clone(actions);
+    bm.on_pause_confirm_cancelled(move || push(&q, BattleUiAction::PauseConfirmCancelled));
+    let q = Rc::clone(actions);
+    bm.on_pause_theme_changed(move |idx| {
+        push(&q, BattleUiAction::PauseThemeChanged(idx.max(0) as usize));
+    });
+}
+
+pub(super) fn battle_overlay_visible(root: &GameUi) -> bool {
+    let bm = root.global::<BattleModel>();
+    bm.get_pause_open()
+        // The pause menu just closed is still drawn while it leaves (motion.slint).
+        || root.global::<super::slint_ui::Motion>().get_leaving_drawing() == "pause"
+        || bm.get_chat_open()
+        || bm.get_chat_lines().row_count() > 0
+        || bm.get_spectate_available() || !bm.get_spectator_mode().is_empty()
+        || bm.get_waiting_prompt_visible()
+        || !bm.get_battle_notice().is_empty()
+        || (bm.get_spawn_visible() && bm.get_page_spawn_look())
+        || (bm.get_scoreboard_visible() && bm.get_page_score_look())
+}
+
+pub(super) fn battle_modal_open(root: &GameUi) -> bool {
+    let bm = root.global::<BattleModel>();
+    let options = root.global::<super::slint_ui::OptionsModel>();
+    let motion = root.global::<super::slint_ui::Motion>();
+    bm.get_pause_open()
+        && (bm.get_pause_subscreen() == "confirm"
+            || motion.get_popup_closing()
+            || (options.get_battle_open() && options.get_modal_open()))
+}
+
+pub(super) fn spawn_battle_status(battle: &BattleController) -> SpawnBattleStatus {
+    battle.scene.online.as_ref().map_or_else(
+        SpawnBattleStatus::default,
+        |r| SpawnBattleStatus {
+            countdown: r
+                .hud
+                .countdown
+                .is_finite()
+                .then_some((r.hud.countdown.floor().max(0.) as u32, r.hud.losing)),
+            start: [r.hud.teams[1][1], r.hud.teams[2][1]],
+            bleeding: [r.hud.teams[1][3] > 0., r.hud.teams[2][3] > 0.],
+        },
+    )
+}
+
+pub(super) fn sync_battle(root: &GameUi, lists: &BattleLists, battle: &mut BattleController) {
+    let (look_idx, look_str) = match battle.pause_page.theme.as_str() {
+        "bf1" => (0, "bf1"),
+        "bf2" => (1, "bf2"),
+        _ => (2, "eternal"),
+    };
+    root.global::<Theme>().set_menu_theme(look_str.into());
+    root.global::<Theme>().set_scale_factor(battle.page_battle.scale as f32);
+
+    let bm = root.global::<BattleModel>();
+    bm.set_theme_index(look_idx);
+    sync_chat_model(root, lists, battle);
+
+    let page_spawn = battle.page_battle.spawn;
+    let page_score = battle.page_battle.scoreboard;
+    let pause_open = battle.pause_menu.is_open;
+    let spawn_visible = page_spawn && battle.spawn_ctrl.is_open() && !pause_open;
+    let scoreboard_visible = page_score && battle.scoreboard_ctrl.model.is_open() && !pause_open;
+    let waiting_prompt_visible = !pause_open
+        && battle
+            .pause_menu
+            .waiting_time
+            .is_some_and(|t| t >= bfe_battle_ui::pause::PROMPT_DELAY);
+    let waiting_prompt_opacity = (0.5 + 0.5 * battle.pause_menu.pulse()) as f32;
+
+    bm.set_page_spawn_look(page_spawn);
+    bm.set_page_score_look(page_score);
+    bm.set_spawn_visible(spawn_visible);
+    bm.set_spectate_available(battle.can_spectate() && battle.spawn_ctrl.is_open());
+    let mode = battle.scene.spectator.as_ref().filter(|_| !pause_open && !scoreboard_visible).map_or("", |s| s.label());
+    if bm.get_spectator_mode().as_str() != mode { bm.set_spectator_mode(mode.into()); }
+    let status = battle.playback.as_ref().map(|p| p.label(match &battle.authority { super::battle::BattleAuthority::InstantAction { world,.. }=>world.latest_tick() as u32, _=>0 })).unwrap_or_default();
+    if bm.get_replay_status().as_str() != status { bm.set_replay_status(status.into()); }
+    bm.set_scoreboard_visible(scoreboard_visible);
+    bm.set_pause_open(pause_open);
+    bm.set_waiting_prompt_visible(waiting_prompt_visible);
+    bm.set_waiting_prompt_opacity(waiting_prompt_opacity);
+    // The server's waiting line while the battle waits for more players.
+    let notice = match &battle.authority {
+        super::battle::BattleAuthority::Online { client, .. } => client.receiver.waiting_for_players.as_deref(),
+        _ => None,
+    };
+    bm.set_battle_notice(notice.unwrap_or("").into());
+    if !pause_open && bm.get_theme_picker_open() {
+        bm.set_theme_picker_open(false);
+    }
+
+    if spawn_visible {
+        sync_spawn_model(&bm, lists, battle);
+    }
+    if scoreboard_visible {
+        sync_scoreboard_model(&bm, lists, battle);
+    }
+    if pause_open {
+        sync_pause_model(&bm, lists, battle);
+    }
+}
+
+fn sync_chat_model(root: &GameUi, lists: &BattleLists, battle: &BattleController) {
+    use bfe_battle_ui::ChatChannel;
+    let bm = root.global::<BattleModel>();
+    let color = |channel| match channel {
+        ChatChannel::Global => slint::Color::from_rgb_u8(255, 255, 64),
+        ChatChannel::Team => slint::Color::from_rgb_u8(80, 255, 112),
+        ChatChannel::Server => slint::Color::from_rgb_u8(96, 184, 255),
+    };
+    let open = battle.chat.is_open();
+    if open && (!bm.get_chat_open() || bm.get_chat_draft().as_str() != battle.chat.draft) {
+        bm.set_chat_caret_visible(true);
+        let weak = root.as_weak();
+        lists.chat_caret.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(500), move || {
+            if let Some(root) = weak.upgrade() {
+                let bm = root.global::<BattleModel>();
+                bm.set_chat_caret_visible(!bm.get_chat_caret_visible());
+            }
+        });
+    } else if !open {
+        lists.chat_caret.stop();
+    }
+    bm.set_chat_open(open);
+    bm.set_chat_draft(battle.chat.draft.as_str().into());
+    let channel = battle.chat.active_channel.unwrap_or(ChatChannel::Global);
+    bm.set_chat_prompt(channel.prompt().into());
+    bm.set_chat_color(color(channel));
+    sync_rows(&lists.chat_lines, &battle.chat.log.messages.iter()
+        .filter(|message| open || battle.elapsed_s * 1000.0 - message.time <= 12_000.0)
+        .map(|message| BattleChatLine {
+            text: message.formatted_line().into(),
+            color: color(message.channel),
+        }).collect::<Vec<_>>());
+}
+
+fn sync_spawn_model(bm: &BattleModel<'_>, lists: &BattleLists, battle: &BattleController) {
+    let status = spawn_battle_status(battle);
+    let layout = battle.page_battle.layout;
+    let w = layout.width;
+    let _h = layout.height;
+    let model = &battle.spawn_ctrl.model;
+    let port = &battle.spawn_port;
+    let can_switch = model.can_switch_teams(port);
+
+    let build_team = |side: usize| -> BattleTeamModel {
+        let team_id = (side + 1) as u8;
+        let own = team_id == model.team;
+        let interactive = !own && can_switch;
+        let bleeding = status.bleeding[side];
+        let count = port.teams[side].reinforcements.max(0);
+        let start = status.start[side].max(count.max(1) as f64);
+        let fill_ratio = (count as f64 / start).clamp(0., 1.) as f32;
+        // A 2005 mission that counts points: the plate shows the team's points and
+        // its bar fills toward the limit.
+        let fill_ratio = match port.mission.points[side] {
+            Some(limit) if limit > 0 => (count as f64 / f64::from(limit)).clamp(0., 1.) as f32,
+            _ => fill_ratio,
+        };
+        let tickets = count.to_string();
+        let (badge_mode, badge_text) = if own {
+            ("own", "YOUR TEAM")
+        } else if can_switch {
+            ("switch", "SWITCH TEAM")
+        } else {
+            ("auto", "TEAMS: AUTO ASSIGN")
+        };
+        let plate = layout.teams[side];
+        let emblem = layout.metrics.emblem();
+        let gap = 0.7 * layout.metrics.vw;
+        let logo_x = if side == 0 {
+            plate[0] - gap - emblem * 0.5
+        } else {
+            plate[2] + gap + emblem * 0.5
+        };
+        let logo_y = (plate[1] + plate[3]) * 0.5;
+        BattleTeamModel {
+            id: team_id as i32,
+            name: port.teams[side].name.to_uppercase().into(),
+            tickets: tickets.into(),
+            fill_ratio,
+            own,
+            interactive,
+            bleeding,
+            badge_mode: badge_mode.into(),
+            badge_text: badge_text.into(),
+            plate_x: plate[0] as f32,
+            plate_y: plate[1] as f32,
+            plate_w: (plate[2] - plate[0]) as f32,
+            plate_h: (plate[3] - plate[1]) as f32,
+            logo_x: logo_x as f32,
+            logo_y: logo_y as f32,
+            logo_size: emblem as f32,
+        }
+    };
+
+    // The screen's entrance and change animations (entering/turning/changed), in seconds since each;
+    // held at 2 once over, so the cached layer is not redrawn for them.
+    let pb = &battle.page_battle;
+    let since = |age: f64| if age < pb.age { age.min(2.) } else { 2. } as f32;
+    bm.set_entry(pb.age.min(2.) as f32);
+    bm.set_turn(since(pb.team_age));
+    bm.set_class_change(since(pb.class_age));
+    bm.set_post_change(since(pb.post_age));
+    bm.set_team_one(build_team(0));
+    bm.set_team_two(build_team(1));
+    bm.set_can_switch_teams(can_switch);
+    bm.set_swap_size(layout.metrics.swap() as f32);
+    bm.set_swap_x((w * 0.5) as f32);
+    bm.set_swap_y(((layout.teams[0][1] + layout.teams[0][3]) * 0.5) as f32);
+    bm.set_switch_hint_y(layout.keys_y as f32);
+
+    let pulse_alpha = if ((battle.page_battle.age * 2.0) as u64).is_multiple_of(2) {
+        1.0
+    } else {
+        0.35
+    };
+    bm.set_pulse_alpha(pulse_alpha);
+
+    if let Some((seconds, losing)) = status.countdown {
+        let clock = if seconds >= 60 {
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        } else {
+            seconds.to_string()
+        };
+        let label = if losing { "DEFEAT IN" } else { "VICTORY IN" };
+        bm.set_countdown_visible(true);
+        bm.set_countdown_text(format!("{label} {clock}").into());
+        bm.set_countdown_winning(!losing);
+        bm.set_countdown_y(layout.countdown_y as f32);
+    } else {
+        bm.set_countdown_visible(false);
+        bm.set_countdown_text(SharedString::default());
+    }
+    // The hero offered to the player: the game's question and its whole seconds left.
+    let (offer, seconds) = match &port.mission.hero_offer {
+        Some((line, left)) => (line.as_str(), (left.max(0.).ceil() as u32).to_string()),
+        None => ("", String::new()),
+    };
+    if bm.get_hero_offer_text().as_str() != offer {
+        bm.set_hero_offer_text(offer.into());
+    }
+    if bm.get_hero_offer_seconds().as_str() != seconds {
+        bm.set_hero_offer_seconds(seconds.into());
+    }
+
+    bm.set_roster_x(layout.roster[0] as f32);
+    bm.set_roster_y(layout.label[1] as f32);
+    bm.set_roster_w((layout.roster[2] - layout.roster[0]) as f32);
+
+    let roster = model.roster(port);
+    let classes: Vec<BattleClassModel> = roster
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let picked = i == model.class_index;
+            let closed = !port.class_inspectable(model.team, i);
+            let r = layout.class_rect(i, picked);
+            let mut w_slots: [SharedString; 6] = Default::default();
+            for (wi, w_name) in entry.weapons.iter().take(6).enumerate() {
+                w_slots[wi] = w_name.to_uppercase().into();
+            }
+            let icons = battle.deployment_icons(&entry.class_name);
+            let icon = |slot: usize| icons.get(slot).cloned().unwrap_or_default();
+            BattleClassModel {
+                mission_weapons: battle.authority.family() == bfe_family::GameFamily::Swbf2,
+                i0: icon(0), i1: icon(1), i2: icon(2), i3: icon(3), i4: icon(4), i5: icon(5),
+                index: i as i32,
+                name: entry.display_name.to_uppercase().into(),
+                picked,
+                w0: w_slots[0].clone(),
+                w1: w_slots[1].clone(),
+                w2: w_slots[2].clone(),
+                w3: w_slots[3].clone(),
+                w4: w_slots[4].clone(),
+                w5: w_slots[5].clone(),
+                compact: layout.compact && !picked,
+                closed,
+                note: if closed { port.mission.closed_note.as_str().into() } else { SharedString::default() },
+                rect_x: r[0] as f32,
+                rect_y: r[1] as f32,
+                rect_w: (r[2] - r[0]) as f32,
+                rect_h: (r[3] - r[1]) as f32,
+            }
+        })
+        .collect();
+    sync_rows(&lists.classes, &classes);
+
+    bm.set_figure_x(layout.figure[0] as f32);
+    bm.set_figure_y(layout.figure[1] as f32);
+    bm.set_figure_w((layout.figure[2] - layout.figure[0]) as f32);
+    bm.set_figure_h((layout.figure[3] - layout.figure[1]) as f32);
+    bm.set_figure_dragging(battle.page_battle.dragging());
+    bm.set_figure_turned(battle.page_battle.turned());
+    // The caption runs the width of the stage column (the grid's middle track), not just the figure's.
+    bm.set_title_y(layout.caption[1] as f32);
+    bm.set_title_x(layout.caption[0] as f32);
+    bm.set_title_w((layout.caption[2] - layout.caption[0]) as f32);
+
+    let selected_title = roster
+        .get(model.class_index)
+        .map(|e| e.display_name.to_uppercase())
+        .unwrap_or_default();
+    bm.set_selected_class_title(selected_title.into());
+
+    let posts = port.posts(model.team);
+    bm.set_posts_unnamed(port.mission.unnamed_posts);
+    if let Some(post) = posts
+        .iter()
+        .find(|p| model.post.as_deref() == Some(p.name.as_str()))
+    {
+        let post_label = post_caption(post, port.mission.unnamed_posts);
+        let vehicles = if post.vehicles.is_empty() {
+            "NONE".to_string()
+        } else {
+            post.vehicles.join(", ").to_uppercase()
+        };
+        bm.set_selected_post_name(post_label.into());
+        bm.set_selected_vehicles(vehicles.into());
+    } else {
+        bm.set_selected_post_name(SharedString::default());
+        bm.set_selected_vehicles("NONE".into());
+    }
+
+    // A 2005 mission may place the player without a post, close the picked
+    // class, or still hold the deployment. The 2005 game shows no seconds for
+    // that wait, so SPAWN only stays unlit until it ends.
+    let waiting = port.deploy_wait().is_some_and(|seconds| seconds > 0.);
+    let can_spawn = (model.post.is_some() || !port.post_required())
+        && !roster.is_empty()
+        && port.class_open(model.team, model.class_index)
+        && !waiting;
+    bm.set_spawn_x(layout.spawn[0] as f32);
+    bm.set_spawn_y(layout.spawn[1] as f32);
+    bm.set_spawn_w((layout.spawn[2] - layout.spawn[0]) as f32);
+    bm.set_spawn_h((layout.spawn[3] - layout.spawn[1]) as f32);
+    bm.set_spawn_label("SPAWN".into());
+    bm.set_can_spawn(can_spawn);
+    bm.set_class_limit_text(port.mission.specialist_note(model.team, model.class_index).into());
+
+    bm.set_objectives_x(layout.objectives[0] as f32);
+    bm.set_objectives_y(layout.objectives[1] as f32);
+    bm.set_objectives_w((layout.objectives[2] - layout.objectives[0]) as f32);
+    bm.set_objectives_h((layout.objectives[3] - layout.objectives[1]) as f32);
+    let obj_lines: Vec<SharedString> = port
+        .team_facts(model.team)
+        .map(|f| {
+            f.objectives
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| SharedString::from(s.to_uppercase()))
+                .collect()
+        })
+        .unwrap_or_default();
+    sync_rows(&lists.objectives, &obj_lines);
+
+    bm.set_map_x(layout.map[0] as f32);
+    bm.set_map_y(layout.map[1] as f32);
+    bm.set_map_w((layout.map[2] - layout.map[0]) as f32);
+    bm.set_map_h((layout.map[3] - layout.map[1]) as f32);
+
+    let metrics = battle.page_battle.map_metrics;
+    let map_rect = layout.map;
+    let label_bounds = [
+        (map_rect[0] - 24.0).max(4.0),
+        (map_rect[1] - 6.0).max(4.0),
+        (map_rect[2] + 24.0).min(layout.width - 4.0),
+        (map_rect[3] + 16.0).min(layout.height - 4.0),
+    ];
+    let font_px = metrics.label_font_logical;
+    let pad_x = (font_px * 0.45).max(5.0);
+    let pad_y = (font_px * 0.22).max(2.5);
+    let label_h = font_px * 1.28 + pad_y * 2.0;
+    let icon_r = (metrics.icon_logical * 0.55).max(9.0);
+
+    let mut post_entries = Vec::with_capacity(posts.len());
+    let mut label_inputs = Vec::with_capacity(posts.len());
+    for p in &posts {
+        let pt = battle
+            .page_battle
+            .pin_point(p, battle.spawn_ctrl.view.map_proj);
+        let eligible = p.owner == model.team && p.eligible;
+        let selected = model.post.as_deref() == Some(p.name.as_str());
+        let caption = if !p.display_name.trim().is_empty() {
+            p.display_name.to_uppercase()
+        } else {
+            p.name.to_uppercase()
+        };
+        let chars = caption.chars().count().max(1) as f64;
+        let label_w = (chars * font_px * 0.64 + pad_x * 2.0).max(font_px * 2.5);
+        let relation = if p.owner == 0 {
+            0
+        } else if p.owner == model.team {
+            1
+        } else {
+            2
+        };
+        label_inputs.push(bfe_battle_ui::spawn::LabelInput {
+            anchor: pt,
+            size: [label_w, label_h],
+            icon_radius: if selected {
+                (metrics.selected_ring_logical * 0.52).max(icon_r + 3.0)
+            } else {
+                icon_r
+            },
+            selected,
+            eligible,
+        });
+        post_entries.push((p, pt, caption, eligible, selected, relation));
+    }
+    let placed = bfe_battle_ui::spawn::place_spawn_labels(
+        &label_inputs,
+        label_bounds,
+        (font_px * 0.28).max(3.5),
+    );
+    let pins: Vec<BattlePinModel> = post_entries
+        .into_iter()
+        .zip(placed)
+        .map(|((p, pt, caption, eligible, selected, relation), pl)| {
+            let [lx0, ly0, lx1, ly1] = pl.rect;
+            let leader_x = pt[0].clamp(lx0, lx1);
+            let leader_y = pt[1].clamp(ly0, ly1);
+            BattlePinModel {
+                id: p.name.as_str().into(),
+                label: caption.as_str().into(),
+                x: pt[0] as f32,
+                y: pt[1] as f32,
+                hit_size: metrics.hit_diameter_logical as f32,
+                label_x: lx0 as f32,
+                label_y: ly0 as f32,
+                label_w: (lx1 - lx0) as f32,
+                label_h: (ly1 - ly0) as f32,
+                label_font: font_px as f32,
+                label_visible: pl.visible && !caption.is_empty(),
+                leader: pl.leader,
+                leader_x: leader_x as f32,
+                leader_y: leader_y as f32,
+                eligible,
+                selected,
+                relation,
+            }
+        })
+        .collect();
+    sync_rows(&lists.pins, &pins);
+}
+
+fn sync_scoreboard_model(bm: &BattleModel<'_>, lists: &BattleLists, battle: &mut BattleController) {
+    let h = battle.page_size[1].max(1) as f64;
+    let shown = ((h * 0.90 - (h * 0.122 + 51. + h * 0.006 + h * 0.047 + (h * 0.038).clamp(28., 40.) + 6.))
+        / ((h * 0.034).clamp(26., 38.) + 2.))
+        .floor()
+        .max(1.) as usize;
+    battle.scoreboard_ctrl.model.shown = shown;
+    battle.scoreboard_ctrl.model.clamp();
+
+    let model = &battle.scoreboard_ctrl.model;
+    let port = &battle.scoreboard_port;
+
+    let page_str = match model.page {
+        BoardPage::Table => "table",
+        BoardPage::Details => "details",
+        BoardPage::Awards => "awards",
+    };
+    bm.set_score_page(page_str.into());
+    bm.set_score_is_end(model.state == BoardState::End);
+    let show_ping = port.network() && model.state == BoardState::Peek;
+    bm.set_score_show_ping(show_ping);
+
+    let sort_key = match model.mode {
+        SortMode::Kills => "kills",
+        SortMode::Deaths => "deaths",
+        SortMode::Points => "cp",
+        SortMode::Name => "name",
+    };
+    bm.set_score_sort_key(sort_key.into());
+    bm.set_score_sort_asc((model.mode == SortMode::Deaths) != model.reverse);
+
+    let own_team = model.team;
+    let tone_for = |team_num: i32| -> i32 {
+        let rel = port.relation(own_team, team_num);
+        if rel > 0 {
+            1
+        } else if rel < 0 {
+            2
+        } else {
+            0
+        }
+    };
+
+    let build_team_rows = |side: usize| -> Vec<BattleScorePlayerModel> {
+        let list = &model.lists[side - 1];
+        list.iter()
+            .enumerate()
+            .skip(model.first)
+            .take(shown)
+            .map(|(idx, row)| {
+                let (ping_text, ping_bars, ping_tone) = match row.ping {
+                    Some(ms) if show_ping => {
+                        let bars = if ms < 60 {
+                            4
+                        } else if ms < 100 {
+                            3
+                        } else if ms < 160 {
+                            2
+                        } else {
+                            1
+                        };
+                        let tone = if ms < 100 {
+                            1
+                        } else if ms < 160 {
+                            2
+                        } else {
+                            3
+                        };
+                        (ms.to_string(), bars, tone)
+                    }
+                    _ => (String::new(), 0, 0),
+                };
+                BattleScorePlayerModel {
+                    slot: idx as i32,
+                    team_id: side as i32,
+                    rank: (idx + 1).to_string().into(),
+                    name: row.name.to_uppercase().into(),
+                    kills: row.kills.to_string().into(),
+                    deaths: row.deaths.to_string().into(),
+                    cp: row.points.to_string().into(),
+                    ping_text: ping_text.into(),
+                    ping_bars,
+                    ping_tone,
+                    local: row.local,
+                    human: row.human && !row.local,
+                    selected: model.side == side && model.selected == idx,
+                }
+            })
+            .collect()
+    };
+
+    let t1 = model.titles[0].as_ref();
+    let t2 = model.titles[1].as_ref();
+    bm.set_score_team1_name(t1.map_or("REPUBLIC", |t| t.name.as_str()).to_uppercase().into());
+    bm.set_score_team1_tickets(t1.map_or(0, |t| t.reinforcements.max(0)).to_string().into());
+    bm.set_score_team1_tone(tone_for(1));
+    sync_rows(&lists.team1_rows, &build_team_rows(1));
+    bm.set_score_team1_scroll(model.first as i32);
+    bm.set_score_team1_total(model.length() as i32);
+    bm.set_score_team1_visible(shown as i32);
+
+    bm.set_score_team2_name(t2.map_or("CIS", |t| t.name.as_str()).to_uppercase().into());
+    bm.set_score_team2_tickets(t2.map_or(0, |t| t.reinforcements.max(0)).to_string().into());
+    bm.set_score_team2_tone(tone_for(2));
+    sync_rows(&lists.team2_rows, &build_team_rows(2));
+    bm.set_score_team2_scroll(model.first as i32);
+    bm.set_score_team2_total(model.length() as i32);
+    bm.set_score_team2_visible(shown as i32);
+
+    if model.page == BoardPage::Details {
+        if let Some(subject) = &model.subject {
+            let side_idx = if subject.side == 2 { 1 } else { 0 };
+            let row = model.lists[side_idx]
+                .iter()
+                .find(|r| r.slot == subject.slot);
+            let team_name = model.titles[side_idx]
+                .as_ref()
+                .map_or("", |t| t.name.as_str())
+                .to_uppercase();
+            bm.set_score_subject_name(subject.name.to_uppercase().into());
+            bm.set_score_subject_team(team_name.into());
+            bm.set_score_subject_tone(tone_for(subject.side as i32));
+            bm.set_score_subject_kills(row.map_or(0, |r| r.kills).to_string().into());
+            bm.set_score_subject_deaths(row.map_or(0, |r| r.deaths).to_string().into());
+            bm.set_score_subject_cp(row.map_or(0, |r| r.points).to_string().into());
+
+            let personal = port.personal(subject.slot);
+            let detail_lines: Vec<BattleStatLineModel> = personal
+                .into_iter()
+                .map(|entry| {
+                    let trimmed = entry.value.trim();
+                    let empty = trimmed.is_empty();
+                    BattleStatLineModel {
+                        label: entry.label.to_uppercase().into(),
+                        value: if empty {
+                            "-".into()
+                        } else {
+                            trimmed.to_uppercase().into()
+                        },
+                        empty,
+                        tag: SharedString::default(),
+                        tag_tone: 0,
+                    }
+                })
+                .collect();
+            sync_rows(&lists.detail_lines, &detail_lines);
+        }
+    } else if model.page == BoardPage::Awards {
+        let awards = port.awards();
+        let award_lines: Vec<BattleStatLineModel> = awards
+            .into_iter()
+            .map(|award| {
+                let trimmed = award.text.trim();
+                let empty = trimmed.is_empty();
+                let (tag, tag_tone) = match award.team {
+                    Some(t) if !empty => {
+                        let name = model.titles[usize::from(t == 2)]
+                            .as_ref()
+                            .map_or("", |th| th.name.as_str())
+                            .to_uppercase();
+                        (SharedString::from(name), tone_for(t))
+                    }
+                    _ => (SharedString::default(), 0),
+                };
+                BattleStatLineModel {
+                    label: award.label.to_uppercase().into(),
+                    value: if empty {
+                        "-".into()
+                    } else {
+                        trimmed.to_uppercase().into()
+                    },
+                    empty,
+                    tag,
+                    tag_tone,
+                }
+            })
+            .collect();
+        sync_rows(&lists.award_lines, &award_lines);
+    }
+
+    let is_end = model.state == BoardState::End;
+    let is_table = model.page == BoardPage::Table;
+    let done = is_end && is_table;
+    bm.set_score_show_left_foot(!done || port.can_restart());
+    bm.set_score_left_foot_label(if done { "DONE" } else { "BACK" }.into());
+    bm.set_score_show_mid_foot(is_table);
+    bm.set_score_show_right_foot(is_end && is_table);
+}
+
+fn sync_pause_model(bm: &BattleModel<'_>, lists: &BattleLists, battle: &mut BattleController) {
+    let Some(replicas) = &battle.scene.online else {
+        return;
+    };
+    let surface = HudBatchSurface {
+        height: battle.height,
+        aspect: battle.aspect,
+        batch: &mut battle.scene.bridge.hud_model.batch,
+        fonts: &battle.scene.bridge.hud_model.fonts,
+        assets: &battle.scene.bridge.hud_model.assets,
+        textures: Some(&replicas.hud.names),
+        strings: Some(&replicas.hud.strings),
+    };
+    let rows = battle.pause_menu.visible_rows(&surface);
+    // Behind the YES / NO popup no row is lit.
+    let asking = matches!(battle.pause_menu.top(), Some(PauseScreenState::Confirm { .. }));
+    let main_rows: Vec<BattlePauseActionModel> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (id, label))| BattlePauseActionModel {
+            id: format!("{id:?}").into(),
+            label: label.to_uppercase().into(),
+            enabled: true,
+            highlighted: !asking && i == battle.pause_menu.focused_row && !battle.pause_menu.back_focused,
+        })
+        .collect();
+    sync_rows(&lists.pause_rows, &main_rows);
+    bm.set_pause_back_focused(battle.pause_menu.back_focused);
+
+    match battle.pause_menu.top() {
+        Some(PauseScreenState::Main) | None => {
+            bm.set_pause_subscreen("main".into());
+        }
+        Some(PauseScreenState::Options { focused_row }) => {
+            bm.set_pause_subscreen("options".into());
+            bm.set_pause_option_focused(*focused_row as i32);
+        }
+        Some(PauseScreenState::PlayerList { selected, .. }) => {
+            bm.set_pause_subscreen("playerlist".into());
+            bm.set_pause_selected_player(*selected as i32);
+            let names: Vec<String> = battle
+                .pause_menu
+                .players
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            if *lists.player_names.borrow() != names {
+                let players: Vec<ListEntry> = names
+                    .iter()
+                    .map(|name| ListEntry {
+                        badge: SharedString::default(),
+                        cells: ModelRc::new(VecModel::from(vec![SharedString::from(name.as_str())])),
+                        disabled: false,
+                    })
+                    .collect();
+                lists.pause_players.set_vec(players);
+                *lists.player_names.borrow_mut() = names;
+            }
+        }
+        Some(PauseScreenState::Confirm {
+            message,
+            focused_button,
+            ..
+        }) => {
+            bm.set_pause_subscreen("confirm".into());
+            bm.set_pause_confirm_message(message.as_str().into());
+            bm.set_pause_confirm_focused_button(*focused_button as i32);
+        }
+    }
+}
+
+pub(super) fn drain_battle_actions(
+    actions: &Rc<RefCell<Vec<BattleUiAction>>>,
+    battle: &mut BattleController,
+    settings: &mut AppSettingsStore,
+) {
+    let drained: Vec<BattleUiAction> = actions.borrow_mut().drain(..).collect();
+    if drained.is_empty() {
+        return;
+    }
+    for act in drained {
+        match act {
+            BattleUiAction::SpawnSelectTeam(team) => {
+                if battle.spawn_ctrl.model.team != team
+                    && battle.spawn_ctrl.model.can_switch_teams(&battle.spawn_port)
+                {
+                    battle.spawn_ctrl.model.switch_team(
+                        &battle.spawn_port,
+                        TeamSwitchSource::Mouse,
+                        super::battle::unit_random(),
+                    );
+                    battle.spawn_ctrl.sync_model_events();
+                }
+            }
+            BattleUiAction::SpawnToggleTeam => {
+                if battle.spawn_ctrl.model.can_switch_teams(&battle.spawn_port) {
+                    battle.spawn_ctrl.model.switch_team(
+                        &battle.spawn_port,
+                        TeamSwitchSource::Mouse,
+                        super::battle::unit_random(),
+                    );
+                    battle.spawn_ctrl.sync_model_events();
+                }
+            }
+            BattleUiAction::SpawnSelectClass(idx) => {
+                if battle.spawn_ctrl.model.select_class(&battle.spawn_port, idx) {
+                    battle.spawn_ctrl.sync_model_events();
+                }
+            }
+            BattleUiAction::SpawnSelectPin(post_name) => {
+                if battle
+                    .spawn_ctrl
+                    .model
+                    .select_post(&battle.spawn_port, &post_name)
+                {
+                    battle.spawn_ctrl.sync_model_events();
+                }
+            }
+            BattleUiAction::Spectate => battle.toggle_spectator(),
+            BattleUiAction::SpawnClicked => {
+                battle.spawn_ctrl.spawn(&mut battle.spawn_port);
+                battle.flush_spawn_requests();
+            }
+            BattleUiAction::SpawnFigureDown(x, y) => {
+                battle.page_battle.drag_start([x as f64, y as f64]);
+            }
+            BattleUiAction::SpawnFigureMove(x, y) => {
+                battle.page_battle.drag_move([x as f64, y as f64]);
+            }
+            BattleUiAction::SpawnFigureUp => {
+                battle.page_battle.drag_end();
+            }
+            BattleUiAction::ScoreSelectPage(page) => {
+                let target = match page.as_str() {
+                    "table" => Some(ScoreboardAction::Back),
+                    "details" => Some(ScoreboardAction::Details),
+                    "awards" => Some(ScoreboardAction::Awards),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    let current = battle.scoreboard_ctrl.model.page;
+                    let valid = match target {
+                        ScoreboardAction::Back => current != BoardPage::Table,
+                        ScoreboardAction::Details => current != BoardPage::Details,
+                        ScoreboardAction::Awards => current != BoardPage::Awards,
+                        ScoreboardAction::Done => false,
+                    };
+                    if valid {
+                        battle.scoreboard_ctrl.act(
+                            target,
+                            &mut battle.scoreboard_port,
+                            battle.height,
+                        );
+                    }
+                }
+            }
+            BattleUiAction::ScoreSortClicked(key) => {
+                let mode = match key.as_str() {
+                    "kills" => Some(SortMode::Kills),
+                    "deaths" => Some(SortMode::Deaths),
+                    "cp" => Some(SortMode::Points),
+                    "name" => Some(SortMode::Name),
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    if battle
+                        .scoreboard_ctrl
+                        .model
+                        .sort_by(mode, &battle.scoreboard_port)
+                    {
+                        battle
+                            .scoreboard_ctrl
+                            .sounds
+                            .push("shell_select_change");
+                    }
+                }
+            }
+            BattleUiAction::ScoreRowClicked(slot, tid) => {
+                let side = if tid == 2 { 2 } else { 1 };
+                let idx = slot.max(0) as usize;
+                if battle.scoreboard_ctrl.model.select(side, idx) {
+                    battle
+                        .scoreboard_ctrl
+                        .sounds
+                        .push("shell_select_change");
+                }
+            }
+            BattleUiAction::ScoreRowDoubleClicked(slot, tid) => {
+                let side = if tid == 2 { 2 } else { 1 };
+                let idx = slot.max(0) as usize;
+                let _ = battle.scoreboard_ctrl.model.select(side, idx);
+                battle.scoreboard_ctrl.act(
+                    ScoreboardAction::Details,
+                    &mut battle.scoreboard_port,
+                    battle.height,
+                );
+            }
+            BattleUiAction::ScoreTeamScrolled(_tid, dir) => {
+                if battle.scoreboard_ctrl.model.scroll(dir as isize) {
+                    battle
+                        .scoreboard_ctrl
+                        .sounds
+                        .push("shell_select_change");
+                }
+            }
+            BattleUiAction::ScoreLeftFootClicked => {
+                let done = battle.scoreboard_ctrl.model.state == BoardState::End
+                    && battle.scoreboard_ctrl.model.page == BoardPage::Table;
+                let act = if done {
+                    ScoreboardAction::Done
+                } else {
+                    ScoreboardAction::Back
+                };
+                battle
+                    .scoreboard_ctrl
+                    .act(act, &mut battle.scoreboard_port, battle.height);
+            }
+            BattleUiAction::ScoreMidFootClicked => {
+                battle.scoreboard_ctrl.act(
+                    ScoreboardAction::Details,
+                    &mut battle.scoreboard_port,
+                    battle.height,
+                );
+            }
+            BattleUiAction::ScoreRightFootClicked => {
+                battle.scoreboard_ctrl.act(
+                    ScoreboardAction::Awards,
+                    &mut battle.scoreboard_port,
+                    battle.height,
+                );
+            }
+            BattleUiAction::PauseRowHovered(idx) => {
+                if battle.pause_menu.focused_row != idx || battle.pause_menu.back_focused {
+                    battle.pause_menu.focused_row = idx;
+                    battle.pause_menu.back_focused = false;
+                    battle.pause_menu.sounds.push("shell_select_change");
+                }
+            }
+            BattleUiAction::PauseRowActivated(idx) => {
+                battle.pause_menu.focused_row = idx;
+                battle.pause_menu.back_focused = false;
+                if let Some(replicas) = &battle.scene.online {
+                    let surface = HudBatchSurface {
+                        height: battle.height,
+                        aspect: battle.aspect,
+                        batch: &mut battle.scene.bridge.hud_model.batch,
+                        fonts: &battle.scene.bridge.hud_model.fonts,
+                        assets: &battle.scene.bridge.hud_model.assets,
+                        textures: Some(&replicas.hud.names),
+                        strings: Some(&replicas.hud.strings),
+                    };
+                    battle.pause_menu.activate_main_row(
+                        idx,
+                        &surface,
+                        &settings.player.pause_kv,
+                    );
+                }
+            }
+            BattleUiAction::PauseOptionHovered(idx) => {
+                if let Some(PauseScreenState::Options { focused_row }) =
+                    battle.pause_menu.stack.last_mut()
+                {
+                    if *focused_row != idx || battle.pause_menu.back_focused {
+                        *focused_row = idx;
+                        battle.pause_menu.back_focused = false;
+                        battle.pause_menu.sounds.push("shell_select_change");
+                    }
+                }
+            }
+            BattleUiAction::PauseOptionActivated(idx) => {
+                if let Some(PauseScreenState::Options { focused_row }) =
+                    battle.pause_menu.stack.last_mut()
+                {
+                    *focused_row = idx;
+                    battle.pause_menu.back_focused = false;
+                    battle.pause_menu.sounds.push("shell_menu_enter");
+                    // The client opens the chosen page over the paused battle.
+                    battle.pause_menu.options_request = Some(idx);
+                }
+            }
+            BattleUiAction::PausePlayerSelected(idx) => {
+                if let Some(PauseScreenState::PlayerList { selected, .. }) =
+                    battle.pause_menu.stack.last_mut()
+                {
+                    if *selected != idx {
+                        *selected = idx;
+                        battle.pause_menu.sounds.push("shell_select_change");
+                    }
+                }
+            }
+            BattleUiAction::PauseBackHovered => {
+                if !battle.pause_menu.back_focused {
+                    battle.pause_menu.back_focused = true;
+                    battle.pause_menu.sounds.push("shell_select_change");
+                }
+            }
+            BattleUiAction::PauseBackActivated => {
+                if battle.pause_menu.stack.len() > 1 {
+                    battle.pause_menu.stack.pop();
+                    battle.pause_menu.back_focused = false;
+                    battle.pause_menu.sounds.push("shell_menu_exit");
+                } else {
+                    battle.pause_menu.sounds.push("shell_menu_exit");
+                    battle.pause_menu.close(true);
+                }
+            }
+            BattleUiAction::PauseConfirmHovered(idx) => {
+                if let Some(PauseScreenState::Confirm { focused_button, .. }) =
+                    battle.pause_menu.stack.last_mut()
+                {
+                    if *focused_button != idx {
+                        *focused_button = idx;
+                        battle.pause_menu.sounds.push("shell_select_change");
+                    }
+                }
+            }
+            BattleUiAction::PauseConfirmAccepted => {
+                battle
+                    .pause_menu
+                    .answer_confirm(true, &settings.player.pause_kv);
+            }
+            BattleUiAction::PauseConfirmCancelled => {
+                battle
+                    .pause_menu
+                    .answer_confirm(false, &settings.player.pause_kv);
+            }
+            BattleUiAction::PauseThemeChanged(idx) => {
+                battle.pause_page.set_theme(idx);
+                battle.pause_page.save(settings);
+            }
+        }
+    }
+}
+
+pub(super) fn sync_spawn_hotspots(battle: &mut BattleController) {
+    let layout = battle.page_battle.layout;
+    let w = layout.width;
+    let h = layout.height;
+    let ih = battle.height;
+    let model = &battle.spawn_ctrl.model;
+    let port = &battle.spawn_port;
+
+    let Some(regions) = &mut battle.spawn_ctrl.view.theme_hotspots else {
+        return;
+    };
+    regions.clear();
+
+    if model.can_switch_teams(port) {
+        for (i, r) in layout.teams.iter().copied().enumerate() {
+            if (i + 1) as u8 != model.team {
+                let mut hit = r;
+                let emblem = (h * 0.074).clamp(46., 80.) + w * 0.007;
+                if i == 0 {
+                    hit[0] -= emblem;
+                } else {
+                    hit[2] += emblem;
+                }
+                regions.push((layout.interface(hit, ih), SpawnHitTarget::Team));
+            }
+        }
+        let size = (h * 0.046).clamp(32., 46.);
+        let center = [w * 0.5, (layout.teams[0][1] + layout.teams[0][3]) * 0.5];
+        let swap = [
+            center[0] - size * 0.5,
+            center[1] - size * 0.5,
+            center[0] + size * 0.5,
+            center[1] + size * 0.5,
+        ];
+        regions.push((layout.interface(swap, ih), SpawnHitTarget::Team));
+    }
+
+    let roster = model.roster(port);
+    for i in 0..roster.len() {
+        let picked = i == model.class_index;
+        let r = layout.class_rect(i, picked);
+        regions.push((layout.interface(r, ih), SpawnHitTarget::Class(i)));
+    }
+
+    regions.push((layout.interface(layout.spawn, ih), SpawnHitTarget::Spawn));
+    battle.page_battle.post_regions(
+        model,
+        port,
+        battle.spawn_ctrl.view.map_proj,
+        ih,
+        regions,
+    );
+}
+
+pub(super) fn sync_scoreboard_hotspots(battle: &mut BattleController) {
+    let w = battle.page_size[0].max(1) as f64;
+    let h = battle.page_size[1].max(1) as f64;
+    let ih = battle.height;
+    let shown = ((h * 0.90 - (h * 0.122 + 51. + h * 0.006 + h * 0.047 + (h * 0.038).clamp(28., 40.) + 6.))
+        / ((h * 0.034).clamp(26., 38.) + 2.))
+        .floor()
+        .max(1.) as usize;
+    battle.scoreboard_ctrl.model.shown = shown;
+
+    let Some(regions) = &mut battle.scoreboard_ctrl.view.theme_hotspots else {
+        return;
+    };
+    regions.clear();
+
+    let to_if = |r: [f64; 4]| -> [f64; 4] {
+        [
+            r[0] * 1024. / w,
+            r[1] * ih / h,
+            r[2] * 1024. / w,
+            r[3] * ih / h,
+        ]
+    };
+
+    let edge = w * 0.03;
+    let tab_y = h * 0.122;
+    let model = &battle.scoreboard_ctrl.model;
+
+    let mut tx = edge;
+    for (page, label) in [
+        (BoardPage::Table, "TABLE"),
+        (BoardPage::Details, "DETAILS"),
+        (BoardPage::Awards, "AWARDS"),
+    ] {
+        if page == BoardPage::Awards && model.state != BoardState::End {
+            continue;
+        }
+        let tw = label.len() as f64 * 10. + 54.;
+        let r = [tx, tab_y, tx + tw, tab_y + 42.];
+        tx += tw + 8.;
+        if page != model.page {
+            regions.push((
+                to_if(r),
+                match page {
+                    BoardPage::Table => ScoreboardHitTarget::Back,
+                    BoardPage::Details => ScoreboardHitTarget::Details,
+                    BoardPage::Awards => ScoreboardHitTarget::Awards,
+                },
+            ));
+        }
+    }
+
+    if model.page == BoardPage::Table {
+        let gap = w * 0.016;
+        let pw = (w - 2. * edge - gap) * 0.5;
+        let body_y = tab_y + 51. + h * 0.006;
+        let panel_y = body_y + h * 0.047;
+        let col_h = (h * 0.038).clamp(28., 40.);
+        let row_h = (h * 0.034).clamp(26., 38.);
+        let pitch = row_h + 2.;
+        let list_top = panel_y + col_h + 2.;
+        let show_ping = battle.scoreboard_port.network() && model.state == BoardState::Peek;
+        let num_w = pw * if show_ping { 0.115 } else { 0.14 };
+        let cp_w = pw * if show_ping { 0.15 } else { 0.17 };
+        let ping_w = if show_ping { pw * 0.15 } else { 0. };
+        let name_w = pw - ping_w - num_w * 2. - cp_w - 22.;
+        let kills_x = 12. + name_w + ping_w;
+        let deaths_x = kills_x + num_w;
+        let cp_x = deaths_x + num_w;
+
+        for side in [1usize, 2usize] {
+            let x = if side == 1 { edge } else { edge + pw + gap };
+            for (mode, cx, cw) in [
+                (SortMode::Kills, x + kills_x, num_w),
+                (SortMode::Deaths, x + deaths_x, num_w),
+                (SortMode::Points, x + cp_x, cp_w),
+            ] {
+                regions.push((
+                    to_if([cx, panel_y, cx + cw, panel_y + col_h]),
+                    ScoreboardHitTarget::Sort { mode, side },
+                ));
+            }
+            for (i, _) in model.lists[side - 1]
+                .iter()
+                .enumerate()
+                .skip(model.first)
+                .take(shown)
+            {
+                let y = list_top + (i - model.first) as f64 * pitch;
+                let r = [x + 4., y, x + pw - 4., y + row_h];
+                regions.push((to_if(r), ScoreboardHitTarget::Row { side, index: i }));
+            }
+        }
+    }
+
+    let bh = (h * 0.05).clamp(34., 48.);
+    let bottom = h * 0.97;
+    let done = model.state == BoardState::End && model.page == BoardPage::Table;
+    regions.push((
+        to_if([edge, bottom - bh, edge + 140., bottom]),
+        if done {
+            ScoreboardHitTarget::Done
+        } else {
+            ScoreboardHitTarget::Back
+        },
+    ));
+    if model.page == BoardPage::Table {
+        regions.push((
+            to_if([w * 0.5 - 70., bottom - bh, w * 0.5 + 70., bottom]),
+            ScoreboardHitTarget::Details,
+        ));
+        if model.state == BoardState::End {
+            regions.push((
+                to_if([w - edge - 140., bottom - bh, w - edge, bottom]),
+                ScoreboardHitTarget::Awards,
+            ));
+        }
+    }
+}
+
+pub(super) fn sync_pause_hotspots(battle: &mut BattleController) {
+    let w = battle.page_size[0].max(1) as f64;
+    let h = battle.page_size[1].max(1) as f64;
+    let ih = battle.height;
+    let hotspot = |r: [f64; 4], target: PauseHitTarget| PauseHotspot {
+        target,
+        corners: [
+            [r[0] * 1024. / w, r[1] * ih / h],
+            [r[0] * 1024. / w, r[3] * ih / h],
+            [r[2] * 1024. / w, r[3] * ih / h],
+            [r[2] * 1024. / w, r[1] * ih / h],
+        ],
+    };
+
+    let mut hits = Vec::with_capacity(16);
+    let bw = (w * 0.30).min(400.) - 16.;
+    let bh = (h * 0.056).clamp(38., 56.);
+    let gap = (h * 0.011).clamp(8., 14.);
+    let heading_h = (h * 0.046).clamp(26., 50.);
+    let pad_top = h * 0.07;
+    let pad_bottom = h * 0.06 + (h * 0.046).clamp(34., 46.);
+    let avail_h = (h - pad_top - pad_bottom).max(0.);
+    let head_gap = h * 0.05;
+    let body_y = pad_top + heading_h + h * 0.026;
+    let confirm = matches!(battle.pause_menu.top(), Some(PauseScreenState::Confirm { .. }));
+
+    if matches!(
+        battle.pause_menu.top(),
+        Some(PauseScreenState::Main) | None
+    ) {
+        let n = if let Some(replicas) = &battle.scene.online {
+            let surface = HudBatchSurface {
+                height: battle.height,
+                aspect: battle.aspect,
+                batch: &mut battle.scene.bridge.hud_model.batch,
+                fonts: &battle.scene.bridge.hud_model.fonts,
+                assets: &battle.scene.bridge.hud_model.assets,
+                textures: Some(&replicas.hud.names),
+                strings: Some(&replicas.hud.strings),
+            };
+            battle.pause_menu.visible_rows(&surface).len()
+        } else {
+            4 + usize::from(!matches!(
+                battle.pause_menu.restart_mode,
+                bfe_battle_ui::pause::PauseRestartMode::Hidden
+            )) + usize::from(battle.pause_menu.show_player_list)
+        };
+        let rows_h = (n as f64 * bh + n.saturating_sub(1) as f64 * gap + 8.).max(0.);
+        let heading_y = pad_top + (avail_h - (heading_h + head_gap + rows_h)) * 0.5;
+        let top = heading_y + heading_h + head_gap + 4.;
+        for i in 0..n {
+            let y = top + i as f64 * (bh + gap);
+            let r = [(w - bw) * 0.5, y, (w + bw) * 0.5, y + bh];
+            hits.push(hotspot(r, PauseHitTarget::MainRow(i)));
+        }
+    } else if matches!(
+        battle.pause_menu.top(),
+        Some(PauseScreenState::Options { .. })
+    ) {
+        let n = 5usize;
+        let rows_h = n as f64 * bh + (n - 1) as f64 * gap + 8.;
+        let heading_y = pad_top + (avail_h - (heading_h + head_gap + rows_h)) * 0.5;
+        let top = heading_y + heading_h + head_gap + 4.;
+        for i in 0..n {
+            let y = top + i as f64 * (bh + gap);
+            let r = [(w - bw) * 0.5, y, (w + bw) * 0.5, y + bh];
+            hits.push(hotspot(r, PauseHitTarget::OptionRow(i)));
+        }
+    } else if let Some(PauseScreenState::PlayerList { first, .. }) = battle.pause_menu.top() {
+        let first = *first;
+        for (i, _) in battle
+            .pause_menu
+            .players
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(12)
+        {
+            let y = body_y + (i - first) as f64 * 32.;
+            let r = [w * 0.03, y, w * 0.97, y + 30.];
+            hits.push(hotspot(r, PauseHitTarget::PlayerRow(i)));
+        }
+    } else if matches!(
+        battle.pause_menu.top(),
+        Some(PauseScreenState::Confirm { .. })
+    ) {
+        for i in 0..2 {
+            let button_w = (w * 0.11).clamp(120., 200.);
+            let button_h = (h * 0.046).clamp(34., 46.);
+            let x = w * 0.5 + (i as f64 - 0.5) * (button_w + w * 0.012);
+            let by = h * 0.5 + 24.;
+            let r = [x - button_w * 0.5, by, x + button_w * 0.5, by + button_h];
+            hits.push(hotspot(r, PauseHitTarget::ConfirmButton(i)));
+        }
+    }
+
+    if !confirm {
+        let edge = (w * 0.03).clamp(20., 56.);
+        let r = [edge, h * 0.923, edge + 140., h * 0.97];
+        hits.push(hotspot(r, PauseHitTarget::BackButton));
+    }
+    battle.pause_menu.set_theme_hotspots(&mut hits);
+}
+
+/// The picked post's caption: its display name; without one, a 2004 post
+/// shows its own name and a post the mission leaves unnamed shows none.
+fn post_caption(post: &bfe_battle_ui::spawn::SpawnPostEntry, unnamed: bool) -> String {
+    if !post.display_name.trim().is_empty() {
+        post.display_name.to_uppercase()
+    } else if unnamed {
+        String::new()
+    } else {
+        post.name.to_uppercase()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_post_left_unnamed_shows_no_label_of_its_own() {
+        let post = |name: &str, display: &str| bfe_battle_ui::spawn::SpawnPostEntry { name: name.into(), display_name: display.into(), ..Default::default() };
+        assert_eq!(post_caption(&post("hill_cp4", ""), true), "", "an unnamed post never shows its mission label");
+        assert_eq!(post_caption(&post("hill_cp4", " "), true), "");
+        assert_eq!(post_caption(&post("hill_cp4", "Orchard"), true), "ORCHARD");
+        assert_eq!(post_caption(&post("hill_cp4", ""), false), "HILL_CP4", "a 2004 post keeps its own name");
+    }
+}

@@ -1,0 +1,44 @@
+//! Snapshot capture, baseline ownership and byte encoding. The semantic
+//! capture boundary also serves native hosts while tick ownership moves.
+pub mod codec;
+pub mod owner;
+pub mod buffered;
+pub(crate) mod module;
+pub mod records;
+pub mod recording;
+pub mod bounds;
+pub use bfe_presentation::network::position::PositionBounds;
+pub mod ring;
+pub mod presentation;
+pub mod host;
+pub mod stagger;
+pub mod json;
+pub mod cosmetics;
+pub mod semantic;
+pub mod edges;
+pub mod input;
+pub mod revisions;
+pub mod checkpoint;
+pub mod mission;
+pub mod space;
+pub use module::Runtime;
+pub mod registry;
+pub mod shots;
+pub mod combat;
+pub(crate) mod census;
+pub mod store_capture;
+pub mod store_world;
+pub mod melee;
+pub mod thrown;
+pub mod store_summaries;
+pub mod store_own;
+pub mod retained;
+pub mod own_ring;
+pub mod delivery;
+pub mod journal;
+pub mod store_projectiles;
+pub mod publisher;
+pub(crate) mod publish_module;
+pub(crate) mod store_source;
+#[cfg(test)]
+mod position_tests;

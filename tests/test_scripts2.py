@@ -1,0 +1,693 @@
+"""The fixtures/mission-scripts sources use Lua 5.0.3 with 32-bit floats and sizes.
+Rebuild each fixture in that directory with `luac -s -o name.luac name.lua`.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "tools"))
+from test_addon_import import chunk, ucfb
+from zero_family import read_mission_manifest
+from zero_scripts2 import script_chain, script_index
+
+
+def body(name):
+    return (HERE / "fixtures" / "mission-scripts" / (name + ".luac")).read_bytes()
+
+
+def script(name, data):
+    return chunk(b"scr_", chunk(b"NAME", name.encode() + b"\0") + chunk(b"BODY", data))
+
+
+def archive():
+    woven = script("Weft", body("weft"))
+    package = chunk(b"lvl_", bytes(8) + ucfb(woven, script("Bobbin", body("bobbin"))))
+    return ucfb(script("loomc_spin", body("loom")), package, script("WEFT", body("loom")),
+                script("Spare", body("bobbin")))
+
+
+def recording():
+    calls = ["WeFt", "Bobbin", "AbsentThread", "WEFT", "Bobbin", "Spare"]
+    return {"script": "loomc_spin", "calls": [{"name": "ScriptCB_DoFile", "args": [n]} for n in calls],
+            "loaded_scripts": ["loomc_spin", "Weft", "Bobbin", "Weft", "Bobbin", "Spare"]}
+
+
+def write_effect_pack(directory, map_id="loom", mission="loomc_spin"):
+    from zero_fx2 import PACK_VERSION
+    pack = directory / "maps" / map_id / "effects" / mission / "effects.json"
+    pack.parent.mkdir(parents=True, exist_ok=True)
+    tables = {k: {} for k in ("effects", "models", "textures", "bindings", "mounts", "links", "rounds", "beams")}
+    pack.write_text(json.dumps({"version": PACK_VERSION, **tables, "hdr": None, "bloomFromLevel": True, "attachRepeat": True}))
+    return True
+
+
+def empty_map_art(directory):
+    from zero_class_art2 import write_map_art
+    write_map_art(directory / "hud", {}, {}, directory)
+def interface_files(lvl_pc, out):
+    """In place of the loading screen and battle interface the invented installs have no archives for."""
+    from prepare import Ran
+    for rel, text in (("common/shell/load2.json", "{}"),
+                      ("common/hud/presentation.json", '{"languageTables": 3, "equipmentArt": 2}')):
+        (Path(out) / rel).parent.mkdir(parents=True, exist_ok=True)
+        (Path(out) / rel).write_text(text)
+    return Ran(True, [])
+
+
+def first_person_files(out):
+    root = out / "firstperson"
+    root.mkdir()
+    (root / "manifest.json").write_text(json.dumps({"version": 2, "animsData": "anims.bin", "rigs": {}, "textures": {}}))
+    (root / "anims.bin").write_bytes(b"reed")
+    return True
+
+
+def put_file(root, rel, data):
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+class PreparationStepTests(unittest.TestCase):
+    def test_each_step_is_sized_by_the_game_files_it_reads(self):
+        from zero_mission2 import step_sizes
+        with tempfile.TemporaryDirectory() as directory:
+            game = Path(directory)
+            for rel, size in (("loo/loom2.lvl", 700), ("Side/Reed.lvl", 30), ("sound/loo.lvl", 90),
+                              ("core.lvl", 5), ("common.lvl", 6), ("ingame.lvl", 7), ("load/load.lvl", 8),
+                              ("load/loo.lvl", 9), ("load/notes.txt", 100)):
+                put_file(game, rel, bytes(size))
+            calls = [{"name": "ReadDataFile", "args": [path, *names]} for path, names in (
+                ("loo\\loom2.lvl", ["loom2_spin"]), ("side\\reed.lvl", ["reed_weaver"]),
+                ("sound\\loo.lvl;loom2cw", []), ("side\\absent.lvl", ["nobody"]))]
+            other = {"calls": [{"name": "ReadDataFile", "args": ["sound\\loo.lvl;loom2gcw"]}]}
+            sizes = step_sizes(game, {"loom2": [{"calls": calls}, other]})
+        self.assertEqual(sizes, {"map:loom2": 700, "effects:loom2": 700, "side:reed": 30, "side:absent": 0,
+                                 "common": 5 + 6 + 7 + 8 + 9, "audio:loom2cw": 45, "audio:loom2gcw": 45})
+
+    def test_a_missing_loading_screen_archive_fails_the_shared_step_with_its_reason(self):
+        from zero_mission2 import write_interface
+        with tempfile.TemporaryDirectory() as directory:
+            result = write_interface(Path(directory) / "no-install", Path(directory) / "out")
+        self.assertFalse(result)
+        self.assertIn("loading screen or the battle interface", result.tail[0])
+
+
+class ScriptChainTests(unittest.TestCase):
+    def test_order_case_shared_bytes_and_missing_request(self):
+        chain = script_chain("loom", recording(), script_index(archive()))
+        records = chain.record()["scripts"]
+        self.assertEqual([r["name"] for r in records],
+                         ["loomc_spin", "WeFt", "Bobbin", "AbsentThread", "WEFT", "Bobbin", "Spare"])
+        self.assertEqual(chain.manifest["chunks"], ["loomc_spin", "weft", "bobbin", "weft", "bobbin", "spare"])
+        self.assertEqual(chain.manifest["entry"], "loomc_spin")
+        self.assertEqual((chain.manifest["era"], chain.manifest["mode"]), ("cw", "spin"))
+        self.assertEqual(chain.path, "maps/loom/scripts/cw-spin.json")
+        self.assertIn("AbsentThread", records[3]["error"])
+        self.assertEqual([records[3][key] for key in ("file", "length", "sha256")], [None] * 3)
+        expected = {name: body(name) for name in ("loom", "weft", "bobbin")}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            chain.write(root)
+            self.assertEqual(json.loads((root / chain.path).read_bytes()), chain.manifest)
+            self.assertEqual(len(list((root / "scripts").iterdir())), 3)
+            for index, fixture in ((0, "loom"), (1, "weft"), (2, "bobbin"), (4, "weft"), (5, "bobbin"), (6, "bobbin")):
+                row, data = records[index], expected[fixture]
+                digest = hashlib.sha256(data).hexdigest()
+                self.assertEqual((row["archive"], row["length"], row["sha256"]), ("mission.lvl", len(data), digest))
+                self.assertEqual(row["file"], f"scripts/{digest}.luac")
+                self.assertEqual((root / row["file"]).read_bytes(), data)
+
+    def test_a_recorded_load_missing_from_the_archive_remains_in_the_record(self):
+        chain = script_chain("loom", {"script": "loomc_spin", "loaded_scripts": ["loomc_spin", "Weft"],
+                                      "calls": []}, {})
+        self.assertEqual(chain.manifest["chunks"], [])
+        self.assertEqual([r["name"] for r in chain.record()["scripts"]], ["loomc_spin", "Weft"])
+        self.assertTrue(all("error" in row for row in chain.record()["scripts"]))
+        with self.assertRaisesRegex(ValueError, "absent from the ordered requests.*bobbin"):
+            script_chain("loom", {**recording(), "loaded_scripts": ["loomc_spin", "bobbin", "bobbin", "bobbin"]},
+                         script_index(archive()))
+
+    def test_the_menus_list_every_mission_with_whether_it_is_prepared_and_plays(self):
+        from zero_mission2 import write_menu_missions
+        listed = [{"map": m, "era": "cw", "mode": "spin", "script": f"{m}c_spin", "online": m != "reed"}
+                  for m in ("loom", "reed", "spool", "warp")]
+        with tempfile.TemporaryDirectory() as directory:
+            write_menu_missions(directory, listed, lambda map_id: map_id != "spool")
+            catalog = json.loads((Path(directory) / "missions.json").read_bytes())
+        self.assertEqual(catalog["version"], 2)
+        self.assertEqual([(r["id"], r["prepared"], r["plays"], r["online"]) for r in catalog["missions"]],
+                         [("swbf2/loom:cw:spin", True, True, True), ("swbf2/reed:cw:spin", True, True, False),
+                          ("swbf2/spool:cw:spin", False, False, True), ("swbf2/warp:cw:spin", True, True, True)])
+
+    def test_several_missions_of_a_map_unite_their_layers_units_and_banks(self):
+        from zero_mission2 import merged_assets, mission_assets
+        def mission(*calls):
+            return {"calls": [{"name": "ReadDataFile", "args": list(args)} for args in calls]}
+        one = mission(["sound\\fab.lvl", "fab_a"], ["LOO\\loom1.lvl", "loom1_spin"], ["SIDE\\abc.lvl", "abc_one", "abc_two"])
+        two = mission(["loo\\loom1.lvl", "loom1_weave", "loom1_spin"], ["side\\abc.lvl", "abc_two", "abc_three"],
+                      ["SIDE\\xyz.lvl", "xyz_one"], ["sound\\fab.lvl", "fab_b"])
+        self.assertEqual(merged_assets([one], "loom1"), mission_assets(one, "loom1"))
+        self.assertEqual(merged_assets([one, two], "loom1"), {
+            "layers": ["loom1_spin", "loom1_weave"], "sound": ["fab_a", "fab_b"], "sky": None,
+            "sides": {"abc": ["abc_one", "abc_two", "abc_three"], "xyz": ["xyz_one"]}})
+
+    def test_a_mission_list_names_every_listed_mode_of_every_era(self):
+        from zero_mission2 import list_missions, prepared_missions
+        tables = {
+            "gMapModes": [{"key": "mode_spin", "subst": "spin", "showstr": "mode.spin"},
+                          {"key": "mode_weave", "subst": "wv", "showstr": "mode.weave", "descstr": "mode.weave.about"},
+                          {"key": 7, "subst": "bad"}],
+            "gMapEras": [{"key": "era_c", "subst": "c", "showstr": "era.one"}, {"key": "era_g", "subst": "g"},
+                         {"key": "era_x", "subst": "x"}],
+            "sp_missionselect_listbox_contents": [
+                {"mapluafile": "loom%s_%s", "era_c": 1, "era_g": 1, "mode_spin_c": 1, "mode_weave_g": 1, "mode_weave_x": 1},
+                {"mapluafile": "SPOOL%s_%s", "era_g": 1, "mode_spin_g": 1, "mode_spin_c": 1},
+                {"mapluafile": "nopattern", "era_c": 1, "mode_spin_c": 1}, "not a table"],
+            "mp_missionselect_listbox_contents": [{"mapluafile": "loom%s_%s", "mode_weave_g": 1}],
+        }
+        rows = list_missions(tables)
+        self.assertEqual([(r["map"], r["era"], r["mode"], r["script"], r["online"]) for r in rows],
+                         [("loom", "cw", "spin", "loomc_spin", False), ("loom", "gcw", "wv", "loomg_wv", True),
+                          ("spool", "gcw", "spin", "spoolg_spin", False)])
+        self.assertEqual((rows[0]["modeName"], rows[0]["eraName"], rows[1]["modeDescription"], rows[2]["eraName"]),
+                         ("mode.spin", "era.one", "mode.weave.about", None))
+        with mock.patch("zero_mission2.OPENING_MISSIONS", {"spool": "spoolg_spin"}):
+            self.assertEqual(prepared_missions(rows), {"spool": ["spoolg_spin"], "loom": ["loomc_spin", "loomg_wv"]})
+
+    def test_preparation_resumes_and_repairs_changed_bodies_and_records(self):
+        from zero_mission2 import PREPARED_VERSION, prepare_opening
+        from zero_vehicle2 import write_pack
+        with tempfile.TemporaryDirectory() as directory:
+            game = Path(directory)
+            root = game / "content"
+            source = game / "mission.lvl"
+            source.write_bytes(archive())
+            world = root / "maps/loom/map.json"
+            ran = []
+
+            def extract(tool, *args, env=None):
+                if tool == "enhance_audio.py" and args[0] == "--plan-streams":
+                    return True  # the shared streams' treatments, planned once: not a step
+                if tool == "enhance_audio.py":
+                    ran.append(("audio", args[0]))
+                    enhanced = root / "audio" / "enhanced" / args[0]
+                    enhanced.mkdir(parents=True, exist_ok=True)
+                    (enhanced / "manifest.json").write_text("{}")
+                    return True
+                out = Path(env["BFE_CONTENT_DIR"])
+                if tool == "zero_fp2.py":
+                    return first_person_files(out)
+                if tool == "zero_fx2.py":
+                    self.assertNotEqual(out, root)
+                    return write_effect_pack(out)
+                map_file = out / "maps/loom/map.json"
+                stage = args[args.index("--only") + 1]
+                ran.append(stage)
+                if stage == "map":
+                    chain = script_chain("loom", recording(), script_index(source.read_bytes()))
+                    chain.write(out)
+                    (map_file.parent / "geom.bin").write_bytes(b"triangles")
+                    (out / "audio").mkdir(exist_ok=True)
+                    (out / "audio/index.json").write_text('{"maps": {"loom": "fabric"}, "missions": {"loomc_spin": "fabric"}}')
+                    bank = out / "audio/fabric"
+                    bank.mkdir(exist_ok=True)
+                    (bank / "sound.json").write_text('{"streams": [], "samples": {}}')
+                    (bank / "bank.bin").touch()
+                    vehicle_files = write_pack(map_file.parent, {"classes": {}, "models": {}})
+                    empty_map_art(map_file.parent)
+                    map_file.write_text(json.dumps({"missions": {"loomc_spin": chain.record()}, **vehicle_files,
+                                                 "barriers": [], "hints": [], "layers": {"reed": {"barriers": [], "hints": []}}}))
+                elif stage == "common":
+                    (out / "common").mkdir(parents=True, exist_ok=True)
+                    (out / "common/common.json").write_text("{}")
+                return True
+
+            with (mock.patch("zero_mission2.GAME", game), mock.patch("zero_paths.PUBLIC", root),
+                  mock.patch("zero_mission2.OPENING_MISSIONS", {"loom": "loomc_spin"}),
+                  mock.patch("zero_mission2.listed_missions", return_value=[]),
+                  mock.patch("zero_mission2.opening_manifest", return_value=recording()) as recorder,
+                  mock.patch("prepare.run_tool", side_effect=extract),
+                  mock.patch("prepare.SoundStage._hand_over",
+                             lambda stage, sublevel, session: (extract("enhance_audio.py", sublevel), None)),
+                  mock.patch("zero_mission2.write_interface", side_effect=interface_files), mock.patch("prepare.maintain_sound"),
+                  mock.patch("prepare.emit")):
+                def run(**options):
+                    ran.clear()
+                    args = {"jobs": 1, "core_only": False, "no_enhanced_sound": False, **options}
+                    self.assertEqual(prepare_opening(SimpleNamespace(**args)), 0)
+                    return list(ran)
+
+                self.assertEqual(run(), ["map", "common"])
+                receipt = root / ".prepare-swbf2.json"
+                data = json.loads(receipt.read_bytes())
+                self.assertEqual([data[k] for k in ("family", "swbf2Version", "complete", "failed", "skipped", "addOns")],
+                                 ["swbf2", PREPARED_VERSION, True, [], [], []])
+                old = root / ".prepare.json"
+                self.assertFalse(old.exists())
+                # The early tools used the released name and omitted skipped.
+                # A current released receipt with added 2005 fields is foreign.
+                data.pop("skipped")
+                data["swbf2Version"] = 3
+                old.write_text(json.dumps(data))
+                receipt.unlink()
+                self.assertEqual(run(), ["map", "common"])
+                self.assertFalse(old.exists())
+                self.assertEqual(run(), [])
+                with (mock.patch("prepare.has_modules", return_value=True), mock.patch("prepare.ffmpeg_ok", return_value=True)):
+                    recorder.return_value["calls"].append({"name": "ReadDataFile", "args": ["sound/loom.lvl;fabric"]})
+                    self.assertEqual(run(no_enhanced_sound=True), ["map", "common"])
+                    self.assertEqual(json.loads(receipt.read_bytes())["extras"], {"enhancedSound": False, "soundSteps": 1})
+                    self.assertEqual(run(core_only=True), [])
+                    self.assertFalse(json.loads(receipt.read_bytes())["complete"])
+                    self.assertEqual(run(), [("audio", "fabric")])
+                    self.assertEqual(json.loads(receipt.read_bytes())["extras"], {"enhancedSound": True, "soundSteps": 0})
+                    self.assertEqual(run(), [])
+                    for version in (6, 7):
+                        saved = json.loads(receipt.read_bytes())
+                        saved["swbf2Version"] = version
+                        receipt.write_text(json.dumps(saved))
+                        self.assertEqual(run(), ["map"])
+                        self.assertEqual(run(), [])
+                    saved = json.loads(world.read_bytes())
+                    del saved["layers"]["reed"]["hints"]
+                    world.write_text(json.dumps(saved))
+                    self.assertEqual(run(), ["map"])
+                    (root / "audio/enhanced/fabric/manifest.json").unlink()
+                    self.assertEqual(run(), [("audio", "fabric")])
+                    recorder.return_value["calls"].pop()
+                    self.assertEqual(run(), ["map", "common"])
+                entry = json.loads(world.read_bytes())["missions"]["loomc_spin"]
+                path = root / entry["scripts"][0]["file"]
+                path.write_bytes(bytes(path.stat().st_size))
+                self.assertEqual(run(), ["map"])
+                self.assertEqual(path.read_bytes(), body("loom"))
+                (root / entry["scriptManifest"]).unlink()
+                self.assertEqual(run(), ["map"])
+                world.write_text("{}")
+                self.assertEqual(run(), ["map"])
+                source.write_bytes(ucfb(script("loomc_spin", body("weft")), archive()))
+                self.assertEqual(run(), ["map"])
+                self.assertNotEqual(json.loads(world.read_bytes())["missions"]["loomc_spin"]["scripts"][0], entry["scripts"][0])
+                self.assertEqual(run(), [])
+                recorder.side_effect = RuntimeError("loomc_spin could not load LooseEnd")
+                self.assertEqual(prepare_opening(SimpleNamespace(jobs=1)), 1)
+                state = json.loads((root / ".prepare-swbf2.json").read_bytes())
+                self.assertFalse(state["complete"])
+                self.assertEqual(state["failures"], [{"id": "map:loom", "error": str(recorder.side_effect)}])
+                old.write_text('{"version":2}')
+                self.assertEqual(prepare_opening(SimpleNamespace(jobs=1)), 1)
+                self.assertEqual(old.read_text(), '{"version":2}')
+
+    def test_the_receipt_lists_what_each_step_wrote_and_a_resume_rebuilds_what_is_missing(self):
+        from zero_mission2 import PREPARED_VERSION, prepare_opening
+        from zero_vehicle2 import write_pack
+        with tempfile.TemporaryDirectory() as directory:
+            game = Path(directory)
+            root = game / "content"
+            source = game / "mission.lvl"
+            source.write_bytes(archive())
+            world = root / "maps/loom/map.json"
+            ran = []
+            writes_record = [True]
+
+            def put(out, rel, data):
+                path = out / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+
+            def extract(tool, *args, env=None):
+                if tool == "enhance_audio.py" and args[0] == "--plan-streams":
+                    return True  # the shared streams' treatments, planned once: not a step
+                if tool == "enhance_audio.py":
+                    ran.append(("audio", args[0]))
+                    put(root, f"audio/enhanced/{args[0]}/manifest.json", b"{}")
+                    return True
+                out = Path(env["BFE_CONTENT_DIR"])
+                if tool == "zero_fp2.py":
+                    return first_person_files(out)
+                if tool == "zero_fx2.py":
+                    self.assertNotEqual(out, root)
+                    return write_effect_pack(out)
+                map_file = out / "maps/loom/map.json"
+                stage = args[args.index("--only") + 1]
+                ran.append(stage)
+                if stage == "map":
+                    chain = script_chain("loom", recording(), script_index(source.read_bytes()))
+                    chain.write(out)
+                    vehicle_files = write_pack(map_file.parent, {"classes": {}, "models": {}})
+                    empty_map_art(map_file.parent)
+                    put(out, "maps/loom/geom.bin", b"invented ground")
+                    put(out, "maps/loom/anim_banks.bin", b"")
+                    put(out, "audio/index.json", b'{"maps": {"loom": "fabric"}, "missions": {"loomc_spin": "fabric"}}')
+                    put(out, "audio/fabric/sound.json", b'{"streams": ["weft"], "samples": {}}')
+                    put(out, "audio/fabric/bank.bin", b"")
+                    put(out, "audio/streams/weft.json", b'{"segments":{"reed":[0,4,2,8000]}}')
+                    put(out, "audio/streams/weft.bin", b"reed")
+                    if writes_record[0]:
+                        map_file.write_text(json.dumps({"missions": {"loomc_spin": chain.record()}, **vehicle_files,
+                                                     "barriers": [], "hints": [],
+                                                     "layers": {"reed": {"barriers": [], "hints": []}}}))
+                elif stage == "common":
+                    put(out, "common/common.json", b"{}")
+                    put(out, "common/anim_banks.json", b'{"banks":[]}')
+                return True
+
+            with (mock.patch("zero_mission2.GAME", game), mock.patch("zero_paths.PUBLIC", root),
+                  mock.patch("zero_mission2.OPENING_MISSIONS", {"loom": "loomc_spin"}),
+                  mock.patch("zero_mission2.listed_missions", return_value=[]),
+                  mock.patch("zero_mission2.opening_manifest", return_value=recording()) as recorder,
+                  mock.patch("prepare.run_tool", side_effect=extract),
+                  mock.patch("prepare.SoundStage._hand_over",
+                             lambda stage, sublevel, session: (extract("enhance_audio.py", sublevel), None)),
+                  mock.patch("zero_mission2.write_interface", side_effect=interface_files), mock.patch("prepare.maintain_sound"),
+                  mock.patch("prepare.emit"), mock.patch("prepare.has_modules", return_value=True),
+                  mock.patch("prepare.ffmpeg_ok", return_value=True)):
+                recorder.return_value["calls"].append({"name": "ReadDataFile", "args": ["sound/loom.lvl;fabric"]})
+
+                def run(expect=0, **options):
+                    ran.clear()
+                    args = {"jobs": 1, "core_only": False, "no_enhanced_sound": False, **options}
+                    self.assertEqual(prepare_opening(SimpleNamespace(**args)), expect)
+                    return list(ran)
+
+                receipt = root / ".prepare-swbf2.json"
+                self.assertEqual(run(), ["map", "common", ("audio", "fabric")])
+                data = json.loads(receipt.read_bytes())
+                self.assertEqual((data["swbf2Version"], data["complete"]), (PREPARED_VERSION, True))
+                self.assertEqual(data["plan"], ["effects:loom", "map:loom", "common", "audio:fabric"])
+                outputs = data["outputs"]
+                self.assertEqual(set(outputs), {"effects:loom", "map:loom", "common", "audio:fabric", "*"})
+                listed = {entry[0]: entry[1:] for files in outputs.values() for entry in files}
+                self.assertEqual(listed["maps/loom/anim_banks.bin"], [0])
+                self.assertEqual(listed["common/common.json"], [2])
+                self.assertEqual(listed["firstperson/anims.bin"], [4, hashlib.sha256(b"reed").hexdigest()])
+                self.assertIn("maps/loom/map.json", [entry[0] for entry in outputs["map:loom"]])
+                pack = root / "maps/loom/effects/loomc_spin/effects.json"
+                self.assertEqual(outputs["effects:loom"], [[pack.relative_to(root).as_posix(), pack.stat().st_size]])
+                pack.unlink()
+                self.assertEqual(run(), [])
+                self.assertTrue(pack.is_file())
+                self.assertEqual(json.loads(receipt.read_bytes())["outputs"], outputs)
+                self.assertEqual(outputs["audio:fabric"], [])
+                bodies = [entry for entry in outputs["*"] if entry[0].startswith("scripts/")]
+                self.assertTrue(bodies)
+                for rel, size, digest in bodies:
+                    self.assertEqual(hashlib.sha256((root / rel).read_bytes()).hexdigest(), digest)
+                    self.assertEqual(rel, f"scripts/{digest}.luac")
+                self.assertEqual([entry[0] for entry in outputs["*"] if not entry[0].startswith("scripts/")],
+                                 ["audio/fabric/bank.bin", "audio/fabric/sound.json", "audio/index.json",
+                                  "audio/streams/weft.bin", "audio/streams/weft.json"])
+                self.assertFalse(any(rel.startswith(("audio/enhanced/", ".")) for rel in listed))
+                self.assertEqual(run(), [])
+
+                # A cut stream cannot become the new size while a recovery is interrupted.
+                stream = root / "audio/streams/weft.bin"
+                stream.write_bytes(b"")
+                with mock.patch("prepare.run_tool", return_value=False):
+                    self.assertEqual(run(expect=1), [])
+                saved = json.loads(receipt.read_bytes())
+                self.assertFalse(saved["complete"])
+                self.assertIn(["audio/streams/weft.bin", 4], saved["previousOutputs"]["*"])
+                self.assertEqual(run(), ["map"])
+                self.assertEqual(stream.read_bytes(), b"reed")
+                self.assertNotIn("previousOutputs", json.loads(receipt.read_bytes()))
+
+                # A real file left out of a receipt must be regenerated and listed again.
+                # Receipt paths are data. Only names enumerated under the content root are opened.
+                outside = game / "keep.txt"
+                outside.write_bytes(b"outside")
+                for replacement in (None, ["../keep.txt", 7], [outside.as_posix(), 7],
+                                    ["C:/keep.txt", 7], ["maps/loom/geom.bin", True]):
+                    with self.subTest(replacement=replacement):
+                        saved = json.loads(receipt.read_bytes())
+                        files = saved["outputs"]["map:loom"]
+                        files.remove(["maps/loom/geom.bin", len(b"invented ground")])
+                        if replacement is not None:
+                            files.append(replacement)
+                        receipt.write_text(json.dumps(saved))
+                        self.assertEqual(run(), ["map"])
+                        saved = json.loads(receipt.read_bytes())
+                        self.assertEqual(saved["outputs"], outputs)
+                        self.assertEqual(outside.read_bytes(), b"outside")
+
+                # An unknown file inside a step survives, but cannot be certified by a rescan.
+                extra = root / "maps/loom/additional.bin"
+                extra.write_bytes(b"kept")
+                self.assertEqual(run(expect=1), ["map"])
+                saved = json.loads(receipt.read_bytes())
+                self.assertIn("additional.bin", saved["failures"][0]["error"])
+                self.assertFalse(saved["complete"])
+                self.assertEqual(extra.read_bytes(), b"kept")
+                extra.unlink()
+                self.assertEqual(run(), ["map"])
+                # A helper that forgets a required record cannot reuse the old copy.
+                saved = json.loads(receipt.read_bytes())
+                del saved["outputs"]["map:loom"]
+                receipt.write_text(json.dumps(saved))
+                writes_record[0] = False
+                self.assertEqual(run(expect=1), ["map"])
+                self.assertTrue(world.is_file())
+                self.assertFalse(json.loads(receipt.read_bytes())["complete"])
+                writes_record[0] = True
+                self.assertEqual(run(), ["map"])
+                for change in ("missing", "wrong"):
+                    saved = json.loads(receipt.read_bytes())
+                    row = next(r for r in saved["outputs"]["*"] if len(r) == 3)
+                    if change == "missing":
+                        row.pop()
+                    else:
+                        row[2] = "0" * 64
+                    receipt.write_text(json.dumps(saved))
+                    self.assertEqual(run(), ["map"])
+                    self.assertEqual(json.loads(receipt.read_bytes())["outputs"], outputs)
+
+                # A file only the inventory knows of, gone, cut short or emptied: its step runs again.
+                (root / "maps/loom/geom.bin").unlink()
+                self.assertEqual(run(), ["map"])
+                (root / "common/anim_banks.json").write_bytes(b"{")
+                self.assertEqual(run(), ["common"])
+                (root / "maps/loom/anim_banks.bin").write_bytes(b"x")
+                self.assertEqual(run(), ["map"])
+                # A shared file gone: the map steps run again.
+                (root / "audio/index.json").unlink()
+                self.assertEqual(run(), ["map"])
+                # An older interface refreshes only the shared preparation step.
+                presentation = root / "common/hud/presentation.json"
+                for older in ('{"languageTables": 1, "equipmentArt": 2}', '{"languageTables": 3, "equipmentArt": 1}'):
+                    presentation.write_text(older)  # Same length as the current inventory entry.
+                    self.assertEqual(run(), ["common"])
+                    self.assertEqual(json.loads(presentation.read_bytes()), {"languageTables": 3, "equipmentArt": 2})
+                # A receipt from before the inventory: every core step runs again, the Enhanced
+                # Sound is kept.
+                saved = json.loads(receipt.read_bytes())
+                del saved["outputs"], saved["plan"]
+                receipt.write_text(json.dumps(saved))
+                self.assertEqual(run(), ["map", "common"])
+                self.assertEqual(json.loads(receipt.read_bytes())["outputs"]["audio:fabric"], [])
+                self.assertEqual(run(), [])
+                # Left out by choice, the Enhanced Sound is not planned.
+                run(no_enhanced_sound=True)
+                self.assertEqual(json.loads(receipt.read_bytes())["plan"], ["effects:loom", "map:loom", "common"])
+                # A map step that writes no map.json has not finished.
+                world.unlink()
+                writes_record[0] = False
+                self.assertEqual(run(expect=1), ["map"])
+                data = json.loads(receipt.read_bytes())
+                self.assertFalse(data["complete"])
+                self.assertNotIn("map:loom", data["done"])
+                self.assertNotIn("map:loom", data["outputs"])
+                self.assertEqual(data["failures"][0]["error"], "It finished without writing nonempty required files for map:loom.")
+                writes_record[0] = True
+                self.assertEqual(run(), ["map"])
+                self.assertTrue(json.loads(receipt.read_bytes())["complete"])
+
+    @unittest.skipUnless(os.environ.get("BFE_SCRIPT_TOOL"), "requires the 2005 mission recorder")
+    def test_recorded_nested_repeated_and_protected_missing_includes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "mission.lvl"
+            source.write_bytes(archive())
+            manifest = read_mission_manifest(source, "loomc_spin")
+        index = script_index(archive())
+        self.assertEqual(script_chain("loom", manifest, index).manifest,
+                         script_chain("loom", recording(), index).manifest)
+
+
+class Stop(BaseException):
+    """The player closed the window: the preparation ends where it is."""
+
+
+class StopAndResumeTests(unittest.TestCase):
+    """Two invented maps, each with its own sound bank, both playing the same shared stream: a preparation
+    stopped part-way keeps every step that finished, and the resumed one ends with what one run leaves."""
+
+    MAPS = ("loom", "spool")
+
+    def manifest(self, map_id, script=None):
+        name = f"{map_id}c_spin"
+        calls = [{"name": "ScriptCB_DoFile", "args": [n]} for n in ("Weft", "Bobbin")]
+        calls.append({"name": "ReadDataFile", "args": [f"sound\\{map_id}.lvl;{map_id}cw"]})
+        return {"script": name, "calls": calls, "loaded_scripts": [name, "Weft", "Bobbin"]}
+
+    def prepare(self, game, root, *, stop=None):
+        """One preparation of the two maps into root: the steps' tools it ran, and the step events. stop
+        names where the window closes: ("extract", map) half-way through the map's extraction, ("install",
+        map) after the map's own products are installed and one of its shared files."""
+        from zero_mission2 import prepare_opening
+        from zero_vehicle2 import write_pack
+        import zero_outputs2
+        source = game / "mission.lvl"
+        ran, events = [], []
+        install_shared = zero_outputs2.publish_shared
+
+        def extract(tool, *args, env=None):
+            if tool == "enhance_audio.py" and args[0] == "--plan-streams":
+                return True  # the shared streams' treatments, planned once: not a step
+            if tool == "enhance_audio.py":
+                put_file(root, f"audio/enhanced/{args[0]}/manifest.json", b"{}")
+                return True
+            out = Path(env["BFE_CONTENT_DIR"])
+            self.assertNotEqual(out, root)
+            if tool == "zero_fp2.py":
+                return first_person_files(out)
+            if tool == "zero_fx2.py":
+                return write_effect_pack(out, args[0], json.loads(Path(args[1]).read_bytes())["script"])
+            stage = args[args.index("--only") + 1]
+            if stage == "common":
+                ran.append("common")
+                put_file(out, "common/common.json", b"{}")
+                return True
+            map_id = args[0]
+            ran.append(map_id)
+            manifest = self.manifest(map_id)
+            chain = script_chain(map_id, manifest, script_index(source.read_bytes()))
+            chain.write(out)
+            map_dir = out / "maps" / map_id
+            put_file(out, f"maps/{map_id}/geom.bin", f"{map_id} ground".encode())
+            if stop == ("extract", map_id):
+                raise Stop()
+            vehicle_files = write_pack(map_dir, {"classes": {}, "models": {}})
+            empty_map_art(map_dir)
+            bank = f"{map_id}cw"
+            put_file(out, f"audio/{bank}/sound.json", b'{"streams": ["weft"], "samples": {}}')
+            put_file(out, f"audio/{bank}/bank.bin", b"")
+            put_file(out, "audio/streams/weft.json", b'{"segments":{"reed":[0,4,2,8000]}}')
+            put_file(out, "audio/streams/weft.bin", b"reed")
+            put_file(out, "audio/index.json", json.dumps(
+                {"maps": {map_id: bank}, "missions": {manifest["script"]: bank}}).encode())
+            (map_dir / "map.json").write_text(json.dumps({
+                "missions": {manifest["script"]: chain.record()}, **vehicle_files, "barriers": [], "hints": [],
+                "layers": {}}))
+            return True
+
+        def install(root_, work, rows):
+            if stop and stop[0] == "install" and any(row[0].startswith(f"audio/{stop[1]}cw/") for row in rows):
+                first = next(row for row in rows if row[0].startswith("audio/streams/"))
+                install_shared(root_, work, [first])
+                raise Stop()
+            return install_shared(root_, work, rows)
+
+        with (mock.patch("zero_mission2.GAME", game), mock.patch("zero_paths.PUBLIC", root),
+              mock.patch("zero_mission2.OPENING_MISSIONS", {m: f"{m}c_spin" for m in self.MAPS}),
+              mock.patch("zero_mission2.listed_missions", return_value=[]),
+              mock.patch("zero_mission2.opening_manifest", side_effect=self.manifest),
+              mock.patch("prepare.run_tool", side_effect=extract),
+              mock.patch("prepare.SoundStage._hand_over",
+                         lambda stage, sublevel, session: (extract("enhance_audio.py", sublevel), None)),
+              mock.patch("zero_outputs2.publish_shared", side_effect=install),
+              mock.patch("zero_mission2.write_interface", side_effect=interface_files),
+              mock.patch("prepare.maintain_sound"), mock.patch("prepare.has_modules", return_value=True),
+              mock.patch("prepare.ffmpeg_ok", return_value=True),
+              mock.patch("prepare.emit", side_effect=lambda kind, **f: events.append((kind, f.get("key"), f.get("status"))))):
+            args = SimpleNamespace(jobs=1, core_only=False, no_enhanced_sound=False)
+            if stop:
+                with self.assertRaises(Stop):
+                    prepare_opening(args)
+            else:
+                self.assertEqual(prepare_opening(args), 0)
+        return ran, events
+
+    def tree(self, root):
+        from zero_outputs2 import inventory
+        files = {rel: (root / rel).read_bytes() for rows in inventory(root).values() for rel, *_ in rows}
+        receipt = json.loads((root / ".prepare-swbf2.json").read_bytes())
+        return files, {k: receipt.get(k) for k in ("done", "outputs", "sharedFiles", "complete", "failed", "plan")}
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.game = Path(self.directory.name)
+        (self.game / "mission.lvl").write_bytes(ucfb(script("loomc_spin", body("loom")),
+                                                     script("spoolc_spin", body("loom")), archive()))
+        self.reference = self.game / "reference"
+        self.ran, self.events = self.prepare(self.game, self.reference)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def resumed(self, stop, *, before=None):
+        """Stop a preparation at stop, check what the receipt keeps (before), resume it: the tools the
+        resumed run ran, after checking it ends as the uninterrupted one did."""
+        root = self.game / "content"
+        self.prepare(self.game, root, stop=stop)
+        if before:
+            before(root, json.loads((root / ".prepare-swbf2.json").read_bytes()))
+        ran, _ = self.prepare(self.game, root)
+        self.assertEqual(self.tree(root), self.tree(self.reference))
+        self.assertEqual([p.name for p in (root / ".locks").iterdir() if p.name.startswith("products-")], [])
+        return ran
+
+    def test_each_map_is_reported_done_as_it_ends(self):
+        self.assertEqual(self.ran, ["loom", "spool", "common"])
+        steps = [(key, status) for kind, key, status in self.events if kind == "step"]
+        self.assertLess(steps.index(("map:loom", "done")), steps.index(("map:spool", "start")))
+        files, receipt = self.tree(self.reference)
+        self.assertTrue(receipt["complete"])
+        bodies = [f"scripts/{hashlib.sha256(body(n)).hexdigest()}.luac" for n in ("loom", "weft", "bobbin")]
+        self.assertEqual(receipt["sharedFiles"]["map:spool"], sorted([
+            *bodies, "audio/spoolcw/bank.bin", "audio/spoolcw/sound.json", "audio/streams/weft.bin",
+            "audio/streams/weft.json"]))
+        self.assertIn("audio/streams/weft.bin", receipt["sharedFiles"]["map:loom"])
+        self.assertEqual(json.loads(files["audio/index.json"]),
+                         {"maps": {"loom": "loomcw", "spool": "spoolcw"},
+                          "missions": {"loomc_spin": "loomcw", "spoolc_spin": "spoolcw"}})
+
+    def test_a_stop_inside_the_first_map_keeps_nothing_of_it(self):
+        def before(root, receipt):
+            self.assertFalse((root / "maps/loom/geom.bin").exists())
+            self.assertEqual(receipt["done"], ["effects:loom"])
+        self.assertEqual(self.resumed(("extract", "loom"), before=before), ["loom", "spool", "common"])
+
+    def test_a_stop_inside_the_second_map_keeps_the_first(self):
+        def before(root, receipt):
+            self.assertEqual(sorted(receipt["done"]), ["effects:loom", "effects:spool", "map:loom"])
+            self.assertTrue((root / "maps/loom/map.json").is_file())
+            self.assertFalse((root / "maps/spool/geom.bin").exists())
+            self.assertIn("audio/loomcw/sound.json", [row[0] for row in receipt["outputs"]["*"]])
+            self.assertFalse(receipt["complete"])
+        self.assertEqual(self.resumed(("extract", "spool"), before=before), ["spool", "common"])
+
+    def test_a_stop_while_a_map_is_installed_redoes_that_map_only(self):
+        def before(root, receipt):
+            # Its own products are all in place, but the receipt does not list it: it is half-written.
+            self.assertTrue((root / "maps/spool/map.json").is_file())
+            self.assertNotIn("map:spool", receipt["done"])
+            self.assertNotIn("map:spool", receipt["outputs"])
+            self.assertIn("map:loom", receipt["done"])
+        self.assertEqual(self.resumed(("install", "spool"), before=before), ["spool", "common"])
+
+    def test_a_kept_map_whose_shared_file_changed_is_made_again(self):
+        def before(root, receipt):
+            (root / "audio/loomcw/sound.json").write_bytes(b'{"streams": [], "samples": {}}')
+        self.assertEqual(self.resumed(("extract", "spool"), before=before), ["loom", "spool", "common"])
+
+
+if __name__ == "__main__":
+    unittest.main()

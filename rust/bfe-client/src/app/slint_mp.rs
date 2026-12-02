@@ -1,0 +1,1566 @@
+//! Slint multiplayer screen model & action wiring (`rust/bfe-ui/ui/screens/mp.slint`).
+//!
+//! Feeds `MultiplayerScreen`, `HostScreen`, `DirectConnectModal`, and
+//! `OnlineNoticeModal` via `MpModel` from `ShellHost` (`ShellApp` + `LiveServerBrowser`)
+//! and routes UI callbacks back to the existing shell state machine.
+use super::{
+    settings::AppSettingsStore,
+    shell::{ShellHost, ShellTransition},
+    slint_models::sync_rows,
+    slint_pictures::PictureLookup,
+    slint_ui::{BrowserRowItem, FactItem, HostLine, ListEntry, MpModel, PickTick, SettingRow, SlintHost, UiAction},
+};
+use crate::audio::SharedAudioRouter;
+use bfe_online::{default_consent_path, write_online_consent, ONLINE_NOTICE_VERSION};
+use bfe_online::browser::{
+    add_game_label, compatible, country_of, current_game, era_label, games_badge, join_for, join_sentence, join_tag, mode_label, ping_quality,
+    playlist_games, swbf2_battle_title, BrowserState, FilterUpdate, JoinFor, MapCatalogEntry, PingFilter, ServerBrowserService,
+    ServerContract, SortColumn, Source,
+};
+use bfe_shell::screens::{host, match_pages, picker, HostControl, MultiplayerKind, PopupState, ScreenId};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::rc::Rc;
+
+/// The persistent list models behind `MpModel`'s repeaters. Each is created once and set into the
+/// global once; every sync updates it in place with `sync_rows`, so delegates (and the hover, press
+/// and double-click state they carry) live as long as their row does.
+pub(super) struct MpModels {
+    pub(super) notice_paragraphs: Rc<VecModel<SharedString>>,
+    pub(super) map_options: Rc<VecModel<SharedString>>,
+    pub(super) server_rows: Rc<VecModel<BrowserRowItem>>,
+    pub(super) info_chips: Rc<VecModel<SharedString>>,
+    pub(super) info_facts: Rc<VecModel<FactItem>>,
+    pub(super) host_network: Rc<VecModel<SharedString>>,
+    pub(super) host_relay: Rc<VecModel<SharedString>>,
+    pub(super) host_game: Rc<VecModel<SharedString>>,
+    pub(super) host_maps: Rc<VecModel<ListEntry>>,
+    pub(super) host_maps_shown: std::cell::RefCell<Vec<Vec<String>>>,
+    pub(super) host_modes: Rc<VecModel<PickTick>>,
+    pub(super) host_eras: Rc<VecModel<PickTick>>,
+    pub(super) host_playlist: Rc<VecModel<ListEntry>>,
+    pub(super) host_playlist_shown: std::cell::RefCell<Vec<Vec<String>>>,
+    pub(super) host_ready: Rc<VecModel<SharedString>>,
+    pub(super) host_lines: Rc<VecModel<HostLine>>,
+    pub(super) host_pages: Rc<VecModel<SharedString>>,
+    pub(super) host_settings: Rc<VecModel<SettingRow>>,
+    /// The Host Server map picture last applied (`(path, ready)`), decoded off-thread once.
+    pub(super) host_picture: std::cell::RefCell<Option<(String, bool)>>,
+    /// The last map still applied to GAME INFO (`("<game>/<map>", ready)`).
+    pub(super) preview_still: Option<(String, bool)>,
+    /// Map count the filter's map options were built for: the extracted-map list only changes
+    /// with the content index, so it is rebuilt when that count changes, not every frame.
+    pub(super) map_options_key: Option<usize>,
+}
+
+impl MpModels {
+    /// Creates every model and hands it to `MpModel` once.
+    pub(super) fn install(root: &super::slint_ui::GameUi) -> Self {
+        let models = Self {
+            notice_paragraphs: Rc::new(VecModel::default()),
+            map_options: Rc::new(VecModel::default()),
+            server_rows: Rc::new(VecModel::default()),
+            info_chips: Rc::new(VecModel::default()),
+            info_facts: Rc::new(VecModel::default()),
+            host_network: Rc::new(VecModel::default()),
+            host_relay: Rc::new(VecModel::default()),
+            host_game: Rc::new(VecModel::default()),
+            host_maps: Rc::new(VecModel::default()),
+            host_maps_shown: Default::default(),
+            host_modes: Rc::new(VecModel::default()),
+            host_eras: Rc::new(VecModel::default()),
+            host_playlist: Rc::new(VecModel::default()),
+            host_playlist_shown: Default::default(),
+            host_ready: Rc::new(VecModel::default()),
+            host_lines: Rc::new(VecModel::default()),
+            host_pages: Rc::new(VecModel::default()),
+            host_settings: Rc::new(VecModel::default()),
+            host_picture: Default::default(),
+            preview_still: None,
+            map_options_key: None,
+        };
+        let mp = root.global::<MpModel>();
+        mp.set_notice_paragraphs(ModelRc::from(models.notice_paragraphs.clone()));
+        mp.set_map_options(ModelRc::from(models.map_options.clone()));
+        mp.set_server_rows(ModelRc::from(models.server_rows.clone()));
+        mp.set_info_chips(ModelRc::from(models.info_chips.clone()));
+        mp.set_info_facts(ModelRc::from(models.info_facts.clone()));
+        mp.set_host_network_options(ModelRc::from(models.host_network.clone()));
+        mp.set_host_relay_options(ModelRc::from(models.host_relay.clone()));
+        mp.set_host_game_options(ModelRc::from(models.host_game.clone()));
+        mp.set_host_maps(ModelRc::from(models.host_maps.clone()));
+        mp.set_host_modes(ModelRc::from(models.host_modes.clone()));
+        mp.set_host_eras(ModelRc::from(models.host_eras.clone()));
+        mp.set_host_playlist(ModelRc::from(models.host_playlist.clone()));
+        mp.set_host_ready_options(ModelRc::from(models.host_ready.clone()));
+        mp.set_host_lines(ModelRc::from(models.host_lines.clone()));
+        mp.set_host_pages(ModelRc::from(models.host_pages.clone()));
+        mp.set_host_settings(ModelRc::from(models.host_settings.clone()));
+        models
+    }
+}
+
+/// Brings a list model to `next` (each row its cells) row by row, comparing what is shown, so an
+/// unchanged row is never rewritten (a row's cell model is new each time it is built).
+pub(super) fn sync_cells(model: &VecModel<ListEntry>, shown: &std::cell::RefCell<Vec<Vec<String>>>, next: Vec<Vec<String>>) {
+    let mut shown = shown.borrow_mut();
+    let entry = |cells: &[String]| ListEntry {
+        cells: ModelRc::new(VecModel::from(cells.iter().map(|c| SharedString::from(c.as_str())).collect::<Vec<_>>())),
+        badge: "".into(),
+        disabled: false,
+    };
+    for (row, cells) in next.iter().enumerate() {
+        match shown.get(row) {
+            Some(old) if old == cells => {}
+            Some(_) => model.set_row_data(row, entry(cells)),
+            None => model.push(entry(cells)),
+        }
+    }
+    for row in (next.len()..shown.len()).rev() {
+        model.remove(row);
+    }
+    *shown = next;
+}
+
+/// Labels of a `host_choices` list as Slint strings.
+fn choice_labels(choices: &[(String, String)]) -> Vec<SharedString> {
+    choices
+        .iter()
+        .map(|(_, label)| SharedString::from(label.as_str()))
+        .collect()
+}
+
+/// Resolves a server's current battle still source `(cache_key, root_dir, rel_path)` from
+/// the player's prepared files so [`super::slint_pictures::AsyncPictureCache`] can decode it
+/// off the render thread.
+fn still_source(
+    shell: &ShellHost,
+    server: &bfe_online::browser::ServerEntry,
+) -> Option<(String, std::path::PathBuf, String)> {
+    let family = current_game(server)?;
+    let map = server
+        .battle
+        .as_ref()
+        .map(|b| b.map.as_str())
+        .filter(|m| !m.is_empty())?;
+    let data = &shell.app.data;
+    let content = shell.content_dir.as_ref()?;
+    if !data.prepared_games()[usize::from(family == bfe_family::GameFamily::Swbf2)] {
+        return None;
+    }
+    let (root, path) = match family {
+        bfe_family::GameFamily::Swbf2 => {
+            let bare = bfe_family::swbf2::bare_map(map).unwrap_or(map);
+            (
+                bfe_shell::data::swbf2_dir(content),
+                data.swbf2_pictures.get(bare)?.clone(),
+            )
+        }
+        bfe_family::GameFamily::Swbf1 => {
+            let shown = data
+                .maps
+                .iter()
+                .find(|m| m.family == family && m.has_browser_id(map))?;
+            let url = data.textures.get(&shown.preview_still())?;
+            (
+                bfe_content::layout::family_dir(content, family),
+                url.trim_start_matches('/').to_string(),
+            )
+        }
+    };
+    Some((format!("{}/{map}", family.as_str()), root, path))
+}
+
+/// A playlist's rows as the shared picker shows them: the game, the map's
+/// name, the mode and the era, both games in one list.
+pub(super) fn playlist_cells(data: &bfe_shell::data::ShellData, playlist: &[bfe_shell::launch::PlaylistEntry]) -> Vec<Vec<String>> {
+    let known: Vec<picker::PickMap> = [bfe_family::GameFamily::Swbf1, bfe_family::GameFamily::Swbf2]
+        .into_iter()
+        .flat_map(|family| picker::maps_of(data, family))
+        .collect();
+    playlist
+        .iter()
+        .map(|entry| {
+            let game = match entry.family {
+                bfe_family::GameFamily::Swbf1 => "BF",
+                bfe_family::GameFamily::Swbf2 => "BFII",
+            };
+            let map = known.iter().find(|m| m.family == entry.family && m.id == entry.map);
+            let name = map.map_or_else(|| entry.map.to_uppercase(), |m| m.name.clone());
+            let mode = map
+                .and_then(|m| m.modes.iter().find(|mode| mode.code == entry.mode))
+                .map_or_else(|| entry.mode.to_uppercase(), |mode| mode.label.clone());
+            let era = host::era_short(entry.era.as_deref().unwrap_or("cw")).to_string();
+            vec![game.to_string(), name, mode, era]
+        })
+        .collect()
+}
+
+/// A settings control as its row shows it.
+pub(super) fn setting_row(control: &match_pages::Control, values: &match_pages::Values) -> SettingRow {
+    let value = match_pages::value(values, control.id);
+    let (slider, fraction) = match control.kind {
+        match_pages::Kind::Slider { min, max, .. } if max > min => (true, (value - min) as f32 / (max - min) as f32),
+        match_pages::Kind::Slider { .. } => (true, 0.0),
+        match_pages::Kind::Choice(_) => (false, 0.0),
+    };
+    SettingRow {
+        label: control.label.into(),
+        value: match_pages::shown(values, control.id).into(),
+        slider,
+        fraction,
+        wired: control.wired,
+        help: control.help.into(),
+    }
+}
+
+/// The value a control takes when its row is stepped (arrows, keys): a slider moves one step,
+/// a choice goes round its names.
+pub(super) fn stepped_value(control: &match_pages::Control, values: &match_pages::Values, delta: i32) -> i32 {
+    let value = match_pages::value(values, control.id);
+    match control.kind {
+        match_pages::Kind::Slider { step, .. } => value + delta * step.max(1),
+        match_pages::Kind::Choice(names) => (value + delta).rem_euclid(names.len().max(1) as i32),
+    }
+}
+
+/// The value a slider takes when it is dragged to `fraction` of its track.
+pub(super) fn moved_value(control: &match_pages::Control, fraction: f32) -> Option<i32> {
+    match control.kind {
+        match_pages::Kind::Slider { min, max, .. } => Some(min + ((max - min) as f32 * fraction.clamp(0.0, 1.0)).round() as i32),
+        match_pages::Kind::Choice(_) => None,
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum MpAction {
+    /// The password prompt's field, tick and buttons.
+    /// The prompt's password as typed (a `Secret`: its Debug prints nothing).
+    PasswordEdited(bfe_shell::screens::password::Secret),
+    PasswordSubmit,
+    PasswordCancel,
+    TabCreate,
+    SourceSelected(i32),
+    SearchEdited(String),
+    SearchSubmitted(String),
+    MapSelected(i32),
+    EraSelected(i32),
+    PingSelected(i32),
+    ModsSelected(i32),
+    ToggleHideFull,
+    ToggleHideEmpty,
+    SortBy(i32),
+    RowSelected(i32),
+    RowDoubleClicked(i32),
+    ReviewNotice,
+    Refresh,
+    DirectConnect,
+    JoinSelected,
+    SpectateSelected,
+    Back,
+    OpenSponsorUrl(String),
+    HostNameEdited(String),
+    /// The page's password as typed (a `Secret`: its Debug prints nothing).
+    HostPasswordEdited(bfe_shell::screens::password::Secret),
+    HostNetworkSelected(i32),
+    HostRelaySelected(i32),
+    HostGameSelected(i32),
+    HostMapSelected(i32),
+    HostSelectAll,
+    HostModeToggled(i32),
+    HostEraToggled(i32),
+    HostAdd,
+    HostPlaylistSelected(i32),
+    HostRemove,
+    HostRemoveAll,
+    HostMove(i32),
+    HostReadySelected(i32),
+    HostPageChosen(i32),
+    HostSettingStepped(i32, i32),
+    HostSettingMoved(i32, f32),
+    HostSubmit,
+    HostClose,
+    DirectAddressEdited(String),
+    DirectPortEdited(String),
+    DirectSubmit,
+    DirectSpectate,
+    DirectCancel,
+    /// Accept clicked with the notice version the dialog shows (`bridge.request('accept', notice.version)`).
+    NoticeAccept(String),
+    /// Second phase of accept: the frame showing `Saving your choice…` has been drawn, so write consent now.
+    NoticeCommit,
+    NoticeDecline,
+}
+
+impl SlintHost {
+    pub(super) fn register_mp_callbacks(&self) {
+        let mp = self.root.global::<MpModel>();
+        let actions = &self.actions;
+
+        {
+            let q = actions.clone();
+            mp.on_tab_create(move || q.borrow_mut().push(UiAction::Mp(MpAction::TabCreate)));
+        }
+        {
+            let q = actions.clone();
+            mp.on_source_selected(move |idx| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::SourceSelected(idx)));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_search_edited(move |val| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::SearchEdited(val.into())));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_search_submitted(move |val| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::SearchSubmitted(val.into())));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_map_selected(move |idx| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::MapSelected(idx)));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_era_selected(move |idx| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::EraSelected(idx)));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_ping_selected(move |idx| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::PingSelected(idx)));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_mods_selected(move |idx| {
+                q.borrow_mut().push(UiAction::Mp(MpAction::ModsSelected(idx)));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_toggle_hide_full(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::ToggleHideFull));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_toggle_hide_empty(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::ToggleHideEmpty));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_sort_by(move |col| {
+                q.borrow_mut().push(UiAction::Mp(MpAction::SortBy(col)));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_row_selected(move |idx| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::RowSelected(idx)));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_row_double_clicked(move |idx| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::RowDoubleClicked(idx)));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_review_notice(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::ReviewNotice));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_refresh(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::Refresh));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_direct_connect(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::DirectConnect));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_spectate_selected(move || q.borrow_mut().push(UiAction::Mp(MpAction::SpectateSelected)));
+        }
+        {
+            let q = actions.clone();
+            mp.on_join_selected(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::JoinSelected));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_back(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::Back));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_open_sponsor_url(move |url| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::OpenSponsorUrl(url.into())));
+            });
+        }
+
+        // Host dialog callbacks
+        {
+            let q = actions.clone();
+            mp.on_host_name_edited(move |val| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::HostNameEdited(val.into())));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_host_password_edited(move |val| {
+                let typed = bfe_shell::screens::password::Secret::new(val.as_str());
+                q.borrow_mut().push(UiAction::Mp(MpAction::HostPasswordEdited(typed)));
+            });
+        }
+        macro_rules! host_callback {
+            ($setter:ident, |$($arg:ident),*| $action:expr) => {{
+                let q = actions.clone();
+                mp.$setter(move |$($arg),*| q.borrow_mut().push(UiAction::Mp($action)));
+            }};
+        }
+        host_callback!(on_host_network_selected, |idx| MpAction::HostNetworkSelected(idx));
+        host_callback!(on_host_relay_selected, |idx| MpAction::HostRelaySelected(idx));
+        host_callback!(on_host_game_selected, |idx| MpAction::HostGameSelected(idx));
+        host_callback!(on_host_map_selected, |idx| MpAction::HostMapSelected(idx));
+        host_callback!(on_host_select_all, | | MpAction::HostSelectAll);
+        host_callback!(on_host_mode_toggled, |idx| MpAction::HostModeToggled(idx));
+        host_callback!(on_host_era_toggled, |idx| MpAction::HostEraToggled(idx));
+        host_callback!(on_host_add, | | MpAction::HostAdd);
+        host_callback!(on_host_playlist_selected, |idx| MpAction::HostPlaylistSelected(idx));
+        host_callback!(on_host_remove, | | MpAction::HostRemove);
+        host_callback!(on_host_remove_all, | | MpAction::HostRemoveAll);
+        host_callback!(on_host_move, |delta| MpAction::HostMove(delta));
+        host_callback!(on_host_ready_selected, |idx| MpAction::HostReadySelected(idx));
+        host_callback!(on_host_page_chosen, |idx| MpAction::HostPageChosen(idx));
+        host_callback!(on_host_setting_stepped, |idx, delta| MpAction::HostSettingStepped(idx, delta));
+        host_callback!(on_host_setting_moved, |idx, fraction| MpAction::HostSettingMoved(idx, fraction));
+        {
+            let q = actions.clone();
+            mp.on_host_submit(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::HostSubmit));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_host_close(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::HostClose));
+            });
+        }
+
+        // Direct connect callbacks
+        {
+            let q = actions.clone();
+            mp.on_direct_address_edited(move |val| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::DirectAddressEdited(val.into())));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_direct_port_edited(move |val| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::DirectPortEdited(val.into())));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_direct_spectate(move || q.borrow_mut().push(UiAction::Mp(MpAction::DirectSpectate)));
+        }
+        {
+            let q = actions.clone();
+            mp.on_direct_submit(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::DirectSubmit));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_direct_cancel(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::DirectCancel));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_password_edited(move |val| {
+                let typed = bfe_shell::screens::password::Secret::new(val.as_str());
+                q.borrow_mut().push(UiAction::Mp(MpAction::PasswordEdited(typed)));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_password_submit(move || q.borrow_mut().push(UiAction::Mp(MpAction::PasswordSubmit)));
+        }
+        {
+            let q = actions.clone();
+            mp.on_password_cancel(move || q.borrow_mut().push(UiAction::Mp(MpAction::PasswordCancel)));
+        }
+
+        // Online privacy notice callbacks
+        {
+            let q = actions.clone();
+            mp.on_notice_accept(move |version| {
+                q.borrow_mut()
+                    .push(UiAction::Mp(MpAction::NoticeAccept(version.into())));
+            });
+        }
+        {
+            let q = actions.clone();
+            mp.on_notice_decline(move || {
+                q.borrow_mut().push(UiAction::Mp(MpAction::NoticeDecline));
+            });
+        }
+    }
+
+    pub(super) fn mp_controls_active(&self) -> bool {
+        if self.root.get_gameplay() || !self.root.get_shell_visible() {
+            return false;
+        }
+        let mp = self.root.global::<MpModel>();
+        mp.get_browser_active()
+            || mp.get_host_active()
+            || mp.get_direct_active()
+            || mp.get_notice_active()
+    }
+
+    /// The shared picker's game or ready-made list is open, on the host page or in Instant Action.
+    pub(super) fn picker_list_open(&self) -> bool {
+        let (mp, ia) = (self.root.global::<MpModel>(), self.root.global::<super::slint_ui::IaModel>());
+        // Only on the screen that shows the picker: a list left open on a screen that has gone
+        // never takes another screen's Escape.
+        (mp.get_host_active() && (mp.get_host_games_open() || mp.get_host_ready_open()))
+            || (self.root.get_active_screen() == "ia" && (ia.get_setup_games_open() || ia.get_setup_ready_open()))
+    }
+
+    /// Closes the shared picker's open lists (Escape), leaving the screen as it is.
+    pub(super) fn close_picker_lists(&self) {
+        let (mp, ia) = (self.root.global::<MpModel>(), self.root.global::<super::slint_ui::IaModel>());
+        mp.set_host_games_open(false);
+        mp.set_host_ready_open(false);
+        ia.set_setup_games_open(false);
+        ia.set_setup_ready_open(false);
+    }
+
+    /// One of the server browser's lists (INTERNET or LAN, maps, eras, ping) is open on the browser.
+    pub(super) fn browser_list_open(&self) -> bool {
+        let mp = self.root.global::<MpModel>();
+        mp.get_browser_active()
+            && (mp.get_source_open() || mp.get_map_open() || mp.get_era_open() || mp.get_ping_open() || mp.get_mods_open())
+    }
+
+    /// Closes the server browser's lists (Escape, or the browser leaving the window).
+    pub(super) fn close_browser_lists(&self) {
+        let mp = self.root.global::<MpModel>();
+        mp.set_source_open(false);
+        mp.set_map_open(false);
+        mp.set_era_open(false);
+        mp.set_ping_open(false);
+        mp.set_mods_open(false);
+    }
+
+    /// A text field of the multiplayer screens, or the mod manager's link field, holds the keys.
+    pub(super) fn mp_text_focused(&self) -> bool {
+        self.root.global::<MpModel>().get_any_input_focused()
+            || self.root.global::<super::slint_ui::ModsModel>().get_link_focused()
+    }
+
+    /// The shell is not drawn (a battle is loading, running or being hosted): none of the multiplayer
+    /// screens or dialogs may stay on, and their state starts fresh the next time the shell shows.
+    pub(super) fn hide_mp(&mut self) {
+        self.close_browser_lists();
+        let mp = self.root.global::<MpModel>();
+        mp.set_browser_active(false);
+        mp.set_modal_open(false);
+        mp.set_host_active(false);
+        mp.set_direct_active(false);
+        mp.set_notice_active(false);
+        mp.set_notice_busy(false);
+        mp.set_notice_status_text("".into());
+        mp.set_notice_status_error(false);
+        mp.set_has_selected_server(false);
+        mp.set_has_preview_image(false);
+    }
+
+    pub(super) fn sync_mp(&mut self, shell: &mut ShellHost) {
+        let current = shell.app.current_screen();
+        let top_non_popup = if current == ScreenId::Popup {
+            shell.app.stack.last().copied().unwrap_or(ScreenId::Main)
+        } else {
+            current
+        };
+        let base_screen = if matches!(
+            top_non_popup,
+            ScreenId::DirectConnect | ScreenId::HostDialog
+        ) {
+            shell
+                .app
+                .stack
+                .iter()
+                .rev()
+                .skip(1)
+                .copied()
+                .find(|id| *id != ScreenId::Popup)
+                .unwrap_or(ScreenId::Multiplayer)
+        } else {
+            top_non_popup
+        };
+
+        let mp_active = matches!(
+            base_screen,
+            ScreenId::Multiplayer
+                | ScreenId::MultiplayerList(_)
+                | ScreenId::HostDialog
+                | ScreenId::DirectConnect
+        ) || matches!(
+            current,
+            ScreenId::Multiplayer
+                | ScreenId::MultiplayerList(_)
+                | ScreenId::HostDialog
+                | ScreenId::DirectConnect
+        );
+        let host_active = top_non_popup == ScreenId::HostDialog;
+        let direct_active = top_non_popup == ScreenId::DirectConnect;
+        let (notice_active, notice_selected, notice_paragraphs) = match &shell.app.popup {
+            Some(PopupState::OnlineNotice {
+                message,
+                selected_accept,
+            }) => {
+                let paras: Vec<SharedString> = message
+                    .split("\n\n")
+                    .skip(1)
+                    .map(SharedString::from)
+                    .collect();
+                (true, if *selected_accept { 1 } else { 0 }, Some(paras))
+            }
+            _ => (false, 0, None),
+        };
+        let any_modal = direct_active
+            || notice_active
+            || shell.app.popup.is_some()
+            || shell.app.profile.editing
+            || shell.page.discord_offer
+            || shell.steam_offer.open;
+
+        let mp = self.root.global::<MpModel>();
+        // A list left open on a browser that has gone is closed: it never opens with the browser again.
+        if !(mp_active && !host_active) {
+            self.close_browser_lists();
+        }
+        // The Host Server screen is a page of its own: the browser is not drawn under it.
+        mp.set_browser_active(mp_active && !host_active);
+        mp.set_modal_open(any_modal);
+        mp.set_host_active(host_active);
+        mp.set_direct_active(direct_active);
+        mp.set_notice_active(notice_active);
+        mp.set_notice_selected(notice_selected);
+        mp.set_notice_version(ONLINE_NOTICE_VERSION.into());
+        // The team limit is the simulation's (`MAX_TEAM_SIZE`).
+        mp.set_max_team_size(bfe_sim::battle::roster::MAX_TEAM_SIZE as i32);
+        if !notice_active && (mp.get_notice_busy() || !mp.get_notice_status_text().is_empty()) {
+            // A closed notice starts fresh the next time it opens.
+            mp.set_notice_busy(false);
+            mp.set_notice_status_text("".into());
+            mp.set_notice_status_error(false);
+        }
+        if let Some(paras) = notice_paragraphs {
+            sync_rows(&self.mp_models.notice_paragraphs, &paras);
+        }
+
+        if mp_active {
+            shell.sync_page_browser();
+            self.sync_mp_browser(shell);
+        }
+        if host_active {
+            self.sync_mp_host(shell);
+        }
+        if direct_active {
+            self.sync_mp_direct(shell);
+        }
+        self.sync_mp_password(shell);
+    }
+
+    /// The password prompt: open while the shell holds one; the typed text stays the
+    /// field's own (never read back from the model), the note says why it is asked again.
+    fn sync_mp_password(&mut self, shell: &ShellHost) {
+        let mp = self.root.global::<MpModel>();
+        let prompt = shell.app.password_prompt.as_ref();
+        let open = prompt.is_some();
+        if mp.get_password_active() != open {
+            mp.set_password_active(open);
+            // A prompt starts empty; a closed one keeps nothing.
+            mp.set_password_draft("".into());
+        }
+        let (server, note) = prompt.map_or((String::new(), String::new()), |p| {
+            (p.server_name.clone(), p.message.clone().unwrap_or_default())
+        });
+        // Each ask (also a refused password asked again after a battle that never drew this page)
+        // starts with an empty field.
+        let ask = shell.app.password_asks as i32;
+        if mp.get_password_ask() != ask {
+            mp.set_password_ask(ask);
+            mp.set_password_draft("".into());
+        }
+        if mp.get_password_server().as_str() != server {
+            mp.set_password_server(server.into());
+        }
+        if mp.get_password_note().as_str() != note {
+            mp.set_password_note(note.into());
+        }
+    }
+
+    fn sync_mp_browser(&mut self, shell: &ShellHost) {
+        let mp = self.root.global::<MpModel>();
+        let browser = &shell.browser;
+        let source = browser.source();
+        mp.set_source_index(if source == Source::Lan { 1 } else { 0 });
+
+        let filters = browser.filters();
+        if !mp.get_search_focused() && mp.get_search_value().as_str() != filters.name {
+            mp.set_search_value(filters.name.clone().into());
+        }
+
+        // Map filter options: ALL MAPS + extracted maps. The list follows the content index, so
+        // its labels are built only when the map count changes; the selection is found without
+        // building anything.
+        let extracted = || {
+            shell
+                .app
+                .data
+                .maps
+                .iter()
+                .filter(|m| m.extracted != Some(false))
+        };
+        let map_idx = extracted()
+            .position(|m| m.has_browser_id(&filters.map))
+            .map_or(0, |at| at + 1);
+        if self.mp_models.map_options_key != Some(shell.app.data.maps.len()) {
+            let labels: Vec<SharedString> = std::iter::once(SharedString::from("ALL MAPS"))
+                .chain(extracted().map(|m| SharedString::from(m.name.to_uppercase())))
+                .collect();
+            sync_rows(&self.mp_models.map_options, &labels);
+            self.mp_models.map_options_key = Some(shell.app.data.maps.len());
+        }
+        mp.set_map_index(map_idx as i32);
+
+        // Era filter options
+        let era_idx = match filters.era.as_str() {
+            "cw" => 1,
+            "gcw" => 2,
+            _ => 0,
+        };
+        mp.set_era_index(era_idx);
+
+        // Ping filter options
+        let ping_idx = PingFilter::ALL
+            .iter()
+            .position(|p| *p == filters.ping)
+            .unwrap_or(0);
+        mp.set_ping_index(ping_idx as i32);
+
+        // The Mods filter appears once a listed server runs mods (or while it is set).
+        let mods_idx = match filters.mods {
+            bfe_online::ModsFilter::All => 0,
+            bfe_online::ModsFilter::ClassicOnly => 1,
+            bfe_online::ModsFilter::ModdedOnly => 2,
+        };
+        mp.set_mods_index(mods_idx);
+        mp.set_mods_filter_shown(mods_idx != 0 || browser.inner.servers().iter().any(|s| !s.mods.is_empty()));
+
+        mp.set_hide_full(filters.hide_full);
+        mp.set_hide_empty(filters.hide_empty);
+        mp.set_is_filtered(filters.is_filtered());
+
+        // Sort specification
+        let sort = browser.sort_spec();
+        let sort_col = SortColumn::ALL
+            .iter()
+            .position(|c| *c == sort.column)
+            .unwrap_or(5) as i32;
+        mp.set_sort_column(sort_col);
+        mp.set_sort_dir(sort.dir as i32);
+
+        // Browser state & error
+        let (state_str, err_str) = match browser.state() {
+            BrowserState::Loading => ("loading", String::new()),
+            BrowserState::Notice => ("notice", String::new()),
+            BrowserState::Error(msg) => ("error", msg.clone()),
+            BrowserState::Idle | BrowserState::Ready => ("ready", String::new()),
+        };
+        mp.set_browser_state(state_str.into());
+        mp.set_browser_error(err_str.into());
+
+        // Rows
+        let contract = ServerContract::current();
+        let rows = browser.rows();
+        let total_servers = browser.inner.servers().len();
+        let selected_id = browser.selected().map(|s| s.id.as_str());
+        let mut selected_idx: i32 = -1;
+        let mut row_items = Vec::with_capacity(rows.len());
+        let mut total_players: u32 = 0;
+        // The games this player has prepared, `[2004, 2005]`: what each row's
+        // join is measured against.
+        let prepared = shell.app.data.prepared_games();
+
+        let catalog: Vec<MapCatalogEntry> =
+            shell.app.data.maps.iter().map(bfe_shell::data::ShellMap::browser_catalog_entry).collect();
+        for (idx, s) in rows.iter().enumerate() {
+            total_players += s.players;
+            if selected_id == Some(s.id.as_str()) {
+                selected_idx = idx as i32;
+            }
+            let b = s.battle.as_ref();
+            let map_name_str = b
+                .map(|v| {
+                    if let Some(title) = swbf2_battle_title(s, &catalog) {
+                        title
+                    } else if !v.map_name.is_empty() {
+                        v.map_name.clone()
+                    } else if let Some(m) = shell.app.data.maps.iter().find(|m| m.has_browser_id(&v.map)) {
+                        m.name.clone()
+                    } else if !v.map.is_empty() {
+                        v.map.clone()
+                    } else {
+                        "-".into()
+                    }
+                })
+                .unwrap_or_else(|| "-".into());
+            let mode_str = b
+                .map(|v| {
+                    if v.mode.is_empty() {
+                        "-".into()
+                    } else if current_game(s) == Some(bfe_family::GameFamily::Swbf2) {
+                        swbf2_mode_name(&shell.app.data, &v.map, &v.era, &v.mode)
+                    } else {
+                        mode_label(&v.mode)
+                    }
+                })
+                .unwrap_or_else(|| "-".into());
+            let era_str = b
+                .map(|v| {
+                    let lbl = era_label(&v.era);
+                    if lbl.is_empty() {
+                        "-".into()
+                    } else {
+                        lbl
+                    }
+                })
+                .unwrap_or_else(|| "-".into());
+            let (ping_q, _) = ping_quality(s.latency_ms);
+            let ping_text = s
+                .latency_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let fill = if s.max_players > 0 {
+                (s.players as f32 / s.max_players as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            // JOIN works for a server of this version whose playlist has a
+            // battle the player can play (the battles of a game not prepared are
+            // sat out); a server only of such a game offers ADD instead.
+            let join = join_for(s, &contract, prepared);
+            let is_compat = compatible(s, &contract) && !matches!(join, JoinFor::NeedsGame(_));
+            let games = playlist_games(s);
+            // A 2004-only player hears of the 2005 game only where a playlist needs it.
+            let games_text = if prepared[1] || games[1] { games_badge(games) } else { "" };
+
+            row_items.push(BrowserRowItem {
+                id: s.id.clone().into(),
+                name: (if s.name.is_empty() {
+                    "UNNAMED SERVER".to_string()
+                } else {
+                    s.name.clone()
+                })
+                .into(),
+                players_text: format!("{}/{}", s.players, s.max_players).into(),
+                fill_ratio: fill,
+                map_name: map_name_str.into(),
+                mode_label: mode_str.into(),
+                era_label: era_str.into(),
+                ping_text: ping_text.into(),
+                ping_bars: ping_q.bars() as i32,
+                location: (if s.location.is_empty() {
+                    "-".to_string()
+                } else {
+                    s.location.clone()
+                })
+                .into(),
+                country: country_of(s).into(),
+                compatible: is_compat,
+                // A server running mods says so (an unmodded server's row is as before).
+                tag: if join_tag(join).is_empty() && !s.mods.is_empty() { "MODS".into() } else { join_tag(join).into() },
+                games: games_text.into(),
+                locked: s.password,
+            });
+        }
+
+        sync_rows(&self.mp_models.server_rows, &row_items);
+        mp.set_selected_row_index(selected_idx);
+
+        // Status line (`count` + `updated`)
+        let count_label = if matches!(browser.state(), BrowserState::Ready | BrowserState::Idle) {
+            let filtered_out = total_servers.saturating_sub(rows.len());
+            let filtered_suffix = if filtered_out > 0 {
+                format!("  \u{00b7}  {filtered_out} FILTERED OUT")
+            } else {
+                String::new()
+            };
+            format!(
+                "{} {}  \u{00b7}  {} {}{}",
+                rows.len(),
+                if rows.len() == 1 { "SERVER" } else { "SERVERS" },
+                total_players,
+                if total_players == 1 {
+                    "PLAYER"
+                } else {
+                    "PLAYERS"
+                },
+                filtered_suffix
+            )
+        } else {
+            String::new()
+        };
+        mp.set_count_label(count_label.into());
+        let updated_label = match browser.state() {
+            BrowserState::Loading => "SEARCHING\u{2026}".to_string(),
+            BrowserState::Ready | BrowserState::Idle => {
+                if !browser.inner.stale().is_empty() {
+                    "CAN'T UPDATE, RETRYING\u{2026}".to_string()
+                } else {
+                    "UPDATED JUST NOW".to_string()
+                }
+            }
+            _ => String::new(),
+        };
+        mp.set_updated_label(updated_label.into());
+
+        // Selected server `GAME INFO` panel + map preview texture
+        if let Some(selected) = browser.selected() {
+            let info = browser.describe(selected, &catalog);
+            mp.set_has_selected_server(true);
+            mp.set_preview_caption(info.preview_caption.into());
+            mp.set_info_name(
+                (if selected.name.is_empty() {
+                    "UNNAMED SERVER".to_string()
+                } else {
+                    selected.name.clone()
+                })
+                .into(),
+            );
+            // Which games its playlist needs, and, when that limits this player's
+            // join, why, in one sentence before the server's own description.
+            let prepared = shell.app.data.prepared_games();
+            let games = playlist_games(selected);
+            let join = join_for(selected, &ServerContract::current(), prepared);
+            let description = match join {
+                JoinFor::Now => selected.description.clone(),
+                _ if selected.description.is_empty() => join_sentence(join),
+                _ => format!("{} {}", join_sentence(join), selected.description),
+            };
+            mp.set_info_description(description.into());
+
+            let mut chips: Vec<SharedString> = info
+                .chips
+                .iter()
+                .map(|c| SharedString::from(c.as_str()))
+                .collect();
+            // A 2005 battle's mode mark in words, as on its row.
+            if let (Some(battle), Some(bfe_family::GameFamily::Swbf2)) = (selected.battle.as_ref(), current_game(selected)) {
+                let code = mode_label(&battle.mode);
+                if let Some(chip) = chips.iter_mut().find(|chip| chip.as_str() == code) {
+                    *chip = swbf2_mode_name(&shell.app.data, &battle.map, &battle.era, &battle.mode).into();
+                }
+            }
+            if prepared[1] || games[1] {
+                chips.push(games_badge(games).into());
+            }
+            sync_rows(&self.mp_models.info_chips, &chips);
+
+            let facts: Vec<FactItem> = info
+                .facts
+                .iter()
+                .map(|(k, v)| FactItem {
+                    label: (*k).into(),
+                    value: v.clone().into(),
+                })
+                .collect();
+            sync_rows(&self.mp_models.info_facts, &facts);
+            mp.set_info_country(info.country.into());
+
+            if let Some(sponsor) = &info.sponsor {
+                mp.set_info_has_sponsor(true);
+                mp.set_info_sponsor_title(sponsor.name.clone().into());
+                mp.set_info_sponsor_display_link(
+                    sponsor.display_link.clone().unwrap_or_default().into(),
+                );
+                mp.set_info_sponsor_url(sponsor.url.clone().unwrap_or_default().into());
+            } else {
+                mp.set_info_has_sponsor(false);
+                mp.set_info_sponsor_title("".into());
+                mp.set_info_sponsor_display_link("".into());
+                mp.set_info_sponsor_url("".into());
+            }
+
+            // Live map preview texture from `shell.preview_texture`
+            let has_frame = shell
+                .preview_movies
+                .layers
+                .iter()
+                .flatten()
+                .any(|l| l.frame.is_some());
+            let [tw, th] = shell.preview_texture.size();
+            if has_frame && tw > 0 && th > 0 {
+                self.mp_models.preview_still = None;
+                // SAFETY: `shell.preview_texture.texture.0` is a valid `GL_TEXTURE_2D` RGBA8
+                // texture owned by the same OpenGL context and kept alive by `ShellHost`.
+                let img = unsafe {
+                    slint::BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(
+                        shell.preview_texture.texture.0,
+                        (tw as u32, th as u32).into(),
+                    )
+                    .build()
+                };
+                mp.set_preview_image(img);
+                mp.set_has_preview_image(true);
+                mp.set_preview_mark("".into());
+            } else {
+                let fallback_mark = match current_game(selected) {
+                    Some(bfe_family::GameFamily::Swbf1) => "BATTLEFRONT\n(2004)",
+                    Some(bfe_family::GameFamily::Swbf2) => "BATTLEFRONT\nII\n(2005)",
+                    None => "",
+                };
+                if let Some((key, root, rel_path)) = still_source(shell, selected) {
+                    let already_ready = self
+                        .mp_models
+                        .preview_still
+                        .as_ref()
+                        .is_some_and(|(cur, ready)| *ready && *cur == key);
+                    if !already_ready {
+                        match self.pictures.get_still(&key, &root, &rel_path) {
+                            PictureLookup::Ready(Some(still)) => {
+                                mp.set_preview_image(still);
+                                mp.set_has_preview_image(true);
+                                mp.set_preview_mark("".into());
+                                self.mp_models.preview_still = Some((key, true));
+                            }
+                            PictureLookup::Ready(None) => {
+                                mp.set_has_preview_image(false);
+                                mp.set_preview_mark(fallback_mark.into());
+                                self.mp_models.preview_still = Some((key, true));
+                            }
+                            PictureLookup::Pending => {
+                                if self
+                                    .mp_models
+                                    .preview_still
+                                    .as_ref()
+                                    .map(|(cur, _)| cur.as_str())
+                                    != Some(key.as_str())
+                                {
+                                    mp.set_has_preview_image(false);
+                                    mp.set_preview_mark(fallback_mark.into());
+                                    self.mp_models.preview_still = Some((key, false));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.mp_models.preview_still = None;
+                    mp.set_has_preview_image(false);
+                    mp.set_preview_mark(fallback_mark.into());
+                }
+            }
+
+            mp.set_spectate_enabled(!selected.spectators.unavailable());
+            mp.set_join_enabled(matches!(join, JoinFor::Now | JoinFor::SitsOut(_) | JoinFor::NeedsGame(_)));
+            mp.set_join_label(match join {
+                JoinFor::NeedsGame(family) => add_game_label(family),
+                _ => "JOIN",
+            }.into());
+        } else {
+            mp.set_has_selected_server(false);
+            mp.set_has_preview_image(false);
+            mp.set_spectate_enabled(false);
+            mp.set_join_enabled(false);
+            mp.set_join_label("JOIN".into());
+        }
+
+        mp.set_footer_focus(shell.page.browser.focus as i32);
+    }
+
+    fn sync_mp_host(&mut self, shell: &ShellHost) {
+        let mp = self.root.global::<MpModel>();
+        let app = &shell.app;
+        let form = &app.host_form;
+        let config = &app.host_config;
+
+        // The field keeps what is typed; the model's password (memory only) fills it when the page
+        // opens again before the game is closed.
+        if !mp.get_host_password_focused() && mp.get_host_password().as_str() != config.password.reveal() {
+            mp.set_host_password(config.password.reveal().into());
+        }
+        if !mp.get_host_name_focused() && mp.get_host_name().as_str() != config.server_name {
+            mp.set_host_name(config.server_name.clone().into());
+        }
+        let index_of = |field: usize| {
+            app.host_choices(field).iter().position(|(v, _)| v == app.host_value(field)).unwrap_or(0) as i32
+        };
+        let upper = |choices: Vec<(String, String)>| -> Vec<SharedString> {
+            choices.iter().map(|(_, label)| SharedString::from(label.to_uppercase())).collect()
+        };
+        sync_rows(&self.mp_models.host_network, &upper(app.host_choices(1)));
+        mp.set_host_network_index(index_of(1));
+        sync_rows(&self.mp_models.host_relay, &upper(app.host_choices(5)));
+        mp.set_host_relay_index(index_of(5));
+        sync_rows(&self.mp_models.host_game, &choice_labels(&app.host_choices(9)));
+        mp.set_host_game_index(index_of(9));
+
+        // MAP, MODE and ERA: every map of the game shown, every mode and era it offers.
+        let maps = app.host_maps();
+        let picker = &form.picker;
+        let rows: Vec<Vec<String>> = maps
+            .iter()
+            .map(|m| if m.any_playable() { vec![m.name.clone()] } else { vec![m.name.clone(), "NOT YET".to_string()] })
+            .collect();
+        sync_cells(&self.mp_models.host_maps, &self.mp_models.host_maps_shown, rows);
+        mp.set_host_map_index(picker.map.min(maps.len().saturating_sub(1)) as i32);
+        mp.set_host_all_maps(picker.all);
+        let modes: Vec<PickTick> = picker
+            .modes(&maps)
+            .iter()
+            .map(|m| PickTick { label: m.label.clone().into(), ticked: picker.mode_ticked(&maps, &m.code), playable: !m.playable.is_empty() })
+            .collect();
+        sync_rows(&self.mp_models.host_modes, &modes);
+        let eras: Vec<PickTick> = picker
+            .eras(&maps)
+            .into_iter()
+            .map(|(code, label, playable)| PickTick { ticked: picker.era_ticked(&maps, &code), label: label.into(), playable })
+            .collect();
+        sync_rows(&self.mp_models.host_eras, &eras);
+        let (title, line) = if maps.is_empty() {
+            (host::game_name(picker.family).to_string(), host::catalog_note(picker.family).to_string())
+        } else {
+            picker::description(picker, &maps)
+        };
+        mp.set_host_desc_title(title.into());
+        mp.set_host_desc_line(line.into());
+        let picture = picker::picture(picker, &maps);
+        // Without a picture, the frame names the map's game (as GAME INFO does), never an empty box.
+        let mark = match (&picture, maps.get(picker.map)) {
+            (None, Some(map)) if !picker.all => host::game_name(map.family),
+            _ => "",
+        };
+        if mp.get_host_picture_mark().as_str() != mark {
+            mp.set_host_picture_mark(mark.into());
+        }
+        let mut host_shown = self.mp_models.host_picture.borrow_mut();
+        match picture {
+            None => {
+                if host_shown.is_some() {
+                    mp.set_host_has_picture(false);
+                    mp.set_host_picture(Default::default());
+                    *host_shown = None;
+                }
+            }
+            Some(path) => {
+                let already_ready = host_shown
+                    .as_ref()
+                    .is_some_and(|(cur, ready)| *ready && *cur == path);
+                if !already_ready {
+                    match self.pictures.get_file(&path) {
+                        PictureLookup::Ready(image) => {
+                            mp.set_host_has_picture(image.is_some());
+                            mp.set_host_picture(image.unwrap_or_default());
+                            *host_shown = Some((path, true));
+                        }
+                        PictureLookup::Pending => {
+                            if host_shown.as_ref().map(|(cur, _)| cur.as_str())
+                                != Some(path.as_str())
+                            {
+                                mp.set_host_has_picture(false);
+                                mp.set_host_picture(Default::default());
+                                *host_shown = Some((path, false));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(host_shown);
+
+        // PLAYLIST: each battle with its game, both games in one list.
+        let rows = playlist_cells(&app.data, &config.playlist);
+        sync_cells(&self.mp_models.host_playlist, &self.mp_models.host_playlist_shown, rows);
+        mp.set_host_playlist_index(picker.entry as i32);
+        mp.set_host_playlist_summary(host::playlist_summary(&config.playlist).into());
+        let mut ready: Vec<SharedString> = vec!["TAKE A READY-MADE LIST".into()];
+        ready.extend(host::ReadyMade::ALL.iter().map(|r| SharedString::from(r.label())));
+        sync_rows(&self.mp_models.host_ready, &ready);
+        mp.set_host_ready_index(0);
+
+        // SETTINGS: the pages down the left and the controls of the one shown.
+        let pages = match_pages::Page::of(true);
+        let labels: Vec<SharedString> = pages.iter().map(|p| SharedString::from(p.label())).collect();
+        sync_rows(&self.mp_models.host_pages, &labels);
+        mp.set_host_page_index(form.page.and_then(|page| pages.iter().position(|p| *p == page)).map_or(-1, |i| i as i32));
+        if let Some(page) = form.page {
+            let settings: Vec<SettingRow> = match_pages::controls(page)
+                .map(|c| setting_row(c, &config.settings))
+                .collect();
+            sync_rows(&self.mp_models.host_settings, &settings);
+        }
+
+        // CONNECTION: how players reach this host, in plain words.
+        let lines: Vec<HostLine> = host::connection_lines(&form.connection)
+            .into_iter()
+            .map(|l| HostLine { label: l.label.into(), text: l.text.into(), warn: l.warn })
+            .collect();
+        sync_rows(&self.mp_models.host_lines, &lines);
+
+        let (status_text, status_err) = match &form.error {
+            Some(err) => (err.clone(), true),
+            None => (String::new(), false),
+        };
+        mp.set_host_status_text(status_text.into());
+        mp.set_host_status_error(status_err);
+        mp.set_host_busy(false);
+        mp.set_host_focus(form.focus as i32);
+    }
+
+    fn sync_mp_direct(&mut self, shell: &ShellHost) {
+        let mp = self.root.global::<MpModel>();
+        if !mp.get_direct_addr_focused()
+            && mp.get_direct_address().as_str() != shell.app.direct_connect_draft
+        {
+            mp.set_direct_address(shell.app.direct_connect_draft.clone().into());
+        }
+        if !mp.get_direct_port_focused()
+            && mp.get_direct_port().as_str() != shell.app.direct_port_draft
+        {
+            mp.set_direct_port(shell.app.direct_port_draft.clone().into());
+        }
+        mp.set_direct_status_text("".into());
+        mp.set_direct_status_error(false);
+        mp.set_direct_focus(shell.app.direct_field as i32);
+    }
+
+    pub(super) fn drain_mp_action(
+        &mut self,
+        action: MpAction,
+        sh: &mut ShellHost,
+        settings: &mut AppSettingsStore,
+        audio_router: &SharedAudioRouter,
+    ) -> Option<ShellTransition> {
+        let was_notice = sh.app.mp_needs_notice;
+        let prev_screen = sh.app.current_screen();
+
+        match action {
+            MpAction::TabCreate => {
+                sh.app.request_host();
+            }
+            MpAction::SourceSelected(idx) => {
+                let source = if idx == 1 {
+                    Source::Lan
+                } else {
+                    Source::Internet
+                };
+                sh.browser.set_source(source);
+                sh.sync_page_browser();
+            }
+            MpAction::SearchEdited(val) | MpAction::SearchSubmitted(val) => {
+                sh.browser.set_filter(FilterUpdate::Name(val));
+                sh.sync_page_browser();
+            }
+            MpAction::MapSelected(idx) => {
+                let map_id = if idx <= 0 {
+                    "all".to_string()
+                } else {
+                    sh.app
+                        .data
+                        .maps
+                        .iter()
+                        .filter(|m| m.extracted != Some(false))
+                        .nth((idx - 1) as usize)
+                        .map(|m| m.browser_id().into_owned())
+                        .unwrap_or_else(|| "all".into())
+                };
+                sh.browser.set_filter(FilterUpdate::Map(map_id));
+                sh.sync_page_browser();
+            }
+            MpAction::EraSelected(idx) => {
+                let era = match idx {
+                    1 => "cw",
+                    2 => "gcw",
+                    _ => "all",
+                };
+                sh.browser.set_filter(FilterUpdate::Era(era.into()));
+                sh.sync_page_browser();
+            }
+            MpAction::PingSelected(idx) => {
+                let ping = PingFilter::ALL
+                    .get(idx.max(0) as usize)
+                    .copied()
+                    .unwrap_or(PingFilter::Any);
+                sh.browser.set_filter(FilterUpdate::Ping(ping));
+                sh.sync_page_browser();
+            }
+            MpAction::ModsSelected(idx) => {
+                let mods = match idx {
+                    1 => bfe_online::ModsFilter::ClassicOnly,
+                    2 => bfe_online::ModsFilter::ModdedOnly,
+                    _ => bfe_online::ModsFilter::All,
+                };
+                sh.browser.set_filter(FilterUpdate::Mods(mods));
+                sh.sync_page_browser();
+            }
+            MpAction::ToggleHideFull => {
+                let next = !sh.browser.filters().hide_full;
+                sh.browser.set_filter(FilterUpdate::HideFull(next));
+                sh.sync_page_browser();
+            }
+            MpAction::ToggleHideEmpty => {
+                let next = !sh.browser.filters().hide_empty;
+                sh.browser.set_filter(FilterUpdate::HideEmpty(next));
+                sh.sync_page_browser();
+            }
+            MpAction::SortBy(col) => {
+                if let Some(&column) = SortColumn::ALL.get(col.max(0) as usize) {
+                    sh.browser.sort_by(column);
+                    sh.sync_page_browser();
+                }
+            }
+            MpAction::RowSelected(idx) => {
+                let id = sh
+                    .browser
+                    .rows()
+                    .get(idx.max(0) as usize)
+                    .map(|s| s.id.clone());
+                if let Some(id) = id {
+                    sh.browser.select(Some(&id));
+                }
+                sh.page.browser.focus = 0;
+                sh.sync_page_browser();
+            }
+            MpAction::RowDoubleClicked(idx) => {
+                let server = sh
+                    .browser
+                    .rows()
+                    .get(idx.max(0) as usize)
+                    .map(|s| (*s).clone());
+                if let Some(server) = server {
+                    sh.browser.select(Some(&server.id));
+                    sh.page.browser.focus = 0;
+                    sh.sync_page_browser();
+                    sh.join_or_add_game(server);
+                }
+            }
+            MpAction::ReviewNotice => {
+                sh.app.popup = Some(bfe_shell::screens::ShellApp::online_notice());
+            }
+            MpAction::Refresh => {
+                sh.browser_footer_action(1);
+            }
+            MpAction::DirectConnect => {
+                sh.browser_footer_action(2);
+            }
+            MpAction::SpectateSelected => { sh.watch_selected(); }
+            MpAction::JoinSelected => {
+                sh.browser_footer_action(3);
+            }
+            MpAction::Back => {
+                sh.browser_footer_action(0);
+            }
+            MpAction::OpenSponsorUrl(_url) => {}
+            MpAction::HostNameEdited(val) => {
+                sh.app.host_config.server_name = val;
+                sh.app.host_form.error = None;
+            }
+            MpAction::HostPasswordEdited(typed) => {
+                sh.app.host_config.password = typed;
+                sh.app.host_form.error = None;
+            }
+            MpAction::HostNetworkSelected(idx) => {
+                sh.app.host_form.choice = Some(1);
+                sh.app.host_control(HostControl::Choice(idx.max(0) as usize));
+            }
+            MpAction::HostRelaySelected(idx) => {
+                sh.app.host_form.choice = Some(5);
+                sh.app.host_control(HostControl::Choice(idx.max(0) as usize));
+            }
+            MpAction::HostGameSelected(idx) => {
+                sh.app.host_form.choice = Some(9);
+                sh.app.host_control(HostControl::Choice(idx.max(0) as usize));
+            }
+            MpAction::HostMapSelected(idx) => sh.app.host_control(HostControl::Map(idx.max(0) as usize)),
+            MpAction::HostSelectAll => sh.app.host_control(HostControl::SelectAll),
+            MpAction::HostModeToggled(idx) => sh.app.host_control(HostControl::Mode(idx.max(0) as usize)),
+            MpAction::HostEraToggled(idx) => sh.app.host_control(HostControl::Era(idx.max(0) as usize)),
+            MpAction::HostAdd => sh.app.host_control(HostControl::AddMaps),
+            MpAction::HostPlaylistSelected(idx) => sh.app.host_control(HostControl::Entry(idx.max(0) as usize)),
+            MpAction::HostRemove => sh.app.host_control(HostControl::Remove),
+            MpAction::HostRemoveAll => sh.app.host_control(HostControl::RemoveAll),
+            MpAction::HostMove(delta) => sh.app.host_control(HostControl::Move(delta as isize)),
+            MpAction::HostReadySelected(idx) => {
+                // The select's first row is its prompt; the lists follow it.
+                if idx > 0 {
+                    sh.app.host_form.choice = Some(10);
+                    sh.app.host_control(HostControl::Choice(idx as usize - 1));
+                }
+            }
+            MpAction::HostPageChosen(idx) => {
+                sh.app.host_control(HostControl::Page(usize::try_from(idx).ok()));
+            }
+            MpAction::HostSettingStepped(idx, delta) => {
+                let control = sh.app.host_form.page.and_then(|page| match_pages::controls(page).nth(idx.max(0) as usize));
+                if let Some(control) = control {
+                    let value = stepped_value(control, &sh.app.host_config.settings, delta);
+                    sh.app.host_control(HostControl::Setting(control.id.to_string(), value));
+                }
+            }
+            MpAction::HostSettingMoved(idx, fraction) => {
+                let control = sh.app.host_form.page.and_then(|page| match_pages::controls(page).nth(idx.max(0) as usize));
+                if let Some((control, value)) = control.and_then(|c| moved_value(c, fraction).map(|v| (c, v))) {
+                    sh.app.host_control(HostControl::Setting(control.id.to_string(), value));
+                }
+            }
+            MpAction::HostSubmit => {
+                sh.app.host_control(HostControl::Start);
+            }
+            MpAction::HostClose => {
+                sh.app.host_control(HostControl::Cancel);
+            }
+            MpAction::DirectAddressEdited(val) => {
+                sh.app.direct_connect_draft = val;
+                sh.app.direct_field = 0;
+            }
+            MpAction::DirectPortEdited(val) => {
+                let digits: String = val
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .take(5)
+                    .collect();
+                sh.app.direct_port_draft = digits;
+                sh.app.direct_field = 1;
+            }
+            MpAction::DirectSpectate => sh.app.submit_direct(true),
+            MpAction::DirectSubmit => {
+                sh.app.accept(&mut sh.browser);
+            }
+            MpAction::DirectCancel => {
+                sh.app.back();
+            }
+            MpAction::PasswordEdited(typed) => sh.app.password_edited(typed.reveal()),
+            MpAction::PasswordSubmit => sh.app.password_submit(),
+            MpAction::PasswordCancel => sh.app.password_cancel(),
+            MpAction::NoticeAccept(version) => {
+                // The earlier build refuses a notice whose version differs from the one
+                // it was opened for (`onlineNotice`).
+                let mp = self.root.global::<MpModel>();
+                if mp.get_notice_busy() {
+                    return None;
+                }
+                if version.as_str() != ONLINE_NOTICE_VERSION {
+                    mp.set_notice_status_text(
+                        "Your choice could not be saved. The notice has changed. Close this dialog and open it again."
+                            .into(),
+                    );
+                    mp.set_notice_status_error(true);
+                    return None;
+                }
+                // Draw one frame of `Saving your choice…` with both buttons
+                // disabled before the write while it awaits.
+                mp.set_notice_status_text("Saving your choice\u{2026}".into());
+                mp.set_notice_status_error(false);
+                mp.set_notice_busy(true);
+                self.actions
+                    .borrow_mut()
+                    .push(UiAction::Mp(MpAction::NoticeCommit));
+                return None;
+            }
+            MpAction::NoticeCommit => {
+                let mp = self.root.global::<MpModel>();
+                let saved = default_consent_path()
+                    .ok_or_else(|| "No application data folder is available.".to_string())
+                    .and_then(|path| write_online_consent(&path));
+                mp.set_notice_busy(false);
+                match saved {
+                    Ok(_) => {
+                        mp.set_notice_status_text("".into());
+                        if let Some(PopupState::OnlineNotice {
+                            selected_accept, ..
+                        }) = &mut sh.app.popup
+                        {
+                            *selected_accept = true;
+                        }
+                        sh.app.accept(&mut sh.browser);
+                    }
+                    Err(cause) => {
+                        mp.set_notice_status_text(
+                            format!("Your choice could not be saved. {cause}").into(),
+                        );
+                        mp.set_notice_status_error(true);
+                        return None;
+                    }
+                }
+            }
+            MpAction::NoticeDecline => {
+                if let Some(PopupState::OnlineNotice {
+                    selected_accept, ..
+                }) = &mut sh.app.popup
+                {
+                    *selected_accept = false;
+                }
+                sh.app.accept(&mut sh.browser);
+            }
+        }
+
+        sh.browser.privacy_accepted = !sh.app.mp_needs_notice;
+        let entered_list = matches!(
+            sh.app.current_screen(),
+            ScreenId::MultiplayerList(MultiplayerKind::Online) | ScreenId::Multiplayer
+        ) && prev_screen != sh.app.current_screen();
+        if (was_notice && !sh.app.mp_needs_notice)
+            || (entered_list && !sh.browser.is_refresh_in_flight())
+        {
+            sh.browser.trigger_refresh();
+            sh.sync_page_browser();
+        }
+        sh.flush_events(settings, audio_router)
+    }
+}
+
+
+/// A 2005 battle's mode as the browser names it: in the game's own words, from
+/// the player's prepared strings or, without them, the game's names
+/// (`bfe_family::swbf2::mode_name`), else its code.
+fn swbf2_mode_name(data: &bfe_shell::data::ShellData, map: &str, era: &str, mode: &str) -> String {
+    let id = bfe_family::swbf2::bare_map(map).unwrap_or(map);
+    let ours = data.maps.iter()
+        .find(|m| m.family == bfe_family::GameFamily::Swbf2 && m.id == id)
+        .and_then(|m| m.eras.get(era))
+        .and_then(|e| e.modes.iter().find(|m| m.code == mode))
+        .map(|m| m.label.clone());
+    ours.unwrap_or_else(|| bfe_family::swbf2::mode_name(mode).unwrap_or(mode).to_ascii_uppercase())
+}

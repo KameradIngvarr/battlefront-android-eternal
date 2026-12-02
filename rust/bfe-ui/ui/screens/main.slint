@@ -1,0 +1,355 @@
+import { Theme, ControlState, MenuSound } from "../theme.slint";
+import { Motion } from "../motion.slint";
+import { PageButton, ButtonVariant } from "../components/button.slint";
+import { InputField, SelectField } from "../components/field.slint";
+import { PageText, Wordmark, TextRole } from "../components/typography.slint";
+import { PopupBox, PageDialog, OfferDialog } from "../components/dialog.slint";
+import { BackdropMovies } from "../components/media.slint";
+import { PageScrim, PageDim, PagePattern } from "../components/scrim.slint";
+import { ScreenFrame, ScreenLayout } from "../components/screen-frame.slint";
+
+export struct MenuRowItem {
+    id: string,
+    label: string,
+    disabled: bool,
+}
+
+// Top-right look selector.
+export component ThemePicker inherits Rectangle {
+    in-out property <int> current-index: 2;
+    in-out property <bool> open: false;
+    callback theme-selected(int);
+    width: 243px;
+    height: 39px;
+    HorizontalLayout {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        spacing: 10px;
+        alignment: end;
+        PageText {
+            role: TextRole.label;
+            text: "THEME";
+            font-size: 12px;
+            letter-spacing: 0.24 * 12px;
+            color: Theme.page-theme-label;
+        }
+        field := SelectField {
+            width: 178px;
+            height: 39px;
+            uppercase: false;
+            choices: ["Battlefront (2004)", "Battlefront II (2005)", "Eternal"];
+            current-index <=> root.current-index;
+            open <=> root.open;
+            selection-changed(idx) => { root.theme-selected(idx); }
+        }
+    }
+}
+
+// Title gate screen.
+export component GateScreen inherits Rectangle {
+    in property <string> prompt-text: "PRESS ANY KEY OR CLICK TO BEGIN";
+    in property <float> prompt-opacity: 1.0;
+    in property <bool> use-underlay: true;
+    in property <image> movie-frame;
+    callback unlocked();
+    BackdropMovies {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        current-frame: root.movie-frame;
+        use-underlay: root.use-underlay;
+    }
+    if !root.use-underlay: PagePattern { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    if !root.use-underlay: PageScrim { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    Wordmark {
+        x: (parent.width - self.width) / 2;
+        y: 16 * Theme.vh;
+    }
+    PageText {
+        x: 0px;
+        y: 74 * Theme.vh;
+        width: parent.width;
+        role: TextRole.prompt;
+        text: root.prompt-text;
+        opacity: root.prompt-opacity;
+    }
+    TouchArea {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.unlocked(); }
+    }
+}
+
+// Main menu screen (main()).
+export component MainMenuScreen inherits Rectangle {
+    in property <[MenuRowItem]> rows;
+    in property <int> selected-index: 0;
+    in property <string> version-text;
+    // What the updater does, one discreet line above the version line (empty: nothing to say).
+    in property <string> update-text;
+    in property <bool> use-underlay: true;
+    in property <image> movie-frame;
+    callback row-selected(int);
+    callback row-activated(int);
+    property <length> button-width: min(400px, 30 * Theme.vw) - 16px;
+    BackdropMovies {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        current-frame: root.movie-frame;
+        use-underlay: root.use-underlay;
+    }
+    if !root.use-underlay: PagePattern { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    if !root.use-underlay: PageScrim { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    logo := Wordmark {
+        x: (parent.width - self.width) / 2;
+        y: 16 * Theme.vh;
+    }
+    property <int> row-count: max(1, root.rows.length);
+    property <length> row-top: min(logo.y + logo.height + 6.5 * Theme.vh + 4px,
+        max(logo.y + logo.height + 4px, root.height - 24px - row-count * (Theme.button-height + Theme.bfe-gap)));
+    property <length> row-gap: min(Theme.bfe-gap, max(2px,
+        (root.height - row-top - 22px - row-count * Theme.button-height) / max(1, row-count - 1)));
+    property <length> row-height: min(Theme.button-height,
+        (root.height - row-top - 22px - (row-count - 1) * row-gap) / row-count);
+    // The earlier build's .bfe-rows is as wide as its widest button (never under min(400px, 30vw), never over 86vw), and
+    // every button fills it: a layout's preferred width is its widest child's.
+    m-main := VerticalLayout { visible: false; x: 0px; y: 0px; for item in root.rows: PageButton { label: item.label; } }
+    VerticalLayout {
+        x: (parent.width - self.width) / 2;
+        y: root.row-top;
+        width: min(max(root.button-width, m-main.preferred-width), 86 * Theme.vw - 16px);
+        spacing: root.row-gap;
+        for item[index] in root.rows: PageButton {
+            width: parent.width; height: root.row-height;
+            label: item.label;
+            disabled: item.disabled;
+            highlighted: index == root.selected-index && !item.disabled;
+            selected => { root.row-selected(index); }
+            activated => { root.row-activated(index); }
+        }
+    }
+    version := PageText {
+        x: parent.width - Theme.bfe-edge - self.preferred-width;
+        y: parent.height - 14px - self.preferred-height;
+        visible: root.version-text != "";
+        role: TextRole.corner;
+        text: root.version-text;
+        horizontal-alignment: right;
+    }
+    // In a small window the rows reach the bottom corner: the line goes to the top left instead.
+    if root.update-text != "": PageText {
+        x: root.height < 520px ? Theme.bfe-edge : parent.width - Theme.bfe-edge - self.preferred-width;
+        y: root.height < 520px ? 14px : version.y - 4px - self.preferred-height;
+        role: TextRole.corner;
+        text: root.update-text;
+        horizontal-alignment: right;
+    }
+}
+
+// Profile management screen (profile()).
+export component ProfileScreen inherits Rectangle {
+    in property <string> title: "PROFILE MANAGEMENT";
+    in property <[MenuRowItem]> rows;
+    in property <int> selected-index: 1;
+    in property <bool> use-underlay: true;
+    in property <image> movie-frame;
+    callback row-selected(int);
+    callback row-activated(int);
+    callback back-activated();
+    property <length> button-width: min(400px, 30 * Theme.vw) - 16px;
+    property <length> rows-height: root.rows.length * Theme.button-height + max(0, root.rows.length - 1) * Theme.bfe-gap + 8px;
+    BackdropMovies {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        current-frame: root.movie-frame;
+        use-underlay: root.use-underlay;
+    }
+    if !root.use-underlay: PagePattern { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    if !root.use-underlay: PageScrim { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    if !root.use-underlay: PageDim { x: 0px; y: 0px; width: parent.width; height: parent.height; dimmed: true; }
+    frame := ScreenFrame {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        title: root.title;
+        layout: ScreenLayout.rows;
+        body-content-height: root.rows-height;
+        left-label: "BACK";
+        brand-visible: true;
+        left-activated => { root.back-activated(); }
+        m-profile := VerticalLayout { visible: false; x: 0px; y: 0px; for item in root.rows: PageButton { label: item.label; } }
+        VerticalLayout {
+            x: (frame.body-width - self.width) / 2;
+            y: 4px;
+            width: min(max(root.button-width, m-profile.preferred-width), 86 * Theme.vw - 16px);
+            spacing: Theme.bfe-gap;
+            for item[index] in root.rows: PageButton {
+                width: parent.width;
+                label: item.label;
+                disabled: item.disabled;
+                highlighted: index == root.selected-index && !item.disabled;
+                selected => { root.row-selected(index); }
+                activated => { root.row-activated(index); }
+            }
+        }
+    }
+}
+
+// Profile editor modal.
+export component ProfileModal inherits Rectangle {
+    in-out property <string> draft;
+    in property <string> note;
+    in property <bool> closing: false;
+    out property <bool> text-focused: field.focused;
+    callback edited(string);
+    callback saved(string);
+    callback cancelled();
+    public function focus-input() {
+        field.focus-and-select();
+    }
+    public function release-input() {
+        field.release-focus();
+    }
+    background: Theme.dialog-backdrop.transparentize(root.closing ? Motion.popup-out : 1 - Motion.popup-fade);
+    if root.visible && !root.closing: TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    PageDialog {
+        visible: root.visible;
+        opacity: root.closing ? 1 - Motion.popup-out : min(1, Motion.popup-in);
+        transform-scale: root.closing ? 1 - 0.06 * Motion.popup-out : 0.94 + 0.06 * Motion.popup-in;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        title: "PROFILE";
+        note: root.note;
+        message: "Player name ";
+        accept-label: "SAVE";
+        cancel-label: "CANCEL";
+        accepted => { if (!root.closing) { root.saved(root.draft); } }
+        cancelled => { if (!root.closing) { root.cancelled(); } }
+        field := InputField {
+            width: 217px;
+            height: 43px;
+            text <=> root.draft;
+            edited(val) => { if (!root.closing) { root.edited(val); } }
+            accepted(val) => { if (!root.closing) { root.saved(val); } }
+        }
+    }
+}
+
+// Discord Rich Presence offer modal (discordDialog).
+export component DiscordOfferModal inherits Rectangle {
+    in property <int> selected-button: 0;
+    in property <bool> closing: false;
+    callback chosen(string);
+    background: Theme.dialog-backdrop.transparentize(root.closing ? Motion.popup-out : 1 - Motion.popup-fade);
+    if !root.closing: TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    OfferDialog {
+        opacity: root.closing ? 1 - Motion.popup-out : min(1, Motion.popup-in);
+        transform-scale: root.closing ? 1 - 0.06 * Motion.popup-out : 0.94 + 0.06 * Motion.popup-in;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        eyebrow: "DISCORD";
+        title: "SHOW DISCORD FRIENDS WHAT YOU PLAY?";
+        paragraphs: [
+            "Battlefront Eternal can show “Playing Battlefront Eternal” on your Discord profile while you play. With map and server, friends also see the battle you are in and the server's name.",
+            "Nothing is sent to Discord unless you say yes.",
+            "You can change this any time in Options, Steam & Discord."
+        ];
+        PageButton {
+            label: "No thanks";
+            variant: ButtonVariant.dialog;
+            dialog-font-size: 16px;
+            width: 174px;
+            height: 48px;
+            highlighted: root.selected-button == 0;
+            accept-sound: MenuSound.back;
+            activated => { if (!root.closing) { root.chosen("off"); } }
+        }
+        PageButton {
+            label: "Game only";
+            variant: ButtonVariant.dialog;
+            dialog-font-size: 16px;
+            width: 174px;
+            height: 48px;
+            highlighted: root.selected-button == 1;
+            activated => { if (!root.closing) { root.chosen("game"); } }
+        }
+        PageButton {
+            label: "Map and server";
+            variant: ButtonVariant.accept;
+            dialog-font-size: 16px;
+            width: 199px;
+            height: 48px;
+            highlighted: root.selected-button == 2;
+            activated => { if (!root.closing) { root.chosen("full"); } }
+        }
+    }
+}
+
+// Steam non-Steam shortcut offer modal (steamDialog).
+export component SteamOfferModal inherits Rectangle {
+    in property <[string]> paragraphs: [
+        "Battlefront Eternal is added to your Steam library as a non-Steam game. With Steam open, the game then starts through Steam, so your friends see “Playing Battlefront Eternal” and Steam counts your play time.",
+        "You can remove it again in Options, Steam & Discord."
+    ];
+    in property <string> status-text;
+    in property <bool> status-error: false;
+    in property <string> accept-label: "Add to Steam";
+    in property <bool> busy: false;
+    in property <int> selected-button: 0;
+    in property <bool> closing: false;
+    callback declined();
+    callback accepted();
+    background: Theme.dialog-backdrop.transparentize(root.closing ? Motion.popup-out : 1 - Motion.popup-fade);
+    if !root.closing: TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    OfferDialog {
+        opacity: root.closing ? 1 - Motion.popup-out : min(1, Motion.popup-in);
+        transform-scale: root.closing ? 1 - 0.06 * Motion.popup-out : 0.94 + 0.06 * Motion.popup-in;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        eyebrow: "STEAM";
+        title: "SHOW STEAM FRIENDS WHEN YOU PLAY";
+        paragraphs: root.paragraphs;
+        status-text: root.status-text;
+        status-error: root.status-error;
+        PageButton {
+            label: "Not now";
+            variant: ButtonVariant.dialog;
+            dialog-font-size: 16px;
+            width: 283px;
+            height: 48px;
+            disabled: root.busy;
+            highlighted: root.selected-button == 0 && !root.busy;
+            accept-sound: MenuSound.back;
+            activated => { if (!root.closing) { root.declined(); } }
+        }
+        PageButton {
+            label: root.accept-label;
+            variant: ButtonVariant.accept;
+            dialog-font-size: 16px;
+            width: 283px;
+            height: 48px;
+            disabled: root.busy;
+            highlighted: root.selected-button == 1 && !root.busy;
+            activated => { if (!root.closing) { root.accepted(); } }
+        }
+    }
+}
+
+// Confirmation / notice popup modal.
+export component ShellPopupModal inherits Rectangle {
+    in property <string> message;
+    in property <string> accept-label: "OK";
+    in property <string> middle-label;
+    in property <string> cancel-label;
+    in property <int> selected-button: 0;
+    callback accepted();
+    callback middle-activated();
+    callback cancelled();
+    background: Theme.popup-backdrop;
+    TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    PopupBox {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        message: root.message;
+        accept-label: root.accept-label;
+        middle-label: root.middle-label;
+        cancel-label: root.cancel-label;
+        selected-button: root.selected-button;
+        accepted => { root.accepted(); }
+        middle-activated => { root.middle-activated(); }
+        cancelled => { root.cancelled(); }
+    }
+}

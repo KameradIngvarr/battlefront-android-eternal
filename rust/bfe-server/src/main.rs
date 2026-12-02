@@ -1,0 +1,1003 @@
+//! Dedicated server CLI entrypoint, interactive configuration/admin menus, and `--serve` supervisor.
+
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bfe_server::browser_info::{browser_info_for_family, map_names};
+use bfe_server::cli::{self, Command};
+use bfe_server::config::{state_dir, ServerConfig};
+use bfe_server::identity::ServerIdentity;
+use bfe_server::local_server::LocalDedicatedServer;
+
+use bfe_server::network_contract::NetworkContract;
+use bfe_server::online_server::OnlineServer;
+use bfe_server::operator::{operator_request, OperatorControl, OperatorHttpServer, OperatorStore};
+use serde_json::{json, Value};
+
+mod rotation;
+
+/// Process-wide shutdown flag set by `SIGINT`, `SIGTERM`, or `POST /admin {"action": "stop"}`
+/// (`shutdown()`).
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Async-signal-safe handler for `SIGINT` and `SIGTERM` (`for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, shutdown)`).
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Shared service state connecting `OperatorHttpServer` (`/admin` and `/healthz`) to the active
+/// `LocalDedicatedServer` and `OnlineServer` (`serve()`).
+struct ServiceControl {
+    started_at: u64,
+    status: RwLock<String>,
+    error: RwLock<Option<String>>,
+    local: Mutex<Option<LocalDedicatedServer>>,
+    online: Mutex<Option<Arc<OnlineServer>>>,
+    restart_requested: AtomicBool,
+    rotating: AtomicBool,
+}
+
+impl OperatorControl for ServiceControl {
+    /// Returns the service lifecycle state (`status` in `serve()`).
+    fn status(&self) -> String {
+        self.status.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Returns the active 60 Hz world simulation tick (`tick` in `serve()`).
+    fn tick(&self) -> u64 {
+        self.local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|l| l.tick.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Returns the Unix millisecond timestamp when `serve()` started (`startedAt`).
+    fn started_at(&self) -> u64 {
+        self.started_at
+    }
+
+    /// Returns the latest startup or online registration error (`lastError`).
+    fn error(&self) -> Option<String> {
+        self.error.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Reports `multiplayerReady` for `GET /healthz`.
+    ///
+    /// Returns `true` if and only if `status == "running"` AND `local.ready` is `true`
+    /// (`NativeWorldHost` admitted a real world through `Context::world_admit`).
+    /// A server that serves an empty or unadmitted world must never report `multiplayerReady: true`.
+    fn multiplayer_ready(&self) -> bool {
+        let st = self.status.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if st != "running" {
+            return false;
+        }
+        self.local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|l| l.ready.load(Ordering::Acquire) && !l.worker_stopped())
+            .unwrap_or(false)
+    }
+
+    /// Returns the active `NETWORK_CONTRACT` object when `LocalDedicatedServer` is running,
+    /// or `Value::Null` in `"setup"` / `"fault"` mode (`networkContract` in `serve()`).
+    fn network_contract(&self) -> Value {
+        if self.local.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            NetworkContract::current().to_json()
+        } else {
+            Value::Null
+        }
+    }
+
+    /// Returns connected player status entries (`network?.stats() ?? []` in `handleOperator`).
+    fn players(&self) -> Vec<Value> {
+        self.local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|l| l.stats())
+            .unwrap_or_default()
+    }
+
+    /// Returns UDP endpoint transport counters (`network?.metrics()` in `handleOperator`).
+    fn transport_metrics(&self, reset: bool) -> Option<Value> {
+        let local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        let l = local.as_ref()?;
+        Some(l.transport_metrics(reset))
+    }
+
+    /// The online service's reachability facts, `null` without one (`OnlineServer::reachability`).
+    fn network(&self) -> Value {
+        let online = self.online.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        online.map_or(Value::Null, |online| online.reachability())
+    }
+
+    /// Kicks a player from the active UDP game server (`network?.kick(cmd.id, cmd.reason)`).
+    fn kick(&self, id: &str, reason: &str) {
+        if let Some(l) = self.local.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            l.kick(id, reason);
+        }
+    }
+
+    /// Broadcasts a server-wide administrative announcement (`worker.postMessage({ type: "announcement", text })`).
+    fn announce(&self, text: &str) {
+        if let Some(l) = self.local.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            l.announce(text);
+        }
+    }
+
+    /// Validates that a running match exists for `restart` (`rotate(0, RESTART_DELAY_MS)`).
+    fn restart(&self) -> Result<(), String> {
+        let st = self.status.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if st != "fault" && (st != "running" || self.local.lock().unwrap_or_else(|e| e.into_inner()).is_none()) {
+            return Err("No running match to restart".to_string());
+        }
+        if self.rotating.swap(true, Ordering::AcqRel) {
+            return Err("No running match to restart".to_string());
+        }
+        self.restart_requested.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Triggers graceful server shutdown (`shutdown()`). From here `/admin` and `/healthz` report
+    /// `"stopping"` until the operator endpoint closes, last: a host that started this server must not
+    /// take it for one still running while it unregisters and closes its sessions.
+    fn stop(&self) {
+        *self.status.write().unwrap_or_else(|e| e.into_inner()) = "stopping".to_string();
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Returns current Unix epoch time in milliseconds (`Date.now()`).
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Prints `label` and reads a single line from `stdin` (`io.question(label)`).
+fn prompt(stdin: &mut io::StdinLock<'_>, label: &str) -> io::Result<String> {
+    print!("{label}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    let n = stdin.read_line(&mut line)?;
+    if n == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Validates an edited playlist entry (`choice === "3"` in `menu()`), porting
+/// `validPlaylistEntry(entry)`: see [`bfe_server::config::valid_playlist_entry`].
+fn valid_playlist_entry(entry: &str) -> bool {
+    bfe_server::config::valid_playlist_entry(entry)
+}
+
+/// Why a first match could not start, in plain words for the admin reading the console: what the
+/// game data holds, what the playlist asks for, and the one thing to do. Other errors as they are.
+fn plain_admission(err: &str, config: &ServerConfig) -> String {
+    use bfe_family::GameFamily;
+    use bfe_server::config::{resolve_content_root_for, rotation_family};
+    let has = |family| resolve_content_root_for(&config.data, family).is_ok();
+    let menu = "the menu (run bfeserver without arguments)";
+    if err.starts_with("no prepared content found under") || err.starts_with("map ") && err.contains(" is not present in ") {
+        let wanted = config.rotation.first().map(|entry| rotation_family(entry)).unwrap_or_default();
+        let name = |family| match family {
+            GameFamily::Swbf1 => "Battlefront (2004)",
+            GameFamily::Swbf2 => "Battlefront II (2005)",
+        };
+        let other = match wanted {
+            GameFamily::Swbf1 => GameFamily::Swbf2,
+            GameFamily::Swbf2 => GameFamily::Swbf1,
+        };
+        if !has(GameFamily::Swbf1) && !has(GameFamily::Swbf2) {
+            return format!(
+                "the game data folder {} holds no prepared game files. Run the server archive's install-server.sh with --game set to your copy of the game (the folder holding GameData), or set \"data\" to a folder Battlefront Eternal prepared.",
+                config.data
+            );
+        }
+        if !has(wanted) && has(other) {
+            return format!(
+                "the playlist starts with a {} battle, and this server's game data has only {}. Put {} battles first in the playlist with {menu}, or prepare the {} game's files too.",
+                name(wanted),
+                name(other),
+                name(other),
+                name(wanted)
+            );
+        }
+        let first = config.rotation.first().map(String::as_str).unwrap_or("");
+        return format!(
+            "the playlist's first battle ({first}) is not in this server's prepared game data. Start the playlist with a battle that is there, with {menu}, or prepare that map's game."
+        );
+    }
+    if err == "rotation must contain at least one map" {
+        return format!("the playlist is empty. Add a battle to it with {menu}.");
+    }
+    if let Some(entry) = err.strip_prefix("invalid rotation entry: ") {
+        return format!(
+            "the playlist names \"{entry}\", which is not a battle (a battle reads like swbf1/nab2:rep:conquest). Correct it or take it out with {menu}."
+        );
+    }
+    err.to_string()
+}
+
+/// Interactive live server administration submenu (`async function adminMenu(io)`).
+fn admin_menu(stdin: &mut io::StdinLock<'_>, directory: &Path, port: u16) -> io::Result<()> {
+    println!(
+        "1  Status and players\n2  Kick player\n3  Ban identity\n4  Unban identity\n5  Player statistics\n6  Server message\n7  Restart match"
+    );
+    let choice = prompt(stdin, "Admin choice: ")?;
+    let request = match choice.as_str() {
+        "1" => Some(json!({"action": "status"})),
+        "2" => {
+            let id = prompt(stdin, "Identity: ")?;
+            Some(json!({"action": "kick", "id": id}))
+        }
+        "3" => {
+            let id = prompt(stdin, "Identity: ")?;
+            let hours_raw = prompt(stdin, "Hours (0 permanent): ")?;
+            let hours: f64 = hours_raw.parse().unwrap_or(0.0);
+            let reason = prompt(stdin, "Reason: ")?;
+            Some(json!({"action": "ban", "id": id, "hours": hours, "reason": reason}))
+        }
+        "4" => {
+            let id = prompt(stdin, "Identity: ")?;
+            Some(json!({"action": "unban", "id": id}))
+        }
+        "5" => {
+            let id = prompt(stdin, "Identity (blank for recent players): ")?;
+            if id.is_empty() {
+                Some(json!({"action": "stats"}))
+            } else {
+                Some(json!({"action": "stats", "id": id}))
+            }
+        }
+        "6" => {
+            let text = prompt(stdin, "Message: ")?;
+            Some(json!({"action": "message", "text": text}))
+        }
+        "7" => Some(json!({"action": "restart"})),
+        _ => None,
+    };
+    if let Some(req) = request {
+        match operator_request(directory, &req, port) {
+            Ok(resp) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string())
+                );
+            }
+            Err(err) => {
+                eprintln!("{err}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Interactive dedicated server configuration and control menu (`async function menu()`).
+/// Interactive top-level TUI menu porting `menu(dir, port)`.
+///
+/// Displays current `ServerConfig` values (server name, ports, visibility, master directory URL,
+/// content directory, rotation) and lets the operator edit settings, start `serve()`, or enter
+/// `admin_menu()`.
+fn menu(directory: &Path, operator_port: u16) -> Result<(), String> {
+    // The menu saves after every choice: a config.json it cannot read is reported, never
+    // replaced with the defaults.
+    let mut config = ServerConfig::load_checked(directory)
+        .map_err(|e| format!("{e}\nFix or move the file; the menu does not overwrite it."))?;
+    if !bfe_server::config::config_exists_in(directory) {
+        let _ = config.save_to_dir(directory);
+    }
+    let stdin = io::stdin();
+    let mut handle = stdin.lock();
+    loop {
+        println!(
+            "\nBattlefront Eternal Dedicated Server\n1  Server name: {}\n2  Data directory: {}\n3  Playlist: {}\n4  Online listing: {}\n5  Relay policy: {}\n6  Global bans: {}\n7  Show config file\n9  Live server admin\na  Bots: {}\n0  Start server\nq  Quit",
+            config.name,
+            if config.data.is_empty() {
+                "(not configured)"
+            } else {
+                &config.data
+            },
+            config.rotation.join(", "),
+            if config.online_notice_accepted {
+                &config.master
+            } else {
+                "off"
+            },
+            config.relay_policy,
+            if config.honor_global_bans { "on" } else { "off" },
+            config.ai
+        );
+        let Ok(choice) = prompt(&mut handle, "Choice: ") else {
+            break;
+        };
+        if choice == "q" {
+            break;
+        }
+        if choice == "0" {
+            let _ = config.save_to_dir(directory);
+            if let Err(err) = serve(directory, operator_port) {
+                eprintln!("{err}");
+            }
+            break;
+        }
+        match choice.as_str() {
+            "1" => {
+                if let Ok(name) = prompt(&mut handle, "Server name: ") {
+                    let trimmed: String = name.trim().chars().take(80).collect();
+                    if !trimmed.is_empty() {
+                        config.name = trimmed;
+                    }
+                }
+            }
+            "2" => {
+                if let Ok(d) = prompt(&mut handle, "Prepared game data directory: ") {
+                    if !d.trim().is_empty() {
+                        if config.data.is_empty() && config.rotation == bfe_server::config::default_rotation() {
+                            config.rotation = bfe_server::config::library_rotation(d.trim());
+                        }
+                        config.data = fs::canonicalize(d.trim())
+                            .unwrap_or_else(|_| PathBuf::from(d.trim()))
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                }
+            }
+            "3" => {
+                if let Ok(r) = prompt(
+                    &mut handle,
+                    "Comma-separated game/map:side:mode entries (for example swbf1/nab2:rep:conquest or swbf2/tat2:gcw:eli): ",
+                ) {
+                    let entries: Vec<String> = r
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !entries.is_empty() && entries.iter().all(|e| valid_playlist_entry(e)) {
+                        config.rotation = entries;
+                    } else {
+                        println!("Invalid playlist entry.");
+                    }
+                }
+            }
+            "4" => {
+                println!(
+                    "Online play processes your IP for connectivity and abuse prevention. Independent hosts and relays process connection metadata. Location sharing remains off."
+                );
+                if let Ok(ans) = prompt(&mut handle, "Accept online processing? Type yes: ") {
+                    config.online_notice_accepted = ans == "yes";
+                    if config.online_notice_accepted {
+                        if let Ok(u) = prompt(&mut handle, "Master URL: ") {
+                            if !u.starts_with("https://") {
+                                eprintln!("HTTPS required");
+                            } else {
+                                config.master = u;
+                            }
+                        }
+                    }
+                }
+            }
+            "5" => {
+                if let Ok(p) = prompt(&mut handle, "auto, never, or always: ") {
+                    if matches!(p.as_str(), "auto" | "never" | "always") {
+                        config.relay_policy = p;
+                    } else {
+                        println!("Unknown relay policy {p:?}: unchanged.");
+                    }
+                }
+            }
+            "6" => {
+                if let Ok(ans) = prompt(&mut handle, "Honor global bans? yes/no: ") {
+                    config.honor_global_bans = ans == "yes";
+                }
+            }
+            "7" => {
+                if let Ok(pretty) = serde_json::to_string_pretty(&config.to_json_value()) {
+                    println!("{pretty}");
+                }
+            }
+            "9" => {
+                let _ = admin_menu(&mut handle, directory, operator_port);
+            }
+            "a" => {
+                if let Ok(mode) = prompt(&mut handle, "Bots: enhanced, classic, or off: ") {
+                    if matches!(mode.as_str(), "enhanced" | "classic" | "off") {
+                        config.ai = mode;
+                    } else {
+                        println!("Unknown bot mode {mode:?}: unchanged.");
+                    }
+                }
+            }
+            _ => {}
+        }
+        let _ = config.save_to_dir(directory);
+    }
+    Ok(())
+}
+
+/// Launch each round through the same admission, LAN and online setup.
+/// rotate closes the previous listeners before invoking launch again;
+/// the fresh host must advertise the token sent in the match notification.
+fn launch_match(
+    directory: &Path,
+    config: &ServerConfig,
+    operator: &Arc<OperatorStore>,
+    control: &Arc<ServiceControl>,
+    started_at: u64,
+    start: bfe_server::local_server::MatchStart<'_>,
+    port: Option<bfe_server::local_server::GamePort>,
+) -> Result<(), String> {
+    *control.status.write().unwrap_or_else(|e| e.into_inner()) = "loading".to_string();
+    let identity = ServerIdentity::load(directory)?;
+    let op_for_ban = Arc::clone(operator);
+    let online_for_ban = Arc::clone(control);
+    // Combined ban predicate (`isBanned(id)`): checks local `operator.sqlite` bans and global master bans.
+    let is_banned = move |peer_id: &str| -> bool {
+        if op_for_ban.banned(peer_id) {
+            return true;
+        }
+        if let Some(online) = online_for_ban.online.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if online.globally_banned(peer_id) {
+                return true;
+            }
+        }
+        false
+    };
+    let op_for_score = Arc::clone(operator);
+    let on_score =
+        move |match_id: &str, id: &str, name: &str, kills: i64, deaths: i64, points: i64| {
+            let _ = op_for_score.scores(
+                match_id,
+                &[bfe_server::operator::ScoreInput {
+                    id: id.to_string(),
+                    name: Some(name.to_string()),
+                    kills,
+                    deaths,
+                    points,
+                }],
+            );
+        };
+
+    match LocalDedicatedServer::start_match(
+        config,
+        &identity,
+        is_banned,
+        on_score,
+        start,
+        port,
+    ) {
+        Ok(local) => {
+            let family = local.family;
+            let query = local.query.clone();
+            let content = local.content.clone();
+            let udp = Arc::clone(&local.udp);
+            // The previous battle's announcement of this one stays until the online registration
+            // names this battle too: a player who asks in between hears "next", never the old one.
+            let announced = Arc::clone(&local.udp);
+            let settle = move || {
+                if let Ok(mut udp) = announced.lock() { udp.pending_match = None; }
+            };
+            *control.local.lock().unwrap_or_else(|e| e.into_inner()) = Some(local);
+            *control.status.write().unwrap_or_else(|e| e.into_inner()) = "running".to_string();
+
+            // When the operator has accepted the online processing notice, start `OnlineServer`
+            // directory heartbeats and WebSocket rendezvous signaling (`if (config.onlineNoticeAccepted)`).
+            if config.online_notice_accepted {
+                let mut active_cfg = config.clone();
+                let content_for_listing = content.clone();
+                active_cfg.content = Some(content);
+                let names = map_names(&config.data);
+                let cfg_for_browser = active_cfg.clone();
+                let query_for_browser = query.clone();
+                let browser_fn = Arc::new(move || {
+                    browser_info_for_family(
+                        &cfg_for_browser,
+                        family,
+                        &query_for_browser,
+                        started_at,
+                        &names,
+                        now_unix_ms(),
+                    )
+                });
+                let kept = control.online.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(online) = kept {
+                    online.next_battle(query, content_for_listing, active_cfg.rotation.clone(), browser_fn);
+                    settle();
+                    return Ok(());
+                }
+                let op_ban = Arc::clone(operator);
+                let is_local_banned = Arc::new(move |id: &str| op_ban.banned(id));
+                let contract_json = NetworkContract::current().to_json();
+                match OnlineServer::new(
+                    active_cfg,
+                    directory,
+                    &contract_json,
+                    query,
+                    Some(udp),
+                    browser_fn,
+                    is_local_banned,
+                ) {
+                    Ok(online_srv) => {
+                        let online_arc = Arc::new(online_srv);
+                        match online_arc.start() {
+                            Ok(()) => {
+                                println!("Online server identity: {}", online_arc.id);
+                                *control.online.lock().unwrap_or_else(|e| e.into_inner()) = Some(online_arc);
+                            }
+                            Err(err) => {
+                                *control.error.write().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+                                eprintln!("Online registration: {err}");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        *control.error.write().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+                        eprintln!("Online registration: {err}");
+                    }
+                }
+            }
+            settle();
+        }
+        Err(err) => {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Runs the headless dedicated server (`bfeserver --serve` or the menu's Start server).
+fn serve(directory: &Path, operator_port: u16) -> Result<(), String> {
+    // SAFETY: `handle_signal` is an `extern "C"` function that only performs an atomic store to
+    // `SHUTDOWN_REQUESTED`, which is async-signal-safe under POSIX for `SIGINT` and `SIGTERM`.
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    let started_at = now_unix_ms();
+    // Why no match can start, for stderr and the health page; `fault` when the config is broken.
+    let mut not_started: Option<(&str, String)> = None;
+    let mut config = match ServerConfig::load_for_data(directory, std::env::var("BFE_DATA_DIR").ok()) {
+        Ok(config) => config,
+        Err(err) => {
+            not_started = Some(("fault", err));
+            ServerConfig::default()
+        }
+    };
+    config.replay_directory=Some(directory.join("replays"));
+    for bad in config.apply_env(|name| std::env::var(name).ok()) {
+        eprintln!("bfeserver: ignoring unusable environment value {bad}");
+    }
+    // The gate is never read from a file: it is the one this program was built
+    // with, which plays both games.
+    config.gate = bfe_family::Gate::BUILT;
+    // A game this build cannot play is refused before anything else, even before
+    // the content folder is known (the same check admission makes).
+    if not_started.is_none() {
+        if let Err(err) = bfe_server::config::check_families(&config.rotation, config.gate) {
+            not_started = Some(("fault", err));
+        }
+    }
+    if not_started.is_none() && config.data.trim().is_empty() {
+        not_started = Some((
+            "setup",
+            format!(
+                "no prepared game data yet. Run the server archive's install-server.sh with --game set to either installation or the folder holding both games to prepare it, or set \"data\" in {} (or BFE_DATA_DIR) to a folder of game files Battlefront Eternal prepared for Battlefront (2004), Battlefront II (2005) or both",
+                bfe_server::config::config_path_in(directory).display()
+            ),
+        ));
+    }
+    eprintln!("bfeserver: state directory {}", directory.display());
+    let operator = Arc::new(OperatorStore::open(directory).map_err(|err| {
+        format!(
+            "bfeserver can't write its state folder {} ({err}). Run it as the user that owns that folder, or set BFE_STATE_DIR to a folder it can write.",
+            directory.display()
+        )
+    })?);
+
+    let control = Arc::new(ServiceControl {
+        started_at,
+        status: RwLock::new("setup".to_string()),
+        error: RwLock::new(None),
+        local: Mutex::new(None),
+        online: Mutex::new(None),
+        restart_requested: AtomicBool::new(false),
+        rotating: AtomicBool::new(false),
+    });
+
+    // Bind loopback `/admin` and `/healthz` before launching the world so health probes work during `"setup"` and `"loading"`.
+    let mut op_http = OperatorHttpServer::start(
+        operator_port,
+        directory,
+        Arc::clone(&operator),
+        Arc::clone(&control) as Arc<dyn OperatorControl>,
+    )?;
+
+    if not_started.is_none() {
+        rotation::skip_missing_first(&mut config);
+    }
+    if let Some((status, why)) = not_started {
+        *control.status.write().unwrap_or_else(|e| e.into_inner()) = status.to_string();
+        *control.error.write().unwrap_or_else(|e| e.into_inner()) = Some(why.clone());
+        eprintln!("bfeserver: not hosting a match: {why}");
+    } else if let Err(err) =
+        launch_match(directory, &config, &operator, &control, started_at, bfe_server::local_server::MatchStart::New(None), None)
+    {
+        *control.status.write().unwrap_or_else(|e| e.into_inner()) = "fault".to_string();
+        *control.error.write().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+        eprintln!("bfeserver: not hosting a match: {}", plain_admission(&err, &config));
+    }
+
+    println!("bfeserver service started; control menu: bfeserver");
+    let _ = io::stdout().flush();
+
+    let mut rotation = rotation::Rotation::default();
+    let mut active_config = config.clone();
+    let mut last_recovery = None;
+    while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+        let now = std::time::Instant::now();
+        let restart = control.restart_requested.swap(false, Ordering::AcqRel);
+        if control.local.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(LocalDedicatedServer::worker_stopped) {
+            *control.status.write().unwrap_or_else(|e| e.into_inner()) = "fault".into();
+            let online = control.online.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(online) = online { online.close(); }
+            let previous = control.local.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(previous);
+            rotation = rotation::Rotation::default();
+            control.rotating.store(false, Ordering::Release);
+            config = active_config.clone();
+            if last_recovery.is_some_and(|at| now.duration_since(at) < Duration::from_secs(60)) {
+                let error = "battle stopped twice within one minute; use restart after correcting the server configuration";
+                eprintln!("bfeserver: {error}");
+                *control.error.write().unwrap_or_else(|e| e.into_inner()) = Some(error.into());
+            } else {
+                last_recovery = Some(now);
+                eprintln!("bfeserver: battle stopped unexpectedly; restarting with a fresh world and sessions");
+                *control.error.write().unwrap_or_else(|e| e.into_inner()) = None;
+                if let Err(err) = launch_match(directory, &config, &operator, &control, started_at,
+                    bfe_server::local_server::MatchStart::New(None), None) {
+                    eprintln!("bfeserver: battle recovery failed: {err}");
+                    *control.status.write().unwrap_or_else(|e| e.into_inner()) = "fault".into();
+                    *control.error.write().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                }
+            }
+            continue;
+        }
+        if restart && control.status() == "fault" {
+            let retry = ServerConfig::load_checked(directory).and_then(|mut saved| {
+                for bad in saved.apply_env(|name| std::env::var(name).ok()) {
+                    eprintln!("bfeserver: ignoring unusable environment value {bad}");
+                }
+                saved.gate = bfe_family::Gate::BUILT;
+                bfe_server::config::check_families(&saved.rotation, saved.gate)?;
+                launch_match(directory, &saved, &operator, &control, started_at,
+                    bfe_server::local_server::MatchStart::New(None), None)?;
+                config = saved.clone();
+                active_config = saved;
+                Ok(())
+            });
+            control.rotating.store(false, Ordering::Release);
+            match retry {
+                Ok(()) => {
+                    last_recovery = None;
+                    *control.error.write().unwrap_or_else(|e| e.into_inner()) = None;
+                    eprintln!("bfeserver: operator restarted the battle");
+                }
+                Err(error) => {
+                    eprintln!("bfeserver: operator restart failed: {error}");
+                    *control.status.write().unwrap_or_else(|e| e.into_inner()) = "fault".into();
+                    *control.error.write().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                }
+            }
+            continue;
+        }
+        let finished = control
+            .local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|local| local.finished.load(Ordering::Acquire));
+        if !rotation.pending() && (restart || finished) {
+            match rotation.schedule(&config, !restart, now) {
+                Ok(next) => {
+                    control.rotating.store(true, Ordering::Release);
+                    if let Some(local) = control.local.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        local.match_rotate(&next.query, next.delay_ms);
+                    }
+                    eprintln!(
+                        "battle rotation scheduled: query={} delayMs={}",
+                        next.query, next.delay_ms
+                    );
+                }
+                Err(err) => {
+                    *control.error.write().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+                    eprintln!("battle rotation failed: {err}");
+                }
+            }
+        }
+        if let Some(next) = rotation.take_ready(now) {
+            *control.status.write().unwrap_or_else(|e| e.into_inner()) = "loading".to_string();
+            // No old snapshot baseline or own-player mapping crosses rounds, but the game port
+            // outlives the battle (the next battle takes it over), and so do the online
+            // registration, its signalling connection and its relay allocations.
+            let online = control.online.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(online) = online {
+                online.hold_relays();
+            }
+            let port = control.local.lock().unwrap_or_else(|e| e.into_inner()).take().map(LocalDedicatedServer::hand_over);
+            match launch_match(
+                directory,
+                &next.config,
+                &operator,
+                &control,
+                started_at,
+                bfe_server::local_server::MatchStart::Announced {
+                    family: next.family, token: &next.token, query: &next.query,
+                },
+                port,
+            ) {
+                Ok(()) => {
+                    active_config = next.config;
+                    eprintln!("battle rotation ready: query={}", next.query);
+                }
+                Err(err) => {
+                    *control.status.write().unwrap_or_else(|e| e.into_inner()) = "fault".to_string();
+                    *control.error.write().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+                    eprintln!("battle rotation admission failed: {err}");
+                }
+            }
+            control.rotating.store(false, Ordering::Release);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Record graceful shutdown and unregistration (`shutdown()`) so `<state>/hosting.log`
+    // captures the unregistration of online directory and LAN discovery listeners when `HostController::stop`
+    // (`POST /admin {"action": "stop"}` on the operator HTTP endpoint) or `SIGINT`/`SIGTERM` terminates the service.
+    // A signal stops the service too: say so on `/admin` and `/healthz` while it winds down.
+    *control.status.write().unwrap_or_else(|e| e.into_inner()) = "stopping".to_string();
+    println!("bfeserver stopping: unregistering service and closing sessions");
+    // Step 1: If registered with the online master directory, send `DELETE /v1/servers/:id` and close the signaling WebSocket.
+    let online = control.online.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(online) = online {
+        online.close();
+        println!("bfeserver unregistered from online master directory");
+    }
+    // Step 2: Stop the 60 Hz world tick thread, `BFE-LAN/1` UDP discovery responder, `/info` HTTP listener, and UDP game port.
+    if let Some(mut local) = control.local.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        local.close();
+        println!("bfeserver unregistered local game and LAN discovery listeners");
+    }
+    // Step 3: Close the loopback `/admin` + `/healthz` listener and flush `operator.sqlite` (`OperatorStore::close`).
+    op_http.close();
+    operator.close();
+    println!("bfeserver stopped");
+    let _ = io::stdout().flush();
+    Ok(())
+}
+
+/// Check the same library and playlist the service will open before switching releases.
+fn check_saved_content(directory: &Path) -> Result<(), String> {
+    use bfe_server::config::{battle_digest, config_exists_in, entry_has_content_with, entry_root, rotation_family};
+    if !config_exists_in(directory) {
+        return Err(format!("No config.json under {}", directory.display()));
+    }
+    let mut config = ServerConfig::load_for_data(directory, std::env::var("BFE_DATA_DIR").ok())?;
+    rotation::skip_missing_first(&mut config);
+    let checked = config.check()?;
+    let mods = config.mods_path();
+    for (index, (entry, query)) in checked.rotation.iter().zip(&checked.queries).enumerate() {
+        if index == 0 && checked.fingerprint.is_some() {
+            continue;
+        }
+        if entry_has_content_with(&config.data, &mods, entry, &config.ai) {
+            battle_digest(&entry_root(&mods, &checked.library, entry, &config.ai), rotation_family(entry), query)?;
+        }
+    }
+    Ok(())
+}
+
+/// The allocator setting the server runs under: glibc gives threads their own malloc
+/// arenas, and every battle is built on a new battle thread, so a finished battle's freed
+/// memory stayed resident in an arena the next battle did not use (hundreds of MB at each
+/// battle change while players were connected). Two arenas serve the server's few threads.
+/// None when the setting, or another arena limit, is already in place, or when this
+/// process is already the one restart.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn arena_tunables(existing: Option<&str>, restarted: bool) -> Option<String> {
+    if restarted {
+        return None;
+    }
+    match existing {
+        Some(text) if text.contains("glibc.malloc.arena_max") => None,
+        Some(text) if !text.is_empty() => Some(format!("{text}:glibc.malloc.arena_max=2")),
+        _ => Some("glibc.malloc.arena_max=2".to_string()),
+    }
+}
+
+/// Set on the one restart. The loader can drop GLIBC_TUNABLES from the environment (a
+/// program started with file capabilities or set-id runs in its secure mode), so the
+/// restart is recognised by this mark rather than by the setting surviving.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const ARENA_RESTART_MARK: &str = "BFE_SERVER_ARENA_RESTART";
+
+/// glibc reads its tunables only at start: run this program again, once, with them.
+/// If the server cannot run itself again it carries on without the limit.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_allocator_arenas() {
+    use std::os::unix::process::CommandExt;
+    let restarted = std::env::var_os(ARENA_RESTART_MARK).is_some();
+    let Some(tunables) = arena_tunables(std::env::var("GLIBC_TUNABLES").ok().as_deref(), restarted) else {
+        return;
+    };
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    let mut args = std::env::args_os();
+    let name = args.next().unwrap_or_else(|| program.clone().into_os_string());
+    let error = std::process::Command::new(&program)
+        .arg0(name)
+        .args(args)
+        .env("GLIBC_TUNABLES", tunables)
+        .env(ARENA_RESTART_MARK, "1")
+        .exec();
+    eprintln!("bfeserver: running without the allocator arena limit: {error}");
+}
+
+/// CLI entry point: parses the flags in `bfe_server::cli::USAGE` and dispatches.
+fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    limit_allocator_arenas();
+    let cli = match cli::parse(std::env::args().skip(1)) {
+        Ok(cli) => cli,
+        Err(err) => {
+            eprintln!("bfeserver: {err}\n\n{}", cli::USAGE);
+            std::process::exit(2);
+        }
+    };
+    match cli.command {
+        Command::Help => {
+            print!("{}", cli::USAGE);
+            return;
+        }
+        Command::Version => {
+            println!("bfeserver 0.1.0 (pre-release)");
+            return;
+        }
+        Command::MissionRecorder(arguments) => {
+            if let Err(error) = bfe_script::tool::run(&arguments) {
+                eprintln!("bfeserver: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Command::CheckContent => {
+            if let Err(error) = check_saved_content(&cli.dir.unwrap_or_else(state_dir)) {
+                eprintln!("bfeserver: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Command::Contract => {
+            println!("{}", NetworkContract::current().to_json());
+            return;
+        }
+        _ => {}
+    }
+
+    let directory = cli.dir.unwrap_or_else(state_dir);
+    let _ = fs::create_dir_all(&directory);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700));
+    }
+
+    let operator_port = match cli::operator_port(std::env::var("PORT").ok()) {
+        Ok(port) => port,
+        Err(err) => {
+            eprintln!("bfeserver: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    match cli.command {
+        Command::Admin(raw_json) => {
+            let cmd: Value = match serde_json::from_str(&raw_json) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+            };
+            match operator_request(&directory, &cmd, operator_port) {
+                Ok(resp) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string())
+                    );
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Command::Serve => {
+            if let Err(err) = serve(&directory, operator_port) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        _ => {
+            if let Err(err) = menu(&directory, operator_port) {
+                eprintln!("bfeserver: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_arena_limit_joins_other_allocator_settings_once() {
+        assert_eq!(arena_tunables(None, false).as_deref(), Some("glibc.malloc.arena_max=2"));
+        assert_eq!(arena_tunables(Some(""), false).as_deref(), Some("glibc.malloc.arena_max=2"));
+        assert_eq!(
+            arena_tunables(Some("glibc.malloc.tcache_count=4"), false).as_deref(),
+            Some("glibc.malloc.tcache_count=4:glibc.malloc.arena_max=2")
+        );
+        // After the restart, or when the operator chose a limit, nothing changes.
+        assert_eq!(arena_tunables(Some("glibc.malloc.arena_max=2"), false), None);
+        assert_eq!(arena_tunables(Some("glibc.malloc.arena_max=6:glibc.malloc.tcache_count=4"), false), None);
+        // The restarted program stops even when the loader removed the setting it was given.
+        assert_eq!(arena_tunables(None, true), None);
+        assert_eq!(arena_tunables(Some("glibc.malloc.tcache_count=4"), true), None);
+    }
+
+    #[test]
+    fn a_stop_request_reports_stopping_at_once() {
+        let control = ServiceControl {
+            started_at: 0,
+            status: RwLock::new("running".to_string()),
+            error: RwLock::new(None),
+            local: Mutex::new(None),
+            online: Mutex::new(None),
+            restart_requested: AtomicBool::new(false),
+            rotating: AtomicBool::new(false),
+        };
+        assert_eq!(control.status(), "running");
+        control.stop();
+        // Before the service loop has even seen the request.
+        assert_eq!(control.status(), "stopping");
+        assert!(SHUTDOWN_REQUESTED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn start_up_problems_read_in_plain_words() {
+        let config = ServerConfig { data: String::new(), rotation: vec!["zzz9".to_string()], ..ServerConfig::default() };
+        let said = plain_admission("invalid rotation entry: zzz9", &config);
+        assert!(said.starts_with("the playlist names \"zzz9\", which is not a battle"), "{said}");
+        assert!(plain_admission("rotation must contain at least one map", &config).starts_with("the playlist is empty."));
+        assert_eq!(plain_admission("something else", &config), "something else");
+    }
+}

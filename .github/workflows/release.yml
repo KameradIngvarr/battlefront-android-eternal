@@ -1,0 +1,658 @@
+name: Release
+
+# Builds the native Windows and Linux desktop packages, dedicated server
+# archives and update payloads, verifies each package on its runner, and
+# attaches them to a GitHub release tagged preview-N. The project's release
+# host then signs the update channel and the APT repository and publishes the
+# release to get.battlefronteternal.com (build/publish-distribution.py).
+# GitHub-hosted runners only; no secrets beyond this workflow's own token.
+#
+# macOS: the same run builds the Mac app and checks it, its disk image and its
+# update payload. A Mac app that players can open must be signed and notarized
+# with an Apple developer certificate, which no workflow here holds, so the
+# release carries the unsigned app as one build input archive. The project's
+# signing Mac signs and notarizes it and hands the notarized files to the
+# release host, which publishes them; release-mac-files.yml then checks them
+# against the signing Mac's public key and attaches them to this release
+# (docs/desktop-updates.md). The Mac job is not
+# part of the release job: whether it fails, hangs or is slow, this run's
+# Windows and Linux release is made at the same time and with the same files
+# as without it. What it can do is what any build job here can: a hung Mac
+# job holds this run open until its timeout (60 minutes, as for the other
+# builds; it takes about 25), and the next run starts only when this one ends.
+#
+# Only a run on main publishes. The two jobs that write to the release run in
+# the `release` environment, which the repository allows only for main, and
+# pull requests never start this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Create a GitHub release after all build jobs pass"
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  PREVIEW_OFFSET: 319
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x64:
+    name: Build & Package (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev libasound2-dev \
+            libudev-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            libvulkan1 \
+            bzip2 \
+            ca-certificates \
+            curl \
+            file \
+            gnupg \
+            openssl \
+            zstd \
+            xz-utils
+
+      - name: The Rust toolchain rust/rust-toolchain.toml pins
+        working-directory: rust
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-unknown-linux-gnu
+
+      - name: Restore Cargo's downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Assign monotonically increasing preview version
+        id: meta
+        shell: bash
+        run: |
+          number=$((GITHUB_RUN_NUMBER + PREVIEW_OFFSET))
+          version="0.1.0-preview.$number"
+          tag="preview-$number"
+          commit="${GITHUB_SHA}"
+          date=$(date -u +%Y-%m-%d)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          python3 - "${version}" "${tag}" "${commit}" "${date}" <<'PY'
+          import json, pathlib, sys
+          version, tag, commit, date = sys.argv[1:5]
+          pathlib.Path("build/bfe-release.json").write_text(json.dumps({
+              "version": version,
+              "tag": tag,
+              "commit": commit,
+              "date": date,
+              "channel": "development-preview",
+          }, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Run native Rust test suites
+        working-directory: rust
+        # Several test binaries link at once, each holding its debug information in memory, and the
+        # hosted runner runs out of memory and is shut down mid-build. No debug information and two
+        # build jobs keep the step inside the runner's memory.
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_BUILD_JOBS: "2"
+        run: cargo test --locked -p sim -p bfe-render -p bfe-presentation -p bfe-pose -p content -p v8math -p jsrt -p three -p audio -p audio-decode -p basis-transcode -p bfe-environment -p audio-control -p bfe-client -p bfe-content-native -p bfe-transport -p bfe-online -p bfe-shell -p bfe-video -p bfe-desktop -p bfe-interface -p bfe-battle-ui -p bfe-server -p sim-gen -p xtask
+
+      - name: Signed distribution and native packaging regression checks
+        run: python3 -m unittest discover -s tests -p "test_distribution.py"
+
+      - name: Build native bfe-client and bfeserver (release, locked)
+        id: build
+        working-directory: rust
+        shell: bash
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-gnu --bin bfe-client --bin bfeserver
+          echo "has_server=true" >> "$GITHUB_OUTPUT"
+
+      - name: Cache toolchain downloads (linux-x64)
+        uses: actions/cache@v6
+        with:
+          path: toolchain/.downloads
+          key: toolchain-linux-x64-${{ hashFiles('build/native/fetch-toolchain.py', 'build/toolchain/ffmpeg.json') }}
+
+      - name: Fetch pinned content preparation toolchain (linux-x64)
+        run: python3 build/native/fetch-toolchain.py linux x64
+
+      - name: Stage unpacked tree, installers, server archive, and update payload
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          curl -fsSL https://get.battlefronteternal.com/downloads/updates/blobs.json -o build/known-blobs.json || echo '{"blobs":{}}' > build/known-blobs.json
+          python3 build/native/stage.py \
+            --platform linux-x64 \
+            --client-bin rust/target/x86_64-unknown-linux-gnu/release/bfe-client \
+            --server-bin rust/target/x86_64-unknown-linux-gnu/release/bfeserver \
+            --toolchain-dir toolchain/linux-x64 \
+            --out-dir release/linux-unpacked \
+            --release-json build/bfe-release.json
+          python3 build/native/package-linux.py \
+            --staged-dir release/linux-unpacked \
+            --platform linux-x64 \
+            --version "${VERSION}" \
+            --out-dir release
+          python3 build/native/server-archive.py \
+            --staged-dir release/linux-unpacked \
+            --platform linux-x64 \
+            --version "${VERSION}" \
+            --out-dir release
+          python3 build/native/update-payload.py \
+            --tree release/linux-unpacked \
+            --platform linux-x64 \
+            --version "${VERSION}" \
+            --known build/known-blobs.json \
+            --out release/update-linux-x64.tar
+
+      - name: Record compatibility scope
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          Path('release/compatibility.json').write_text(json.dumps({
+              'minimum_glibc': '2.35',
+              'minimum_glibc_arm64': '2.39',
+              'targets': ['Debian 12 and newer (arm64: 13)', 'Ubuntu 22.04 and newer (arm64: 24.04)', 'Fedora and Arch (AppImage)', 'Omarchy'],
+              'appimage_requires': ['libasound.so.2', 'libfontconfig.so.1', 'libEGL.so.1 or libGL.so.1 (Mesa or the GPU vendor)',
+                                    'Wayland: libwayland-client.so.0, libwayland-cursor.so.0, libwayland-egl.so.1, libxkbcommon.so.0',
+                                    'X11: libX11.so.6, libX11-xcb.so.1, libxcb.so.1, libXcursor.so.1, libXi.so.6, libxkbcommon-x11.so.0',
+                                    'FUSE (fusermount3) to mount it, or --appimage-extract-and-run'],
+              'qualification': 'Native package install and runtime smoke checks; GPU and gameplay qualification remains ongoing.',
+              'texture_compression': 'Bundled KTX encoder requires glibc 2.34; older systems use the existing PNG fallback.',
+          }, indent=2) + '\n', encoding='utf-8')
+          PY
+
+      - name: Verify Linux x86_64 packages and report sizes
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          python3 build/native/check-packages.py \
+            --platform linux-x64 \
+            --staged-dir release/linux-unpacked \
+            --deb "release/Battlefront-Eternal-${VERSION}-linux-amd64.deb" \
+            --install-deb \
+            --appimage "release/Battlefront-Eternal-${VERSION}-linux-x86_64.AppImage" \
+            --server-archive "release/battlefront-eternal-server_${VERSION}_linux-amd64.tar.xz" \
+            --update-payload release/update-linux-x64.tar \
+            --report-out release/size-report-linux-x64.md
+          cat release/size-report-linux-x64.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-x64
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            release/*.AppImage
+            release/*.deb
+            release/battlefront-eternal-server_*_linux-amd64.tar.xz
+            release/update-linux-x64.tar
+            release/compatibility.json
+            release/size-report-linux-x64.md
+
+  linux-arm64:
+    name: Build & Package (Linux ARM64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux ARM64 build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev libasound2-dev \
+            libudev-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            libvulkan1 \
+            bzip2 \
+            ca-certificates \
+            curl \
+            file \
+            zstd \
+            xz-utils
+
+      - name: The Rust toolchain rust/rust-toolchain.toml pins
+        working-directory: rust
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-unknown-linux-gnu
+
+      - name: Restore Cargo's downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Assign monotonically increasing preview version
+        id: meta
+        shell: bash
+        run: |
+          number=$((GITHUB_RUN_NUMBER + PREVIEW_OFFSET))
+          version="0.1.0-preview.$number"
+          tag="preview-$number"
+          commit="${GITHUB_SHA}"
+          date=$(date -u +%Y-%m-%d)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          python3 - "${version}" "${tag}" "${commit}" "${date}" <<'PY'
+          import json, pathlib, sys
+          version, tag, commit, date = sys.argv[1:5]
+          pathlib.Path("build/bfe-release.json").write_text(json.dumps({
+              "version": version,
+              "tag": tag,
+              "commit": commit,
+              "date": date,
+              "channel": "development-preview",
+          }, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Run native Rust test suites
+        working-directory: rust
+        # GNU ld on ARM64 holds every test binary's debug information in memory while several link
+        # at once, and the hosted runner runs out of memory and is shut down mid-build. No debug
+        # information and two build jobs keep the step inside the runner's memory.
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_BUILD_JOBS: "2"
+        run: cargo test --locked -p sim -p bfe-render -p bfe-presentation -p bfe-pose -p content -p v8math -p jsrt -p three -p audio -p audio-decode -p basis-transcode -p bfe-environment -p audio-control -p bfe-client -p bfe-content-native -p bfe-transport -p bfe-online -p bfe-shell -p bfe-video -p bfe-desktop -p bfe-interface -p bfe-battle-ui -p bfe-server -p sim-gen -p xtask
+
+      - name: Build native bfe-client and bfeserver (release, locked)
+        id: build
+        working-directory: rust
+        shell: bash
+        run: |
+          cargo build --release --locked --target aarch64-unknown-linux-gnu --bin bfe-client --bin bfeserver
+          echo "has_server=true" >> "$GITHUB_OUTPUT"
+
+      - name: Cache toolchain downloads (linux-arm64)
+        uses: actions/cache@v6
+        with:
+          path: toolchain/.downloads
+          key: toolchain-linux-arm64-${{ hashFiles('build/native/fetch-toolchain.py', 'build/toolchain/ffmpeg.json') }}
+
+      - name: Fetch pinned content preparation toolchain (linux-arm64)
+        run: python3 build/native/fetch-toolchain.py linux arm64
+
+      - name: Stage unpacked tree, installers, server archive, and update payload
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          curl -fsSL https://get.battlefronteternal.com/downloads/updates/blobs.json -o build/known-blobs.json || echo '{"blobs":{}}' > build/known-blobs.json
+          python3 build/native/stage.py \
+            --platform linux-arm64 \
+            --client-bin rust/target/aarch64-unknown-linux-gnu/release/bfe-client \
+            --server-bin rust/target/aarch64-unknown-linux-gnu/release/bfeserver \
+            --toolchain-dir toolchain/linux-arm64 \
+            --out-dir release/linux-arm64-unpacked \
+            --release-json build/bfe-release.json
+          python3 build/native/package-linux.py \
+            --staged-dir release/linux-arm64-unpacked \
+            --platform linux-arm64 \
+            --version "${VERSION}" \
+            --out-dir release
+          python3 build/native/server-archive.py \
+            --staged-dir release/linux-arm64-unpacked \
+            --platform linux-arm64 \
+            --version "${VERSION}" \
+            --out-dir release
+          python3 build/native/update-payload.py \
+            --tree release/linux-arm64-unpacked \
+            --platform linux-arm64 \
+            --version "${VERSION}" \
+            --known build/known-blobs.json \
+            --out release/update-linux-arm64.tar
+
+      - name: Verify Linux ARM64 packages and report sizes
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          python3 build/native/check-packages.py \
+            --platform linux-arm64 \
+            --staged-dir release/linux-arm64-unpacked \
+            --deb "release/Battlefront-Eternal-${VERSION}-linux-arm64.deb" \
+            --install-deb \
+            --appimage "release/Battlefront-Eternal-${VERSION}-linux-arm64.AppImage" \
+            --server-archive "release/battlefront-eternal-server_${VERSION}_linux-arm64.tar.xz" \
+            --update-payload release/update-linux-arm64.tar \
+            --report-out release/size-report-linux-arm64.md
+          cat release/size-report-linux-arm64.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-arm64
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            release/*.AppImage
+            release/*.deb
+            release/battlefront-eternal-server_*_linux-arm64.tar.xz
+            release/update-linux-arm64.tar
+            release/size-report-linux-arm64.md
+
+  windows:
+    name: Build & Package (Windows x64 MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The Rust toolchain rust/rust-toolchain.toml pins
+        working-directory: rust
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Restore Cargo's downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Assign monotonically increasing preview version
+        id: meta
+        shell: bash
+        run: |
+          number=$((GITHUB_RUN_NUMBER + PREVIEW_OFFSET))
+          version="0.1.0-preview.$number"
+          tag="preview-$number"
+          commit="${GITHUB_SHA}"
+          date=$(date -u +%Y-%m-%d)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          python - "${version}" "${tag}" "${commit}" "${date}" <<'PY'
+          import json, pathlib, sys
+          version, tag, commit, date = sys.argv[1:5]
+          pathlib.Path("build/bfe-release.json").write_text(json.dumps({
+              "version": version,
+              "tag": tag,
+              "commit": commit,
+              "date": date,
+              "channel": "development-preview",
+          }, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Run native Rust test suites
+        working-directory: rust
+        shell: bash
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p bfe-client -p bfe-content-native -p bfe-transport -p bfe-online -p bfe-shell -p bfe-video -p bfe-desktop -p bfe-interface -p bfe-battle-ui -p bfe-server --lib --tests
+
+      - name: Build native bfe-client.exe and bfeserver.exe (release, locked)
+        id: build
+        working-directory: rust
+        shell: bash
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc --bin bfe-client --bin bfeserver
+          echo "has_server=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned NSIS (3.11)
+        id: nsis
+        shell: bash
+        run: |
+          NSIS_VERSION="3.11"
+          choco install nsis.install --version="${NSIS_VERSION}" -y --no-progress || choco install nsis -y --no-progress || true
+          MAKENSIS_PATH=""
+          for dir in "C:/Program Files (x86)/NSIS" "C:/Program Files/NSIS" "C:/ProgramData/chocolatey/lib/nsis.install/tools" "C:/ProgramData/chocolatey/bin"; do
+            if [ -f "$dir/makensis.exe" ]; then
+              echo "$dir" >> "$GITHUB_PATH"
+              MAKENSIS_PATH="$dir/makensis.exe"
+              break
+            fi
+          done
+          if [ -z "$MAKENSIS_PATH" ]; then
+            curl -fsSL "https://downloads.sourceforge.net/project/nsis/NSIS%203/${NSIS_VERSION}/nsis-${NSIS_VERSION}.zip" -o nsis.zip
+            7z x -y -o"C:/nsis" nsis.zip >/dev/null
+            NSIS_DIR="C:/nsis/nsis-${NSIS_VERSION}"
+            echo "$NSIS_DIR" >> "$GITHUB_PATH"
+            MAKENSIS_PATH="$NSIS_DIR/makensis.exe"
+          fi
+          [ -f "$MAKENSIS_PATH" ] || { echo "Failed to install makensis.exe"; exit 1; }
+          echo "makensis=${MAKENSIS_PATH}" >> "$GITHUB_OUTPUT"
+          echo "Using makensis at ${MAKENSIS_PATH}"
+
+      - name: Cache toolchain downloads (win-x64)
+        uses: actions/cache@v6
+        with:
+          path: toolchain/.downloads
+          key: toolchain-win-x64-${{ hashFiles('build/native/fetch-toolchain.py', 'build/toolchain/ffmpeg.json') }}
+
+      - name: Fetch pinned content preparation toolchain (win-x64)
+        run: python build/native/fetch-toolchain.py win x64
+
+      - name: Stage unpacked tree, NSIS installer, and update payload
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          curl -fsSL https://get.battlefronteternal.com/downloads/updates/blobs.json -o build/known-blobs.json || echo '{"blobs":{}}' > build/known-blobs.json
+          python build/native/stage.py \
+            --platform win32-x64 \
+            --client-bin rust/target/x86_64-pc-windows-msvc/release/bfe-client.exe \
+            --server-bin rust/target/x86_64-pc-windows-msvc/release/bfeserver.exe \
+            --toolchain-dir toolchain/win-x64 \
+            --out-dir release/win-unpacked \
+            --release-json build/bfe-release.json
+          python build/native/package-windows.py \
+            --staged-dir release/win-unpacked \
+            --version "${VERSION}" \
+            --out-dir release \
+            --makensis "${{ steps.nsis.outputs.makensis }}"
+          python build/native/update-payload.py \
+            --tree release/win-unpacked \
+            --platform win32-x64 \
+            --version "${VERSION}" \
+            --known build/known-blobs.json \
+            --out release/update-win32-x64.tar
+
+      - name: Verify Windows NSIS installer and report sizes
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          python build/native/check-packages.py \
+            --platform win32-x64 \
+            --staged-dir release/win-unpacked \
+            --windows-installer "release/Battlefront-Eternal-${VERSION}-win-x64.exe" \
+            --update-payload release/update-win32-x64.tar \
+            --report-out release/size-report-win32-x64.md
+          cat release/size-report-win32-x64.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            release/*.exe
+            release/update-win32-x64.tar
+            release/size-report-win32-x64.md
+
+  macos:
+    name: Build & Package (macOS arm64)
+    # GitHub's standard Apple silicon runner: three cores, 7 GB of memory.
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The Rust toolchain rust/rust-toolchain.toml pins
+        working-directory: rust
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin
+
+      - name: Restore Cargo's downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Assign monotonically increasing preview version
+        id: meta
+        shell: bash
+        run: |
+          number=$((GITHUB_RUN_NUMBER + PREVIEW_OFFSET))
+          version="0.1.0-preview.$number"
+          tag="preview-$number"
+          commit="${GITHUB_SHA}"
+          date=$(date -u +%Y-%m-%d)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          python3 - "${version}" "${tag}" "${commit}" "${date}" <<'PY'
+          import json, pathlib, sys
+          version, tag, commit, date = sys.argv[1:5]
+          pathlib.Path("build/bfe-release.json").write_text(json.dumps({
+              "version": version,
+              "tag": tag,
+              "commit": commit,
+              "date": date,
+              "channel": "development-preview",
+          }, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Cache toolchain downloads (mac-arm64)
+        uses: actions/cache@v6
+        with:
+          path: toolchain/.downloads
+          key: toolchain-mac-arm64-${{ hashFiles('build/native/fetch-toolchain.py', 'build/toolchain/ffmpeg.json') }}
+
+      # The test suites run on macOS in the CI workflow; this job builds what ships.
+      - name: Build, package and check the app, its disk image and update payload
+        env:
+          BFE_MAC_BUILD_INPUT: "1"
+        run: |
+          bash build/ci/macos-package.sh darwin-arm64 "${{ steps.meta.outputs.version }}" release
+          cat release/size-report-darwin-arm64.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-build-input-arm64
+          retention-days: 3
+          if-no-files-found: error
+          path: release/macos-arm64-unsigned-build-input.tar.zst
+
+  release:
+    # One release with every platform's files, created only on main when all
+    # three native builds pass (a push, or workflow_dispatch with publish=true),
+    # so branch validation runs never publish a GitHub release and the release
+    # host never sees a partial release.
+    needs: [linux-x64, linux-arm64, windows]
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: source
+          sparse-checkout: build/toolchain
+
+      # The packages carry the project's LGPL build of ffmpeg (build/toolchain/ffmpeg.py): its
+      # complete source goes onto this release too, beside the files that carry the program,
+      # copied from the toolchain release by the checksums ffmpeg.json pins. The release host
+      # publishes only the files it knows by name, so these stay on GitHub.
+      - name: The source of the packages' ffmpeg
+        run: python3 source/build/toolchain/ffmpeg.py release-sources release
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.linux-x64.outputs.tag }}
+          VERSION: ${{ needs.linux-x64.outputs.version }}
+        run: |
+          rm -f release/size-report-*.md
+          ls -l release
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Development preview $VERSION" \
+            --notes "Development preview built from $GITHUB_SHA. Install it from https://battlefronteternal.com/download; installed copies update themselves once it is published there. The file macos-arm64-unsigned-build-input.tar.zst, when present, is not an installer: it is the unsigned Mac build that the project's signing Mac takes. The signed and notarized Mac disk image (Apple silicon) joins this release once the signing Mac has made it, usually within the hour. The ffmpeg-, opus- and soxr- source archives and the -build archive are the complete source of the ffmpeg the packages carry (LGPL-2.1-or-later; see THIRD-PARTY-NOTICES.md)."
+
+  release-macos:
+    # Adds the Mac build input to the release that the job above created. Kept apart from
+    # it so that a Mac build that fails or is slow never delays or changes that release.
+    needs: [linux-x64, release, macos]
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos-build-input-arm64
+          path: release
+
+      - name: Add the Mac build input to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.linux-x64.outputs.tag }}
+        run: gh release upload "$TAG" release/macos-arm64-unsigned-build-input.tar.zst --repo "$GITHUB_REPOSITORY" --clobber

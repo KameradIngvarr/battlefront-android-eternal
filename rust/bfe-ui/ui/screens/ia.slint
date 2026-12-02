@@ -1,0 +1,266 @@
+import { MapBackdropText, BackdropPlacement } from "map-backdrop.slint";
+import { Theme } from "../theme.slint";
+import { Motion } from "../motion.slint";
+import { ScreenFrame, ScreenLayout } from "../components/screen-frame.slint";
+import { PageButton, ButtonVariant } from "../components/button.slint";
+import { PageText, TextRole, LoadingPlanetText, LoadingWordText } from "../components/typography.slint";
+import { PageList, ListEntry } from "../components/list.slint";
+import { SelectField } from "../components/field.slint";
+import { BackdropMovies, PreviewFrame } from "../components/media.slint";
+import { PageScrim, PageDim, PagePattern } from "../components/scrim.slint";
+import { MenuRowItem } from "main.slint";
+import { MatchSetup, PickTick, SettingRow } from "../components/match-setup.slint";
+
+export global IaModel {
+    // The shared picker's game or ready-made list is open (Escape closes it first).
+    in-out property <bool> setup-games-open: false;
+    in-out property <bool> setup-ready-open: false;
+    // Singleplayer screen state (sp())
+    in-out property <[MenuRowItem]> sp-rows: [
+        { id: "campaign", label: "HISTORICAL CAMPAIGN (PLANNED)", disabled: true },
+        { id: "conquest", label: "GALACTIC CONQUEST (PLANNED)", disabled: true },
+        { id: "instant", label: "INSTANT ACTION", disabled: false },
+    ];
+    in-out property <int> sp-selected: 2;
+    in-out property <bool> sp-back-focused: false;
+
+    // Instant Action screen state: the shared picker's (`MatchSetup`) values.
+    in property <[string]> setup-games;
+    in-out property <int> setup-game-index: 0;
+    in property <[ListEntry]> setup-maps;
+    in-out property <int> setup-map-index: 0;
+    in property <bool> setup-all-maps: false;
+    in property <[PickTick]> setup-modes;
+    in property <[PickTick]> setup-eras;
+    in property <[ListEntry]> setup-playlist;
+    in-out property <int> setup-playlist-index: 0;
+    in property <string> setup-playlist-note;
+    in property <[string]> setup-ready-options;
+    in-out property <int> setup-ready-index: 0;
+    in property <[string]> setup-pages;
+    in property <int> setup-page-index: -1;
+    in property <[SettingRow]> setup-settings;
+    in property <string> setup-desc-title;
+    in property <string> setup-desc-line;
+    in property <image> setup-picture;
+    in property <bool> setup-has-picture: false;
+    // With a mod installed the screen offers Classic only too (the stock screen shows nothing new).
+    in property <bool> mods-installed: false;
+    in property <bool> classic-only: false;
+    callback classic-toggled();
+    callback setup-game-selected(int);
+    callback setup-map-selected(int);
+    callback setup-select-all();
+    callback setup-mode-toggled(int);
+    callback setup-era-toggled(int);
+    callback setup-add();
+    callback setup-entry-selected(int);
+    callback setup-remove();
+    callback setup-remove-all();
+    callback setup-move(int);
+    callback setup-ready-selected(int);
+    callback setup-page-chosen(int);
+    callback setup-setting-stepped(int, int);
+    callback setup-setting-moved(int, float);
+    callback setup-back();
+    callback setup-launch();
+
+    // Loading screen page overlay state (eternal & bf2 Saira planet name + tilted LOADING)
+    in-out property <bool> loading-visible: false;
+    in-out property <string> loading-planet: "";
+    in-out property <string> loading-word: "LOADING";
+
+    in-out property <bool> map-loading;
+    in-out property <string> loading-tip;
+    // A mod's map loading: its name and authors, credited on the loading screen.
+    in property <string> loading-credit: "";
+    in property <string> loading-credit-label: "A MOD";
+    in-out property <BackdropPlacement> map-placement;
+
+    // Callbacks to Rust host
+    callback sp-row-selected(int);
+    callback sp-row-activated(int);
+    callback sp-back();
+
+
+}
+
+export component SingleplayerScreen inherits Rectangle {
+    in property <bool> use-underlay: true;
+    in property <image> movie-frame;
+    property <length> button-width: min(400px, 30 * Theme.vw) - 16px;
+    property <length> rows-height: IaModel.sp-rows.length * Theme.button-height + max(0, IaModel.sp-rows.length - 1) * Theme.bfe-gap + 8px;
+    property <int> watch-sp: IaModel.sp-selected;
+    changed watch-sp => { IaModel.sp-back-focused = false; }
+    BackdropMovies {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        current-frame: root.movie-frame;
+        use-underlay: root.use-underlay;
+    }
+    if !root.use-underlay: PagePattern { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    if !root.use-underlay: PageScrim { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    sp-frame := ScreenFrame {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        title: "SINGLEPLAYER";
+        layout: ScreenLayout.rows;
+        body-content-height: root.rows-height;
+        left-label: "BACK";
+        footer-focus-on-hover: false;
+        left-highlighted: IaModel.sp-back-focused;
+        brand-visible: true;
+        left-selected => { IaModel.sp-back-focused = true; }
+        left-activated => { IaModel.sp-back(); }
+        m-sp := VerticalLayout { visible: false; x: 0px; y: 0px; for item in IaModel.sp-rows: PageButton { label: item.label; } }
+        VerticalLayout {
+            x: (sp-frame.body-width - self.width) / 2;
+            y: 4px;
+            width: min(max(root.button-width, m-sp.preferred-width), 86 * Theme.vw - 16px);
+            spacing: Theme.bfe-gap;
+            for item[index] in IaModel.sp-rows: PageButton {
+                width: parent.width;
+                label: item.label;
+                disabled: item.disabled;
+                focus-on-hover: false;
+                highlighted: !IaModel.sp-back-focused && index == IaModel.sp-selected && !item.disabled;
+                selected => { IaModel.sp-back-focused = false; IaModel.sp-selected = index; IaModel.sp-row-selected(index); }
+                activated => { IaModel.sp-back-focused = false; IaModel.sp-row-activated(index); }
+            }
+        }
+    }
+}
+
+// Instant Action: the battle picker and settings pages shared with Host a Server
+// (`MatchSetup`), without its Host page and connection panel; LAUNCH plays the playlist.
+export component InstantActionScreen inherits Rectangle {
+    in property <bool> use-underlay: true;
+    in property <image> movie-frame;
+    BackdropMovies {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        current-frame: root.movie-frame;
+        wide: true;
+        use-underlay: root.use-underlay;
+    }
+    if !root.use-underlay: PagePattern { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    if !root.use-underlay: PageScrim { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    if !root.use-underlay: PageDim { x: 0px; y: 0px; width: parent.width; height: parent.height; dimmed: true; }
+    frame := ScreenFrame {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        title: "INSTANT ACTION";
+        layout: ScreenLayout.wide;
+        left-label: "BACK";
+        middle-label: !IaModel.mods-installed ? "" : IaModel.classic-only ? "CLASSIC ONLY: ON" : "CLASSIC ONLY: OFF";
+        right-label: "LAUNCH";
+        right-disabled: IaModel.setup-playlist.length == 0;
+        footer-focus-on-hover: false;
+        left-activated => { IaModel.setup-back(); }
+        middle-activated => { IaModel.classic-toggled(); }
+        right-activated => { IaModel.setup-launch(); }
+
+        MatchSetup {
+            x: 0px;
+            y: 0px;
+            width: frame.body-width;
+            height: frame.body-height;
+            picker-leaving: Motion.leaving-panel == "ia";
+            settings-leaving: Motion.leaving-panel != "" && Motion.leaving-panel != "ia";
+            games-open <=> IaModel.setup-games-open;
+            ready-open <=> IaModel.setup-ready-open;
+            games: IaModel.setup-games;
+            game-index <=> IaModel.setup-game-index;
+            maps: IaModel.setup-maps;
+            map-index <=> IaModel.setup-map-index;
+            all-maps: IaModel.setup-all-maps;
+            modes: IaModel.setup-modes;
+            eras: IaModel.setup-eras;
+            playlist: IaModel.setup-playlist;
+            playlist-index <=> IaModel.setup-playlist-index;
+            playlist-note: IaModel.setup-playlist-note;
+            ready-options: IaModel.setup-ready-options;
+            ready-index <=> IaModel.setup-ready-index;
+            pages: IaModel.setup-pages;
+            page-index: IaModel.setup-page-index;
+            settings: IaModel.setup-settings;
+            desc-title: IaModel.setup-desc-title;
+            desc-line: IaModel.setup-desc-line;
+            picture: IaModel.setup-picture;
+            has-picture: IaModel.setup-has-picture;
+            game-selected(index) => { IaModel.setup-game-selected(index); }
+            map-selected(index) => { IaModel.setup-map-selected(index); }
+            select-all => { IaModel.setup-select-all(); }
+            mode-toggled(index) => { IaModel.setup-mode-toggled(index); }
+            era-toggled(index) => { IaModel.setup-era-toggled(index); }
+            add-maps => { IaModel.setup-add(); }
+            entry-selected(index) => { IaModel.setup-entry-selected(index); }
+            remove => { IaModel.setup-remove(); }
+            remove-all => { IaModel.setup-remove-all(); }
+            move(delta) => { IaModel.setup-move(delta); }
+            ready-selected(index) => { IaModel.setup-ready-selected(index); }
+            page-chosen(index) => { IaModel.setup-page-chosen(index); }
+            setting-stepped(index, delta) => { IaModel.setup-setting-stepped(index, delta); }
+            setting-moved(index, fraction) => { IaModel.setup-setting-moved(index, fraction); }
+        }
+    }
+}
+
+export component LoadingPageOverlay inherits Rectangle {
+    in property <string> planet-label: IaModel.loading-planet;
+    in property <string> loading-label: IaModel.loading-word;
+    property <length> name-unit: root.width / 1024;
+    property <length> disk-unit: min(root.width / 1024, root.height / 768);
+    property <length> disk-cx: root.width - 252 * self.disk-unit;
+    property <length> disk-cy: root.height - 223 * self.disk-unit;
+    background: transparent;
+
+    if IaModel.map-loading && !Theme.bf1: MapBackdropText {
+        placement: IaModel.map-placement;
+        title-text: root.planet-label;
+        tip: IaModel.loading-tip;
+        word: root.loading-label;
+    }
+    if !IaModel.map-loading && !Theme.bf1 && root.planet-label != "": LoadingPlanetText {
+        x: 51.2 * root.name-unit;
+        y: 0.05 * root.height + 17 * root.name-unit - self.height / 2;
+        unit: root.name-unit;
+        label: root.planet-label;
+    }
+
+    if !IaModel.map-loading && !Theme.bf1 && root.loading-label != "": LoadingWordText {
+        x: root.disk-cx - self.width / 2;
+        y: root.disk-cy - self.height / 2;
+        unit: root.disk-unit;
+        label: root.loading-label;
+    }
+
+    // A mod's map or session mods-off notice: top-right, clear of the top-left title,
+    // the 2005 loading dots (bottom-left) and the 2004 loading disk (bottom-right).
+    if IaModel.loading-credit != "": Rectangle {
+        x: root.width - self.width - max(16px, 3 * Theme.vw);
+        y: max(14px, 2.4 * Theme.vh);
+        width: min(credit-col.preferred-width, root.width * 0.48);
+        height: credit-col.preferred-height;
+        background: Theme.bfe-pill-bg;
+        border-color: Theme.bfe-pill-border;
+        border-width: 1px;
+        credit-col := VerticalLayout {
+            padding-left: 12px; padding-right: 14px;
+            padding-top: 6px; padding-bottom: 8px;
+            spacing: 1px;
+            Text {
+                text: IaModel.loading-credit-label;
+                font-family: Theme.font-family;
+                font-size: Theme.note-font-size * 0.85;
+                font-weight: 800;
+                letter-spacing: 0.2 * self.font-size;
+                color: Theme.bfe-accent;
+            }
+            Text {
+                text: IaModel.loading-credit;
+                font-family: Theme.font-family;
+                font-size: Theme.heading-font-size;
+                font-weight: 700;
+                color: Theme.bfe-text;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

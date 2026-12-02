@@ -1,0 +1,1712 @@
+//! ClientPrediction supplies the private viewpoint; snapshot publication stays
+//! authoritative at the server. This host packs the generated frame once and
+//! lends the same prepared collision geometry to movement and display queries.
+use super::{input::Sender, receiver::Receiver};
+use crate::generated_input::{ClientCommand, ClientFlightCommand, ClientLook};
+use bfe_content_native::BattleContent;
+use bfe_sim::{
+    client::ClientPrediction,
+    collision::CollisionOwner,
+    gen::{ClientFrame, ClientResult, ClientShot, Soldier},
+};
+use std::{cell::RefCell, rc::Rc};
+pub const COMMANDS: usize = 128;
+pub type Collision = Rc<RefCell<Box<CollisionOwner>>>;
+
+#[inline(never)]
+fn alloc_collision() -> Collision {
+    Rc::new(RefCell::new(Box::new(CollisionOwner::new())))
+}
+
+/// Mouse motion that is in no command yet (the 60 Hz input clock has not
+/// taken it), with the mouse settings it will be sent with, and how far that
+/// clock is into its tick. The picture follows it on every drawn frame; the
+/// simulation sees the same counts in the next command.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Loose {
+    pub x: f64,
+    pub y: f64,
+    pub scale: f64,
+    pub invert: bool,
+    pub alpha: f64,
+}
+impl Loose {
+    /// The counts turn a soldier's shown aim exactly as the next tick's
+    /// replay will turn his body: divided by the weapon's zoom, through
+    /// Soldier.lookRaw with its posture rate and pitch limits.
+    pub fn turn(&self, body: &mut Soldier, zoom: f64) {
+        self.turn_scaled(body, zoom, None);
+    }
+
+    /// `turn` with an explicit yaw multiplier for 2005 infantry.
+    pub fn turn_scaled(&self, body: &mut Soldier, zoom: f64, turn_scale: Option<f64>) {
+        if self.x == 0. && self.y == 0. {
+            return;
+        }
+        let zoom = zoom.max(1.);
+        let dx = self.x.clamp(-10000., 10000.) / zoom;
+        let dy = self.y.clamp(-10000., 10000.) / zoom;
+        let scale = self.scale.min(2.);
+        match turn_scale {
+            Some(ts) => body.look_raw_scaled(dx, dy, scale, self.invert, ts),
+            None => body.look_raw(dx, dy, scale, self.invert),
+        }
+    }
+}
+
+// Retain the original command/relative-look pair until an applied checkpoint
+// acknowledges it. Transport receipt alone cannot discard replay history.
+pub struct History {
+    /// The look the newest command has not taken (see [`Loose`]).
+    pub loose: Loose,
+    rows: [ClientCommand; COMMANDS],
+    looks: [ClientLook; COMMANDS],
+    flights: [ClientFlightCommand; COMMANDS],
+    use_held: [bool; COMMANDS],
+    space_sent: [bool; COMMANDS],
+    swbf2_controls: [bfe_sim::units::infantry::Controls; COMMANDS],
+    at: usize,
+    count: usize,
+    pub refused: u64,
+    // The keys of the newest command the authority has applied, and its life.
+    // Replay holds them through ticks that have no pending command of their own.
+    held: u32,
+    held_generation: f64,
+    // The same for a flyer's controls (throttle, brake, roll, boost).
+    flight_held: u32,
+    // The last acknowledged Space pilot controls for `held_generation`.
+    held_pilot: bfe_sim::space::local::PilotControls,
+    // The last acknowledged held 2005 soldier controls for `held_generation`.
+    held_swbf2_controls: bfe_sim::units::infantry::Controls,
+    // The newest command sent had the primary trigger down, and its life.
+    firing: bool,
+    firing_generation: f64,
+}
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            loose: Loose::default(),
+            rows: std::array::from_fn(|_| ClientCommand::default()),
+            looks: std::array::from_fn(|_| ClientLook::default()),
+            flights: std::array::from_fn(|_| ClientFlightCommand::default()),
+            use_held: [false; COMMANDS],
+            space_sent: [false; COMMANDS],
+            swbf2_controls: [bfe_sim::units::infantry::Controls::default(); COMMANDS],
+            at: 0,
+            count: 0,
+            refused: 0,
+            held: 0,
+            held_generation: -1.,
+            flight_held: 0,
+            held_pilot: bfe_sim::space::local::PilotControls::default(),
+            held_swbf2_controls: bfe_sim::units::infantry::Controls::default(),
+            firing: false,
+            firing_generation: -1.,
+        }
+    }
+}
+impl History {
+    pub fn clear(&mut self) {
+        self.loose = Loose::default();
+        self.at = 0;
+        self.count = 0;
+        self.held = 0;
+        self.held_generation = -1.;
+        self.flight_held = 0;
+        self.held_pilot = bfe_sim::space::local::PilotControls::default();
+        self.held_swbf2_controls = bfe_sim::units::infantry::Controls::default();
+        self.firing = false;
+        self.firing_generation = -1.;
+    }
+    pub fn acknowledge(&mut self, sequence: f64) {
+        while self.count != 0 && self.rows[self.at].sequence <= sequence {
+            self.held = self.rows[self.at].held;
+            if self.held_generation != self.rows[self.at].generation {
+                self.held_pilot = bfe_sim::space::local::PilotControls::default();
+                self.held_swbf2_controls = bfe_sim::units::infantry::Controls::default();
+            }
+            self.held_generation = self.rows[self.at].generation;
+            self.flight_held = self.flights[self.at].held;
+            let c = self.swbf2_controls[self.at];
+            let primary_held = self.rows[self.at].held & (1 << bfe_sim::gen::ClientHeld::Primary as u8) != 0;
+            self.held_swbf2_controls = bfe_sim::units::infantry::Controls {
+                sprint: c.sprint,
+                block: c.block,
+                hold_to_block: c.hold_to_block,
+                melee_held: if primary_held {
+                    c.melee_held
+                } else {
+                    c.melee_held & !bfe_sim::combat::combo::ComboButton::Fire.bit()
+                },
+                ..Default::default()
+            };
+            if self.space_sent[self.at] {
+                self.held_pilot = crate::local::space::controls(
+                    &self.rows[self.at],
+                    &self.looks[self.at],
+                    &self.flights[self.at],
+                    self.use_held[self.at],
+                );
+            }
+            self.at = (self.at + 1) % COMMANDS;
+            self.count -= 1;
+        }
+    }
+    // The world keeps the last applied keys down until a newer command
+    // replaces them. Another life starts with none.
+    pub fn held(&self, generation: f64) -> u32 {
+        if self.held_generation == generation { self.held } else { 0 }
+    }
+    pub fn flight_held(&self, generation: f64) -> u32 {
+        if self.held_generation == generation { self.flight_held } else { 0 }
+    }
+    /// Marks a command as transmitted on the wire with a `PILOT` record so
+    /// Space prediction replays only commands the server can actually receive.
+    pub fn mark_space_sent(&mut self, sequence: u32) {
+        for n in 0..self.count {
+            let idx = (self.at + n) % COMMANDS;
+            if self.rows[idx].sequence as u32 == sequence {
+                self.space_sent[idx] = true;
+                return;
+            }
+        }
+    }
+    /// Returns the last sent Space pilot controls acknowledged at or before
+    /// `ack_sequence` for `generation`, matching `Mailbox::take_command`.
+    pub fn held_pilot(
+        &self,
+        ack_sequence: u32,
+        generation: f64,
+    ) -> bfe_sim::space::local::PilotControls {
+        let mut held = if self.held_generation == generation {
+            self.held_pilot
+        } else {
+            bfe_sim::space::local::PilotControls::default()
+        };
+        for n in 0..self.count {
+            let idx = (self.at + n) % COMMANDS;
+            let row = &self.rows[idx];
+            let seq = row.sequence as u32;
+            if seq > ack_sequence {
+                break;
+            }
+            if row.generation == generation && self.space_sent[idx] {
+                held = crate::local::space::controls(
+                    row,
+                    &self.looks[idx],
+                    &self.flights[idx],
+                    self.use_held[idx],
+                );
+            }
+        }
+        held
+    }
+    /// The primary trigger is down in the newest command of this life.
+    pub fn firing(&self, generation: f64) -> bool {
+        self.firing && self.firing_generation == generation
+    }
+    pub fn push(&mut self, c: &ClientCommand, look: &ClientLook, flight: &ClientFlightCommand, tick: f64, generation: f64, sequence: f64) {
+        self.push_with_use(c, look, flight, false, tick, generation, sequence);
+    }
+    pub fn push_with_use(&mut self, c: &ClientCommand, look: &ClientLook, flight: &ClientFlightCommand, use_held: bool, tick: f64, generation: f64, sequence: f64) {
+        // The command took every count there was: none is loose until the
+        // frame says so again, and none can be applied twice.
+        self.loose.x = 0.;
+        self.loose.y = 0.;
+        self.firing = c.held & (1 << bfe_sim::gen::ClientHeld::Primary as u8) != 0;
+        self.firing_generation = generation;
+        if self.count == COMMANDS {
+            self.at = (self.at + 1) % COMMANDS;
+            self.count -= 1;
+            self.refused += 1;
+        }
+        let at = (self.at + self.count) % COMMANDS;
+        self.rows[at] = c.clone();
+        self.rows[at].tick = tick;
+        self.rows[at].generation = generation;
+        self.rows[at].sequence = sequence;
+        self.rows[at].sent = true;
+        self.looks[at] = look.clone();
+        self.flights[at] = flight.clone();
+        self.use_held[at] = use_held;
+        self.space_sent[at] = false;
+        self.swbf2_controls[at] = bfe_sim::units::infantry::Controls::default();
+        self.count += 1;
+    }
+    /// Attach the exact 2005 soldier controls produced for the command with `sequence`.
+    pub fn set_swbf2_controls(&mut self, sequence: f64, controls: bfe_sim::units::infantry::Controls) {
+        for n in (0..self.count).rev() {
+            let idx = (self.at + n) % COMMANDS;
+            if self.rows[idx].sequence == sequence {
+                self.swbf2_controls[idx] = controls;
+                return;
+            }
+        }
+    }
+    /// Held-only 2005 controls of the newest acknowledged command in `generation`.
+    pub fn held_swbf2_controls(&self, generation: f64) -> bfe_sim::units::infantry::Controls {
+        if self.held_generation == generation {
+            self.held_swbf2_controls
+        } else {
+            bfe_sim::units::infantry::Controls::default()
+        }
+    }
+    pub(super) fn write_swbf2_controls(&self, out: &mut Vec<bfe_sim::units::infantry::Controls>) {
+        out.clear();
+        for n in 0..self.count {
+            out.push(self.swbf2_controls[(self.at + n) % COMMANDS]);
+        }
+    }
+    pub fn newest_sequence(&self) -> u32 {
+        if self.count == 0 {
+            return 0;
+        }
+        let last = (self.at + self.count - 1) % COMMANDS;
+        self.rows[last].sequence as u32
+    }
+    pub fn space_pending(
+        &self,
+        ack_sequence: u32,
+    ) -> impl Iterator<Item = (u32, u32, u32, bfe_sim::space::local::PilotControls)> + '_ {
+        (0..self.count).filter_map(move |n| {
+            let idx = (self.at + n) % COMMANDS;
+            let row = &self.rows[idx];
+            let seq = row.sequence as u32;
+            (seq > ack_sequence && self.space_sent[idx]).then(|| {
+                (
+                    row.tick.max(0.0) as u32,
+                    seq,
+                    row.generation.max(0.0) as u32,
+                    crate::local::space::controls(
+                        row,
+                        &self.looks[idx],
+                        &self.flights[idx],
+                        self.use_held[idx],
+                    ),
+                )
+            })
+        })
+    }
+    /// The look no command has yet, alone: for a view whose commands the
+    /// prediction has already replayed (a pilot's seat). It goes in the last
+    /// look row, the owner's loose group, with the settings the next command
+    /// will carry, at the input clock's fraction of its tick (a turret's
+    /// servo is drawn that far into the step those counts will drive).
+    pub fn preview_loose(&self, phase: &mut bfe_presentation::network::preview::Phase) {
+        use bfe_presentation::network_layout::{net_preview_frame as f, net_preview_look as l};
+        let last = phase.looks.len() / l::STRIDE - 1;
+        phase.looks[last * l::STRIDE + l::X] = self.loose.x;
+        phase.looks[last * l::STRIDE + l::Y] = self.loose.y;
+        phase.frame[f::LOOKS] = 1.;
+        phase.frame[f::HAS_LOOSE] = 1.;
+        phase.frame[f::SCALE] = self.loose.scale;
+        phase.frame[f::INVERT] = self.loose.invert as u8 as f64;
+        phase.frame[f::INPUT_ALPHA] = self.loose.alpha;
+        phase.frame[f::PRESENT_ALPHA] = self.loose.alpha;
+        phase.frame[f::COMMANDS] = 0.;
+    }
+    // The native display borrows the same acknowledged command tail as
+    // movement replay. Shared Preview owns servo integration and angle arcs.
+    pub fn preview(&self, phase: &mut bfe_presentation::network::preview::Phase) {
+        use bfe_presentation::network_layout::{net_preview_command as c, net_preview_frame as f, net_preview_look as l};
+        self.preview_loose(phase);
+        // The last look row is the loose group's.
+        let count = self.count.min(phase.commands.len() / c::STRIDE).min(phase.looks.len() / l::STRIDE - 1);
+        phase.frame[f::COMMANDS] = count as f64;
+        for n in 0..count {
+            let index = (self.at + n) % COMMANDS;
+            let row = &mut phase.commands[n * c::STRIDE..][..c::STRIDE];
+            row.fill(0.);
+            row[c::LOOK_AT] = n as f64;
+            row[c::LOOK_COUNT] = 1.;
+            row[c::LOOK_SENT] = 1.;
+            row[c::HAS_SCALE] = self.rows[index].has_mouse_scale as u8 as f64;
+            row[c::SCALE] = self.rows[index].mouse_scale;
+            row[c::HAS_INVERT] = self.rows[index].invert.is_some() as u8 as f64;
+            row[c::INVERT] = self.rows[index].invert.unwrap_or(false) as u8 as f64;
+            phase.looks[n * l::STRIDE + l::X] = self.looks[index].x;
+            phase.looks[n * l::STRIDE + l::Y] = self.looks[index].y;
+        }
+    }
+    // Frame-relative offsets describe the look spans too. No per-command
+    // callback, string key or intermediate object reaches the replay owner.
+    pub(super) fn write(&self, words: &mut Vec<f64>) -> (u32, u32) {
+        let start = words.len();
+        words.resize(start + self.count * ClientCommand::WORDS, 0.);
+        let looks = words.len();
+        for n in 0..self.count {
+            let row = &self.looks[(self.at + n) % COMMANDS];
+            words.extend([row.x, row.y]);
+        }
+        let flights = words.len();
+        let mut empty = Vec::new();
+        for n in 0..self.count {
+            let at = words.len();
+            words.resize(at + ClientFlightCommand::WORDS, 0.);
+            self.flights[(self.at + n) % COMMANDS].put(&mut words[at..], &mut empty);
+        }
+        for n in 0..self.count {
+            let mut c = self.rows[(self.at + n) % COMMANDS].clone();
+            c.look_at = (looks + n * ClientLook::WORDS) as u32;
+            c.look_count = 1;
+            c.flight_at = (flights + n * ClientFlightCommand::WORDS) as u32;
+            c.put(&mut words[start + n * ClientCommand::WORDS..], &mut empty);
+        }
+        (start as u32, self.count as u32)
+    }
+}
+/// A round the player's own weapon fired in this frame's replay, ahead of
+/// the world's answer (WeaponPrediction's shot notice): the tick it fired
+/// on, the weapon (its place in the battle's weapon list), the trigger, the
+/// spread it drew and his body as it fired.
+pub struct Shot {
+    pub tick: f64,
+    pub weapon: usize,
+    // The charge level it fired at (0: none; n: the weapon's nth charge).
+    pub level: usize,
+    pub button: u32,
+    pub spread: [f64; 2],
+    pub position: [f64; 3],
+    pub aim: [f64; 2],
+    // Where the shot was sent to aim (the command's fire aim: converged on
+    // the point under the crosshair in third person), which the world's
+    // round follows; the body's own aim when no command carried one.
+    pub fire: [f64; 2],
+    pub posture: usize,
+    pub air: bool,
+    // A droideka's, from its gun counter's gun (`gun`) to the point its
+    // reticle is on, not from a soldier's gun origin along the aim.
+    pub walker: bool,
+    pub gun: f64,
+}
+/// Which gun a droideka's predicted round leaves from: the world's gun
+/// counter at its last correction, moved on by every round shown since then
+/// (rounds the world had not fired by that correction's tick). Every such
+/// round's tick is kept until a correction covers it (room for 64 is made at
+/// the start, more only after 64 rounds without a correction).
+struct WalkerGuns {
+    fired: Vec<f64>,
+}
+impl WalkerGuns {
+    fn new() -> Self {
+        Self { fired: Vec::with_capacity(64) }
+    }
+    fn clear(&mut self) {
+        self.fired.clear();
+    }
+    /// The gun counter the next round will take, the world's having been
+    /// `gun` at its correction of `corrected` (nothing recorded).
+    fn peek(&self, gun: f64, corrected: f64) -> f64 {
+        gun + self.fired.iter().filter(|&&t| t > corrected).count() as f64
+    }
+    /// The gun counter for a round shown at `tick`, the world's counter
+    /// having been `gun` at its correction of `corrected`.
+    fn next(&mut self, gun: f64, corrected: f64, tick: f64) -> f64 {
+        self.fired.retain(|&t| t > corrected);
+        self.fired.push(tick);
+        gun + (self.fired.len() - 1) as f64
+    }
+}
+
+// ClientPrediction is the sole private gameplay continuation. This adapter
+// retains only prerequisites, acknowledged commands and generated results.
+// It cannot spawn entities, publish authoritative state or run a World tick.
+// Infantry, mounted weapons and hull sessions all restore wire checkpoints.
+pub struct Replay {
+    pub collision: Collision,
+    pub world: u32,
+    owner: Box<ClientPrediction>,
+    classes: Vec<Option<[f64; Soldier::WORDS]>>,
+    /// A 2005 battle's class tuning by class id, read from this client's
+    /// copy of the matched content by the rule the server's admission uses.
+    pub swbf2_classes: Vec<Option<bfe_sim::movement::soldier::swbf2::Tuning>>,
+    /// Per-class 2005 melee combo machines for own-hero prediction.
+    swbf2_melee_machines: Vec<Option<bfe_sim::combat::combo::ComboMachine>>,
+    /// Retained per-frame scratch copying pending 2005 controls without allocating.
+    swbf2_cmd_controls: Vec<bfe_sim::units::infantry::Controls>,
+    /// A soldier class of a 2005 battle whose numbers this client's content
+    /// does not give (the earliest in the class list), and why: such a client
+    /// cannot take part.
+    pub swbf2_refused: Option<(String, String)>,
+    words: Vec<f64>,
+    class: usize,
+    pub body: Option<Soldier>,
+    pub displayed: Option<Soldier>,
+    before: Option<Soldier>,
+    // How far the last displayed frame was into its tick.
+    alpha: f64,
+    look_yaw: f64,
+    // The last tick shown and where the body was at it. When newer authority
+    // moves that tick, the difference is eased out of the picture, not popped.
+    shown_tick: f64,
+    shown_position: [f64; 3],
+    pub smoother: bfe_pose::smoothing::SmootherState,
+    /// Corrections bigger than the smoother hides (shown as a jump), and the summed size of all.
+    pub snaps: u64,
+    pub correction_metres: f64,
+    display: super::own_view::Display,
+    walker_view: super::own_view::Walker,
+    /// The player's own droideka as this frame draws it (see own_view::Walker).
+    pub walker: Option<super::own_view::ShownWalker>,
+    /// The yaw and pitch of the player's view in this frame, whatever he controls: the minimap's
+    /// heading, and the aim his own droideka is drawn with.
+    pub view: [f64; 2],
+    // The zoom the prediction will divide the next tick's look by, while it predicts the body.
+    predicted_zoom: Option<f64>,
+    life: [f64; 3],
+    pub fleet: Box<super::hull_replay::Fleet>,
+    pub space: Option<Box<super::space_receiver::SpacePredictor>>,
+    /// An online 2005 battle on the ground: its doors, handed to the receiver when it connects.
+    pub(crate) ground_doors: Option<Box<super::ground_doors::GroundDoors>>,
+    props: super::props::Props,
+    pub ticks: u64,
+    weapon_at: usize,
+    weapon_count: usize,
+    arsenal: Box<super::checkpoint::Arsenal>,
+    mounted: Box<super::checkpoint::Mounted>,
+    /// The rounds this frame's replay fired for the first time.
+    pub shots: Vec<Shot>,
+    // Each weapon's ShotDelay in ticks, by its place in the weapon list, and
+    // the tick a droideka's repeater may next be shown firing: a droideka's
+    // weapons are not replayed here, so its bolts are drawn from the held
+    // trigger at the weapon's own rate until the world's copies arrive.
+    shot_delays: Vec<f64>,
+    walker_next: f64,
+    walker_ahead: bool,
+    // A local 2005 battle's body, taken from the world's own ticks
+    // (`present_local_infantry`) rather than replayed here: nothing of the
+    // player's fires in this client, so the world's records are his shots.
+    followed: bool,
+    // The droideka rounds shown ahead of the world.
+    walker_guns: WalkerGuns,
+    // The reason and life whose prediction last failed, logged once.
+    failed: Option<(&'static str, [f64; 3])>,
+    // The flight ceiling last applied via `set_flight_ceiling`, so repeated
+    // calls with the same value do not reset `self.class`.
+    flight_ceiling: Option<f64>,
+}
+impl Replay {
+    /// A 2005 match's flight ceiling, as its welcome names it, in place of the
+    /// one this client's files give: every class's soldier constants and
+    /// every hull's flight environment take it, before any predicted tick.
+    pub fn set_flight_ceiling(&mut self, ceiling: f64) {
+        if self.flight_ceiling == Some(ceiling) {
+            return;
+        }
+        self.flight_ceiling = Some(ceiling);
+        for row in self.classes.iter_mut().flatten() {
+            let mut soldier = Soldier::take(row, &[]);
+            soldier.max_fly_height = ceiling;
+            soldier.put(row, &mut Vec::new());
+        }
+        // The mover takes its class's constants again at the next step.
+        self.class = usize::MAX;
+        self.fleet.set_flight_ceiling(ceiling);
+    }
+
+    /// The gun counter the player's droideka's next round will take: the
+    /// world's at its last correction, moved on by the rounds shown since.
+    pub fn walker_next_gun(&self, r: &Receiver) -> f64 {
+        self.walker_guns.peek(r.own.walker_gun, r.own.tick)
+    }
+
+    /// The first visible surface in the 2005 weapon's line of sight. A wall or another
+    /// collision body in front of the building prevents its identification.
+    pub(crate) fn aimed_building(&self, receiver: &Receiver, (from, dir): ([f64; 3], [f64; 3]), far: f64) -> Option<usize> {
+        let length = dir[0].hypot(dir[1]).hypot(dir[2]);
+        if !length.is_finite() || length <= f64::EPSILON {
+            return None;
+        }
+        let ignore = self.mounted_body(receiver).and_then(|id| i32::try_from(id).ok()).unwrap_or(-1);
+        // A hangar membrane stops infantry rounds but leaves the ship beyond it visible.
+        let (body, _, _) = bfe_sim::space::flight::cast_flyer_ray(
+            from, dir.map(|v| v / length), far, ignore, &self.space.as_ref()?.meta.data.bounds,
+            &mut self.collision.borrow_mut(), self.world as usize,
+        )?;
+        self.props.building_for_body(u32::try_from(body).ok()?)
+    }
+
+    /// The mounted subject stays out of its camera and aiming rays.
+    pub fn mounted_body(&self, receiver: &Receiver) -> Option<u32> {
+        use bfe_presentation::network_layout::{net_kind as k, net_record as r};
+        let (id, generation, _) = receiver.own.mount?;
+        match receiver.own.mount_kind {
+            k::VEHICLE => self.fleet.bodies.hull((id, generation)).map(|(body, _)| body),
+            k::TURRET => {
+                let turret = receiver.active().find(|row| {
+                    row[r::KIND] == k::TURRET as f64 && row[r::ID] == id as f64 && row[r::GENERATION] == generation as f64
+                })?;
+                self.props.built_body(turret[r::BUILDING] as usize)
+            }
+            _ => None,
+        }
+    }
+    /// The client's prediction state, built straight through.
+    pub fn new(content: &BattleContent) -> Result<Self, String> {
+        crate::loading_work::finish(Self::admit(content))
+    }
+
+    /// `new` in loading steps: the collision install, the prop bodies, the
+    /// fleet, the arsenal and the mounts each end a step when the loading
+    /// frame's time is used up. No GPU work.
+    pub async fn admit(content: &BattleContent) -> Result<Self, String> {
+        let collision = alloc_collision();
+        let installed = bfe_content::install::install_stepped(
+            &mut **collision.borrow_mut(),
+            &content.content.collision,
+            &content.buildings_bvh,
+            content.terrain_bvh.as_ref(),
+            crate::loading_work::checkpoint,
+        )
+        .await?;
+        crate::loading_work::checkpoint().await;
+        let defs = content.defs()?;
+        let mut classes = vec![None; defs.registry.classes.len() + 1];
+        // Soldier constants come from the authority's class constructor. The
+        // private owner never substitutes a native movement implementation.
+        let height = content
+            .content
+            .battle
+            .world
+            .get("mission")
+            .and_then(|m| m.get("maxFlyHeight"))
+            .and_then(bfe_content::Value::as_f64)
+            .unwrap_or(200.);
+        for c in &defs.classes {
+            let Some(id) = c.registry_id else {
+                continue;
+            };
+            if c.walker_clips.is_some() {
+                continue;
+            }
+            // A 2005 class's body by the rule its authority builds it with.
+            let s = match content.content.battle.family {
+                bfe_family::GameFamily::Swbf2 => bfe_sim::movement::soldier::swbf2::classes::soldier_body(&c.record, height, c.getup_time, c.dive_time),
+                bfe_family::GameFamily::Swbf1 => bfe_sim::units::class::soldier_body(&c.record, height, c.getup_time, c.dive_time),
+            };
+            let mut row = [0.; Soldier::WORDS];
+            s.put(&mut row, &mut Vec::new());
+            classes[id as usize] = Some(row);
+        }
+        crate::loading_work::checkpoint().await;
+        let mut props = super::props::Props::new(&mut collision.borrow_mut(), installed.world, &content.content)?;
+        let ground_doors = super::ground_doors::GroundDoors::admit(&content.content)?;
+        crate::loading_work::checkpoint().await;
+        let mut owner = Box::new(ClientPrediction::default());
+        owner.configure_actor(&[0.]).map_err(str::to_string)?;
+        let fleet = Box::new(super::hull_replay::Fleet::new(content, &mut collision.borrow_mut(), installed.world)?);
+        crate::loading_work::checkpoint().await;
+        owner.configure_actor(&[0.]).map_err(str::to_string)?;
+        owner.prepare_actor_collision(&collision.borrow().state, installed.world);
+        let arsenal = Box::new(super::checkpoint::Arsenal::new(&defs, &mut owner)?);
+        crate::loading_work::checkpoint().await;
+        let buildings = bfe_sim::world::admit::rows::props::live_sources(&content.content.battle);
+        let mounted = Box::new(super::checkpoint::Mounted::new(&defs, &mut owner, None, &buildings)?);
+        owner.reserve_native(4096, 32);
+        // A 2005 battle's soldier classes, by the rule its admission reads them.
+        let (mut swbf2_classes, mut swbf2_melee_machines, mut swbf2_refused) = (Vec::new(), Vec::new(), None);
+        if content.content.battle.family == bfe_family::GameFamily::Swbf2 {
+            swbf2_classes = vec![None; defs.registry.classes.len() + 1];
+            swbf2_melee_machines = vec![None; defs.registry.classes.len() + 1];
+            for c in &defs.classes {
+                match bfe_sim::movement::soldier::swbf2::classes::of_class(&content.content, &defs, c) {
+                    Some(Ok(tuning)) => {
+                        if let Some(id) = c.registry_id {
+                            if let Some(slot) = swbf2_classes.get_mut(id as usize) {
+                                *slot = Some(tuning);
+                            }
+                            let side = defs.names.text(c.side);
+                            if let (Some(slot), Ok(Some(machine))) = (
+                                swbf2_melee_machines.get_mut(id as usize),
+                                bfe_sim::units::infantry::melee_machine(
+                                    &c.record,
+                                    side,
+                                    |path| content.textures.read(path).ok(),
+                                ),
+                            ) {
+                                *slot = Some(machine);
+                            }
+                        }
+                    }
+                    Some(Err(why)) if swbf2_refused.is_none() => swbf2_refused = Some((defs.names.text(c.name).to_string(), why)),
+                    _ => {}
+                }
+            }
+        }
+        let space_meta = super::space_receiver::SpaceClientMeta::build(
+            &content.content.battle,
+            Some(&defs),
+            &mut collision.borrow_mut(),
+            installed.world as usize,
+        );
+        let space = space_meta.map(|meta| {
+            let mut space = Box::new(super::space_receiver::SpacePredictor::new(
+                meta,
+                collision.clone(),
+                installed.world as usize,
+            ));
+            space.attach_animated_bodies(&props.animated_bodies());
+            space
+        });
+        if let Some(space) = &space {
+            props.bind_space_buildings(space.building_instances());
+        }
+        Ok(Self {
+            ground_doors,
+            props,
+            fleet,
+            space,
+            arsenal,
+            mounted,
+            collision,
+            world: installed.world,
+            owner,
+            classes,
+            swbf2_classes,
+            swbf2_melee_machines,
+            swbf2_cmd_controls: Vec::with_capacity(COMMANDS),
+            swbf2_refused,
+            words: Vec::with_capacity(16384),
+            class: usize::MAX,
+            body: None, displayed: None, before: None, alpha: 0., look_yaw: 0., shown_tick: 0., shown_position: [0.; 3],
+            smoother: Default::default(), snaps: 0, correction_metres: 0., display: Default::default(),
+            walker_view: Default::default(), walker: None, view: [0.; 2], predicted_zoom: None, life: [0.; 3],
+            ticks: 0,
+            weapon_at: 0,
+            weapon_count: 0,
+            shots: Vec::with_capacity(32),
+            shot_delays: defs.weapons.iter().map(|weapon| weapon.record.get("ShotDelay").and_then(bfe_content::Value::as_f64).unwrap_or(0.) * 60.).collect(),
+            walker_next: 0.,
+            walker_ahead: false,
+            followed: false,
+            walker_guns: WalkerGuns::new(),
+            failed: None,
+            flight_ceiling: None,
+        })
+    }
+    // HUD, arms and audio borrow the same completed arsenal. Iteration
+    // exposes fixed generated rows rather than constructing weapon objects.
+    // A hull result takes precedence through its own session identity; stale
+    // infantry output is hidden whenever the current frame did not replay it.
+    pub fn weapons(&self) -> impl Iterator<Item = bfe_sim::gen::Weapon> + '_ {
+        self.owner
+            .output
+            .get(self.weapon_at + 1..)
+            .unwrap_or(&[])
+            .chunks_exact(bfe_sim::gen::Weapon::WORDS)
+            .take(self.weapon_count)
+            .map(|row| bfe_sim::gen::Weapon::take(row, &[]))
+            .chain(self.fleet.weapons())
+    }
+    /// The tick the predicted body stands at.
+    pub fn predicted_tick(&self) -> f64 { self.shown_tick }
+    /// The tick it is displayed at, with the part of it a frame between two
+    /// ticks shows.
+    pub fn displayed_tick(&self) -> f64 { if self.before.is_some() { self.shown_tick - 1. + self.alpha } else { self.shown_tick } }
+    /// The predicted energy of a 2005 soldier of `class`, as a share of what he
+    /// can hold; none while his body is not predicted.
+    pub fn swbf2_energy(&self, class: usize) -> Option<f64> {
+        let tuning = self.swbf2_classes.get(class)?.as_ref().filter(|tuning| tuning.energy_capacity > 0.)?;
+        self.body.as_ref()?;
+        Some((self.swbf2_state()?.energy / tuning.energy_capacity).clamp(0., 1.))
+    }
+    /// A 2005 soldier's predicted energy, sprint and roll.
+    pub fn swbf2_state(&self) -> Option<&bfe_sim::movement::soldier::swbf2::State> { self.owner.swbf2_state() }
+    /// A 2005 hero's predicted melee combo state, clip clock, blade mask, swing turn, and turn factor.
+    pub fn swbf2_melee(&self) -> Option<bfe_sim::client::PredictedMelee> {
+        self.body.as_ref()?;
+        self.owner.swbf2_melee()
+    }
+    /// The player's own shots are shown from this client's own firing (the
+    /// replayed arsenal, or a droideka's held trigger), so the world's
+    /// record of each is not shown again. A body drawn from a local battle's
+    /// own ticks is not replayed: its shots are the world's records.
+    pub fn ahead(&self) -> bool {
+        (self.body.is_some() && !self.followed) || self.walker_ahead
+    }
+    /// BFE_HUD_TRACE: each weapon's lock (target id, life, elapsed) as the
+    /// server's last correction restored it, before this client replays.
+    pub fn restored_locks(&self) -> Vec<(f64, f64, f64)> {
+        self.arsenal.rows.iter().map(|w| (w.lock_target_id, w.lock_generation, (w.lock_elapsed * 100.).round() / 100.)).collect()
+    }
+    pub fn selected(&self) -> [f64; 2] {
+        if self.fleet.identity.is_some() {
+            return [0.; 2];
+        }
+        let at = self.weapon_at + 1 + self.weapon_count * bfe_sim::gen::Weapon::WORDS;
+        self.owner.output.get(at..at + 2).map_or([0.; 2], |v| [v[0], v[1]])
+    }
+    /// Tick of the latest predicted soldier body stored in `self.body`.
+    pub fn shown_tick(&self) -> f64 {
+        self.shown_tick
+    }
+    /// The body as this frame draws it: between its last two ticks at
+    /// `alpha`, and turned by the mouse motion no command has taken yet
+    /// (`loose`, at the weapon's zoom), so the view follows the mouse at
+    /// the frame rate while the body's ticks stay as the simulation ran them.
+    /// A droideka, which is not replayed here, is drawn between the server's
+    /// corrections of `own`.
+    pub fn present(&mut self, alpha: f64, dt: f64, loose: &Loose, own: &super::receiver::Own) {
+        let zoom = look_zoom(self.predicted_zoom, own.zoom);
+        self.alpha = alpha;
+        self.walker = None;
+        if own.alive && own.walker && own.mount.is_none() && self.body.is_none() {
+            self.walker = Some(self.walker_view.sample(own, self.life, dt));
+        } else {
+            self.walker_view.forget();
+        }
+        self.fleet.alpha = alpha;
+        self.fleet.decay(dt);
+        if let Some(space) = &mut self.space {
+            space.present(alpha, dt);
+        }
+        self.displayed = self.body.as_ref().map(|body| self.display.sample(body, self.before.as_ref(), self.look_yaw, self.life, alpha, dt));
+        if self.smoother.decay(0.05, dt) || self.displayed.is_none() {
+            self.smoother.reset();
+        }
+        if let Some(shown) = &mut self.displayed {
+            for axis in 0..3 {
+                shown.position[axis] += self.smoother.offset[axis];
+            }
+            turn_by_loose(&self.owner, loose, shown, zoom);
+        }
+    }
+    /// The tick of the newest predicted body and the tick this frame displays
+    /// it at (between the tick before and that one), while a body is predicted.
+    pub(crate) fn predicted_ticks(&self) -> Option<(f64, f64)> {
+        self.body.as_ref().map(|_| (self.shown_tick, self.shown_tick - 1. + self.alpha))
+    }
+    pub(crate) fn present_local_infantry(&mut self, r: &Receiver, sender: &Sender) {
+        self.followed = true;
+        self.shots.clear();
+        self.walker_ahead = false;
+        self.weapon_count = 0;
+        if r.own.alive && r.checkpoint_length != 0 && r.own.remote.is_none() {
+            let checkpoint = &r.checkpoint[..r.checkpoint_length];
+            if bfe_sim::prediction::corrections::own_mounted(checkpoint).ok().flatten().is_some() {
+                if self.mounted.restore(r).is_ok() {
+                    self.owner.output.clear();
+                    let (at, _, _, _) = self.mounted.write(&mut self.owner.output, true);
+                    self.weapon_at = at as usize;
+                    self.weapon_count = self.mounted.rows.len();
+                }
+            } else if self.arsenal.restore(checkpoint).is_ok() {
+                self.owner.output.clear();
+                let (at, _) = self.arsenal.write(&mut self.owner.output);
+                self.weapon_at = at as usize;
+                self.weapon_count = self.arsenal.rows.len();
+            }
+        }
+        self.body = r.infantry_view.as_ref().and_then(|view| view.sample(r.clock.shown));
+        self.displayed = self.body.clone();
+        if let Some(shown) = &mut self.displayed {
+            if let Some(constants) = self.classes.get(r.own.class).and_then(Option::as_ref) {
+                let class = Soldier::take(constants, &[]);
+                shown.max_turn = class.max_turn;
+                shown.max_pitch = class.max_pitch;
+                shown.pitch_limits = class.pitch_limits;
+            }
+            apply_local_infantry_aim(shown, r, sender);
+        }
+    }
+
+    /// Predicts the player's own body and seat. Prediction only runs ahead of
+    /// the server: when it cannot run, the player plays on with the server's
+    /// state, and the reason is logged once per reason and life.
+    pub fn frame(&mut self, r: &Receiver, sender: &Sender) {
+        self.followed = false;
+        let Err(reason) = self.predict(r, sender) else { return };
+        self.body = None;
+        self.displayed = None;
+        self.shots.clear();
+        self.weapon_count = 0;
+        self.walker_ahead = false;
+        let failed = Some((reason, [r.epoch, r.own.id, r.own.generation]));
+        if self.failed != failed {
+            self.failed = failed;
+            eprintln!("own prediction off: {reason}; showing the server's state");
+        }
+    }
+    fn predict(&mut self, r: &Receiver, sender: &Sender) -> Result<(), &'static str> {
+        // Clear result presence before examining the new correction. A dead
+        // or mounted player must never keep the previous infantry position.
+        // The retained numerical owners keep their allocations, but their
+        // publications are admitted only by this frame's qualified mode.
+        self.body = None;
+        self.displayed = None;
+        self.predicted_zoom = None;
+        self.shots.clear();
+        self.walker_ahead = false;
+        let interval = self.before.take();
+        let life = [r.epoch, r.own.id, r.own.generation];
+        if self.life != life {
+            self.shown_tick = 0.;
+            self.smoother.reset();
+            self.walker_next = 0.;
+            self.walker_guns.clear();
+        }
+        self.life = life;
+        self.weapon_count = 0;
+        self.props.frame(r, &mut collision_mut(&self.collision));
+        self.fleet.frame(r, sender, &mut self.words, &mut collision_mut(&self.collision));
+        if let Some(space) = &mut self.space {
+            space.frame(r, sender);
+            if r.own.body_schema == bfe_sim::wire::space::OWN_BODY_SCHEMA {
+                return Ok(());
+            }
+        }
+        if r.own.remote.is_some() {
+            return Ok(());
+        }
+        if r.own.alive
+            && r.checkpoint_length != 0
+            && bfe_sim::prediction::corrections::own_mounted(&r.checkpoint[..r.checkpoint_length])?.is_some()
+            && self.fleet.identity.is_none()
+        {
+            self.mounted.restore(r)?;
+            let x = &mut self.words;
+            x.clear();
+            x.resize(ClientFrame::WORDS, 0.);
+            let (weapons_at, weapons_words, mounts_at, mounts_count) = self.mounted.write(x, true);
+            let (commands_at, commands_count) = sender.history.write(x);
+            let frame = ClientFrame {
+                mode: bfe_sim::gen::ClientMode::Mounted,
+                epoch: r.epoch,
+                identity: r.own.id,
+                generation: r.own.generation,
+                authority_tick: r.own.tick,
+                ignored: -1.,
+                weapons_at,
+                weapons_words,
+                mounts_at,
+                mounts_count,
+                commands_at,
+                commands_count,
+                // Ticks before the first pending command keep the last
+                // applied trigger, as the world does.
+                held: sender.history.held(r.own.generation),
+                ..Default::default()
+            };
+            frame.put(x, &mut Vec::new());
+            self.owner.predict_session(x, &mut self.collision.borrow_mut().state)?;
+            let result = ClientResult::take(&self.owner.output, &[]);
+            self.weapon_at = result.weapons_at as usize;
+            self.weapon_count = self.owner.output[self.weapon_at] as usize;
+            return Ok(());
+        }
+        // A droideka's own checkpoint carries an unmounted arsenal beside its
+        // walker body. Restore and publish those weapon rows so the HUD and
+        // audio owners see the active blaster and shield state.
+        if r.own.alive && r.own.walker && r.checkpoint_length != 0 {
+            self.arsenal.restore(&r.checkpoint[..r.checkpoint_length])?;
+            self.owner.output.clear();
+            let (at, _) = self.arsenal.write(&mut self.owner.output);
+            self.weapon_at = at as usize;
+            self.weapon_count = self.arsenal.rows.len();
+            // The repeater in hand (the first weapon), deployed and not
+            // overheated, with the trigger down: one bolt every ShotDelay.
+            let repeater = self.weapons().next();
+            if let Some(weapon) = repeater {
+                let index = weapon.def.0.saturating_sub(1) as usize;
+                let delay = self.shot_delays.get(index).copied().unwrap_or(0.);
+                self.walker_ahead = delay > 0.;
+                // Folded or overheated, the repeater cannot fire: its first
+                // bolt after that waits out its timer, as when the trigger is up.
+                if !sender.history.firing(r.own.generation) || r.own.walker_mode >= 11 || weapon.overheated {
+                    self.walker_next = r.latest + weapon.wait.max(0.) * 60.;
+                } else if delay > 0. && r.latest >= self.walker_next {
+                    let aim = sender.fire_aim.unwrap_or([sender.yaw, sender.pitch]);
+                    let gun = self.walker_guns.next(r.own.walker_gun, r.own.tick, r.latest + 1.);
+                    self.shots.push(Shot {
+                        tick: r.latest + 1.,
+                        weapon: index,
+                        level: 0,
+                        button: 0,
+                        spread: [0.; 2],
+                        position: r.own.position,
+                        aim,
+                        fire: aim,
+                        posture: 0,
+                        air: false,
+                        walker: true,
+                        gun,
+                    });
+                    self.walker_next = r.latest.max(self.walker_next) + delay;
+                }
+            }
+            return Ok(());
+        }
+        let ready = if self.swbf2_classes.is_empty() {
+            self.released_prepare_infantry(r)?
+        } else {
+            self.swbf2_prepare_infantry(r)?
+        };
+        if !ready {
+            return Ok(());
+        }
+        let Some(constants) = self.classes.get(r.own.class).and_then(Option::as_ref) else {
+            return Err("own class has no prepared infantry continuation");
+        };
+        let mut collision = self.collision.borrow_mut();
+        let x = &mut self.words;
+        x.clear();
+        x.resize(ClientFrame::WORDS, 0.);
+        let actor = x.len();
+        x.extend_from_slice(constants);
+        let correction = x.len();
+        for bytes in r.body_bytes[..r.body_length].chunks(4) {
+            let mut packed = [0; 4];
+            packed[..bytes.len()].copy_from_slice(bytes);
+            x.push(u32::from_le_bytes(packed) as f64);
+        }
+        // Restore body and weapons from one validated own-player envelope.
+        // Definitions remain cold prerequisites; compact mutable fields never
+        // cross a JSON boundary. This keeps native and page rollback on the
+        // same correction parser and weapon continuation.
+        self.arsenal.restore(&r.checkpoint[..r.checkpoint_length])?;
+        let (weapons, weapons_words) = self.arsenal.write(x);
+        let (commands_at, commands_count) = sender.history.write(x);
+        let flags_at = x.len();
+        let flags_count = collision.state.worlds[self.world as usize].order.len();
+        x.extend_from_slice(&self.fleet.bodies.flags);
+        // separatePredictedSoldier reads remote capsule facts once for the
+        // entire replay. The canonical client owner chooses its own changing
+        // air/dive shape and applies the asymmetric push in command order.
+        let crowd_at = x.len();
+        let mut crowd_count = 0;
+        use bfe_presentation::network_layout::{net_kind as kind, net_record as row};
+        for other in r.active().filter(|p| {
+            (p[row::KIND] == kind::SOLDIER as f64 || p[row::KIND] == kind::DROIDEKA as f64)
+                && p[row::ID] != r.own.id
+                && p[row::DEAD] == 0.
+                && p[row::SEAT_PRESENT] == 0.
+        }) {
+            if crowd_count == bfe_presentation::network_layout::net_limits::SLOTS {
+                break;
+            }
+            let shape = if other[row::KIND] == kind::DROIDEKA as f64 {
+                [1., 2., 1.]
+            } else {
+                match other[row::POSTURE] as u8 {
+                    1 => [0.45, 1.45, 0.65],
+                    2 => [0.8, 0.45, 0.25],
+                    _ => [0.57, 1.65, 0.9],
+                }
+            };
+            let at = x.len();
+            x.resize(at + bfe_sim::gen::ClientCrowd::WORDS, 0.);
+            bfe_sim::gen::ClientCrowd {
+                position: std::array::from_fn(|i| other[row::POSITION + i]),
+                radius: shape[0],
+                height: shape[1],
+                center: shape[2],
+            }
+            .put(&mut x[at..], &mut Vec::new());
+            crowd_count += 1;
+        }
+        let frame = ClientFrame {
+            crowd_at: crowd_at as u32,
+            crowd_count: crowd_count as u32,
+            epoch: r.epoch,
+            identity: r.own.id,
+            generation: r.own.generation,
+            source: r.own.class as f64,
+            authority_tick: r.own.tick,
+            world: self.world,
+            ignored: -1.,
+            movement: true,
+            actor_at: actor as u32,
+            actor_words: Soldier::WORDS as u32,
+            correction_at: correction as u32,
+            correction_bytes: r.body_length as u32,
+            flags_at: flags_at as u32,
+            flags_count: flags_count as u32,
+            weapons_at: weapons,
+            weapons_words,
+            kick: self.arsenal.kick,
+            commands_at,
+            commands_count,
+            held: sender.history.held(r.own.generation),
+            check_tick: self.shown_tick,
+            mouse_scale: 1.,
+            ..Default::default()
+        };
+        frame.put(x, &mut Vec::new());
+        if self.owner.swbf2_state().is_some() {
+            sender.history.write_swbf2_controls(&mut self.swbf2_cmd_controls);
+            let slot = r.own.id as u32;
+            let life = r.own.generation as u32;
+            let display = r.swbf2_combat_display(slot, life);
+            let throw = r.swbf2_throw(slot, life);
+            let authority = bfe_sim::client::Swbf2MeleeAuthority {
+                summary_tick: r.swbf2_summary_tick(),
+                melee: display.and_then(|d| d.melee),
+                choked: display.is_some_and(|d| d.choked.is_some()),
+                saber_locked: throw.is_some_and(|t| t.press.is_some() || t.launch.is_some()),
+            };
+            self.owner.set_swbf2_frame_inputs(
+                sender.history.held_swbf2_controls(r.own.generation),
+                &self.swbf2_cmd_controls,
+                Some(authority),
+            );
+        }
+        self.owner.predict_session(x, &mut collision.state)?;
+        self.predicted_zoom = Some(self.owner.zoom());
+        if self.owner.output.len() >= ClientResult::WORDS {
+            let result = ClientResult::take(&self.owner.output, &[]);
+            self.weapon_at = result.weapons_at as usize;
+            self.weapon_count = self.owner.output.get(self.weapon_at).copied().unwrap_or(0.) as usize;
+            if result.actor_words as usize == Soldier::WORDS {
+                let body = Soldier::take(&self.owner.output[result.actor_at as usize..], &[]);
+                if result.check_found {
+                    let note = self.smoother.note(self.shown_position, result.check_position, 2.5);
+                    self.correction_metres += note.size;
+                    if note.size > 0.25 {
+                        let d: [f64; 3] = std::array::from_fn(|i| result.check_position[i] - self.shown_position[i]);
+                        eprintln!("prediction: corrected {:.2} m (dx {:.2} dy {:.2} dz {:.2}) at tick {} from authority tick {} with {} pending commands, {} soldiers near, air {}",
+                            note.size, d[0], d[1], d[2], self.shown_tick, r.own.tick, commands_count, crowd_count, body_air(&self.owner.output, &result));
+                    }
+                    if note.reset {
+                        self.snaps += 1;
+                        self.smoother.reset();
+                    }
+                }
+                self.shown_tick = result.tick;
+                self.shown_position = body.position;
+                self.body = Some(body);
+                if result.ticks != 0 {
+                    let at = result.before_at as usize;
+                    self.before = self.owner.output.get(at..at + Soldier::WORDS).map(|row| Soldier::take(row, &[]));
+                    self.look_yaw = result.look_yaw;
+                } else if result.continued {
+                    // A display frame between two ticks: the same body, still
+                    // drawn part way along the tick it last took.
+                    self.before = interval;
+                }
+                self.ticks += result.ticks as u64;
+                // Each notice is followed by the body as it fired.
+                let stride = ClientShot::WORDS + Soldier::WORDS;
+                let mut shots = std::mem::take(&mut self.shots);
+                for n in 0..result.shots_count as usize {
+                    let at = result.shots_at as usize + n * stride;
+                    let Some(row) = self.owner.output.get(at..at + stride) else {
+                        break;
+                    };
+                    let shot = ClientShot::take(row, &[]);
+                    let Some(weapon) = self.weapons().nth(shot.weapon as usize) else {
+                        continue;
+                    };
+                    // Kind 0 is a round; repairs and melee swings fire none.
+                    if shot.kind != 0 || shots.len() == shots.capacity() {
+                        continue;
+                    }
+                    let body = Soldier::take(&row[ClientShot::WORDS..], &[]);
+                    shots.push(Shot {
+                        tick: shot.tick,
+                        weapon: weapon.def.0.saturating_sub(1) as usize,
+                        level: shot.level as usize,
+                        button: shot.button,
+                        spread: [shot.yaw, shot.pitch],
+                        position: body.position,
+                        aim: [body.aim_yaw, body.aim_pitch],
+                        fire: sender.fire_aim.unwrap_or([body.aim_yaw, body.aim_pitch]),
+                        posture: body.posture as usize,
+                        air: body.air.is_some(),
+                        walker: false,
+                        gun: 0.,
+                    });
+                }
+                self.shots = shots;
+            }
+        }
+        Ok(())
+    }
+
+    fn released_prepare_infantry(&mut self, r: &Receiver) -> Result<bool, &'static str> {
+        if !r.own.alive || r.own.body_schema != 6 || r.own.vehicle != 0. {
+            return Ok(false);
+        }
+        if self.classes.get(r.own.class).and_then(Option::as_ref).is_none() {
+            return Err("own class has no prepared infantry continuation");
+        }
+        if self.class != r.own.class {
+            self.owner.configure_actor(&[0.])?;
+            self.class = r.own.class;
+        }
+        Ok(true)
+    }
+
+    fn swbf2_prepare_infantry(&mut self, r: &Receiver) -> Result<bool, &'static str> {
+        // The soldier body 0x82 is a 2005 soldier, predicted with its class's tuning.
+        let swbf2 = (r.own.body_schema == bfe_sim::movement::soldier::swbf2::body::SCHEMA)
+            .then(|| self.swbf2_classes.get(r.own.class).copied().flatten());
+        if !r.own.alive || (r.own.body_schema != 6 && swbf2.flatten().is_none()) || r.own.vehicle != 0. {
+            return Ok(false);
+        }
+        if self.classes.get(r.own.class).and_then(Option::as_ref).is_none() {
+            return Err("own class has no prepared infantry continuation");
+        }
+        if self.class != r.own.class || swbf2.is_some() != self.owner.swbf2_state().is_some() {
+            match swbf2.flatten() {
+                Some(tuning) => {
+                    self.owner.configure_actor_for_family(&[0.], bfe_family::GameFamily::Swbf2)?;
+                    self.owner.configure_swbf2(tuning)?;
+                    let machine = self
+                        .swbf2_melee_machines
+                        .get(r.own.class)
+                        .and_then(Option::as_ref)
+                        .cloned();
+                    self.owner.configure_swbf2_melee(machine);
+                }
+                None => self.owner.configure_actor_for_family(&[0.], bfe_family::GameFamily::Swbf1)?,
+            }
+            self.class = r.own.class;
+        }
+        Ok(true)
+    }
+}
+
+/// The zoom the drawn body's loose look is divided by. The next tick's replay divides the same
+/// counts by the prediction's own zoom, which follows the scope key at once; the server's zoom
+/// only changes when its answer comes back, and until then a frame drawn with it turns at the
+/// old speed and is pulled back at every tick. So: the prediction's while it predicts the body,
+/// the server's last word otherwise.
+fn look_zoom(predicted: Option<f64>, server: f64) -> f64 {
+    predicted.filter(|zoom| zoom.is_finite()).unwrap_or(server).max(1.)
+}
+fn body_air(output: &[f64], result: &ClientResult) -> bool {
+    output.get(result.actor_at as usize..).is_some_and(|row| row.len() >= Soldier::WORDS && Soldier::take(row, &[]).air.is_some())
+}
+fn collision_mut(c: &Collision) -> std::cell::RefMut<'_, Box<CollisionOwner>> {
+    c.borrow_mut()
+}
+
+#[cfg(test)]
+mod control_settings_tests {
+    use super::*;
+
+    #[test]
+    fn replay_and_preview_preserve_the_submitted_mouse_profile() {
+        use bfe_presentation::network_layout::net_preview_command as c;
+        let command = ClientCommand {
+            mouse_scale: 0.6,
+            has_mouse_scale: true,
+            invert: Some(true),
+            first_person: Some(false),
+            ..Default::default()
+        };
+        let mut history = History::default();
+        history.push(&command, &ClientLook { x: 50., y: 20. },
+            &ClientFlightCommand::default(), 3., 1., 7.);
+        let mut words = Vec::new();
+        let (at, count) = history.write(&mut words);
+        assert_eq!(count, 1);
+        let actual = ClientCommand::take(&words[at as usize..], &[]);
+        assert_eq!(actual.mouse_scale, command.mouse_scale);
+        assert_eq!(actual.invert, command.invert);
+        assert_eq!(actual.first_person, command.first_person);
+        let mut phase = bfe_presentation::network::preview::Phase::new();
+        history.preview(&mut phase);
+        assert_eq!(phase.commands[c::SCALE], command.mouse_scale);
+        assert_eq!(phase.commands[c::INVERT], 1.);
+        // Applied authority checkpoints retire only the named command tail.
+        history.acknowledge(6.);
+        assert_eq!(history.write(&mut words).1, 1);
+        assert_eq!(history.held(1.), 0);
+        history.acknowledge(7.);
+        assert_eq!(history.write(&mut words).1, 0);
+    }
+
+    #[test]
+    fn replay_holds_the_keys_of_the_last_applied_command() {
+        let forward = ClientCommand { held: 1, ..Default::default() };
+        let mut history = History::default();
+        history.push(&forward, &ClientLook::default(), &ClientFlightCommand::default(), 10., 4., 1.);
+        history.push(&ClientCommand::default(), &ClientLook::default(), &ClientFlightCommand::default(), 13., 4., 2.);
+        // The world has applied the first: ticks 11 and 12 replay with its key down.
+        history.acknowledge(1.);
+        assert_eq!(history.held(4.), 1);
+        // Another life starts with nothing held.
+        assert_eq!(history.held(5.), 0);
+        history.acknowledge(2.);
+        assert_eq!(history.held(4.), 0);
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    #[test]
+    fn applied_flight_controls_carry_over_and_a_new_life_starts_with_none() {
+        let mut history = History::default();
+        let command = ClientCommand { held: 1 << bfe_sim::gen::ClientHeld::Primary as u8, ..Default::default() };
+        let flight = ClientFlightCommand { held: 5, ..Default::default() };
+        history.push(&command, &ClientLook::default(), &flight, 10., 1., 1.);
+        history.acknowledge(1.);
+        // The world keeps the flyer's last applied controls through ticks
+        // that have no pending command, as it keeps a soldier's keys.
+        assert_eq!(history.flight_held(1.), 5);
+        assert_eq!(history.held(1.), command.held);
+        assert!(history.firing(1.));
+        // A restarted match can number its first life as the old one.
+        history.clear();
+        assert!(!history.firing(1.));
+        assert_eq!(history.flight_held(1.), 0);
+        assert_eq!(history.held(1.), 0);
+    }
+}
+
+/// Keep the local 2005 infantry camera aligned with `Sender`'s lag-free
+/// pointer preview instead of adding `loose` on top of the delayed playout
+/// sample (`clock.shown`), which double-counts velocity between ticks and snaps
+/// backward whenever a 60 Hz step drains `loose`.
+pub(crate) fn apply_local_infantry_aim(shown: &mut Soldier, r: &Receiver, sender: &Sender) {
+    if r.own.mount.is_none() && r.own.remote.is_none() {
+        shown.aim_yaw = sender.yaw;
+        shown.aim_pitch = sender.pitch;
+    } else {
+        sender.history.loose.turn(shown, r.own.zoom);
+    }
+}
+
+/// The counts no command has taken yet turn the shown body as the next tick's replay will turn it: by
+/// the replayed 2005 soldier's row for the state he is in, and not at all in the stand-up (the lock is
+/// the replayed body's, which the shown body copies).
+fn turn_by_loose(prediction: &ClientPrediction, loose: &Loose, shown: &mut Soldier, zoom: f64) {
+    loose.turn_scaled(shown, zoom, prediction.swbf2_look_scale());
+}
+
+#[cfg(test)]
+mod loose_tests {
+
+    use super::*;
+    use bfe_presentation::network::preview::Phase;
+    use bfe_presentation::network_layout::{net_preview_frame as f, net_preview_look as l, net_preview_output as o};
+
+    fn body() -> Soldier {
+        Soldier { max_turn: 2., pitch_limits: [-0.8, 1.1], aim_yaw: 0.3, aim_pitch: 0.1, ..Default::default() }
+    }
+
+    // What a frame between two ticks shows is what the next tick's replay
+    // computes from the same counts, so nothing jumps when the tick comes.
+    #[test]
+    fn the_loose_look_turns_the_shown_body_as_the_next_command_will() {
+        let loose = Loose { x: 40., y: -12., scale: 1.5, invert: false, alpha: 0.4 };
+        let mut shown = body();
+        loose.turn(&mut shown, 2.);
+        let mut replayed = body();
+        replayed.look_raw(40. / 2., -12. / 2., 1.5, false);
+        assert_eq!((shown.aim_yaw, shown.aim_pitch), (replayed.aim_yaw, replayed.aim_pitch));
+        assert!(shown.aim_yaw < 0.3 && shown.aim_pitch > 0.1);
+        // The pitch stops at the class limit, as the body's does.
+        let mut up = body();
+        Loose { y: -1e9, scale: 1., ..Default::default() }.turn(&mut up, 1.);
+        assert_eq!(up.aim_pitch, 1.1);
+        // Nothing loose: the body is drawn exactly as its tick left it.
+        let mut still = Soldier { aim_pitch: 5., ..body() };
+        Loose { scale: 1., ..Default::default() }.turn(&mut still, 1.);
+        assert_eq!((still.aim_yaw, still.aim_pitch), (0.3, 5.));
+    }
+
+    // The frames between two ticks of a replayed 2005 soldier turn the counts by the row of the state he
+    // is in, the scale the next tick's replay gives the same counts: the tumble row while he is thrown,
+    // tumbling or sliding, none in the stand-up lock, the standing row otherwise.
+    #[test]
+    fn the_loose_look_turns_a_replayed_2005_soldier_by_the_row_of_his_state() {
+        use bfe_sim::gen::{Air, Posture, UnitBody};
+        use bfe_sim::movement::soldier::swbf2::{ControlSpeed, State, Tumble, TumblePhase, Tuning};
+        use bfe_sim::movement::soldier::V3;
+        let row = |turn| ControlSpeed { forward: 1., strafe: 1., turn };
+        let tuning = Tuning {
+            stand: row(1.), crouch: row(0.7), sprint: row(0.4), jump: row(0.55), jet: row(0.9), jetpack: None,
+            roll: row(0.3), tumble: row(0.1), sprint_accelerate_time: 0.3, energy_capacity: 50., energy_floor: 0.,
+            energy_restore: 5., energy_restore_idle: 7.5, energy_drain_sprint: 40., energy_min_sprint: 10.,
+            energy_cost_jump: 1.5, energy_cost_jump_sprint: None, energy_cost_roll: 10., jump_height: 1.6,
+            jump_forward_speed_factor: 1.2, jump_strafe_speed_factor: 0.8, roll_speed_factor: 1.8, roll_frames: 19,
+            recover_from_tumble: false, getup_front_seconds: 1., getup_back_seconds: 1.,
+        };
+        let loose = Loose { x: 40., y: 0., scale: 1., invert: false, alpha: 0.5 };
+        let mut collision = CollisionOwner::new();
+        let world = collision.world_new(0, -1, -1);
+        let mut standing_turn = 0.;
+        // (phase, the body he is in, the share of the standing turn)
+        for (phase, posture, air, grounded, lock, share) in [
+            (None, Posture::Stand, None, true, 0., 1.),
+            (Some(TumblePhase::Thrown), Posture::Stand, Some(Air::Thrown), false, 0., 0.1),
+            (Some(TumblePhase::Tumble), Posture::Crouch, None, true, 0., 0.1),
+            (Some(TumblePhase::Landed), Posture::Crouch, None, true, 0., 0.1),
+            (Some(TumblePhase::GetUp), Posture::Stand, None, true, 0.8, 0.),
+        ] {
+            let mut state = State::new(&tuning);
+            state.tumble = phase.map(|p| {
+                let mut t = Tumble::enter(V3::ZERO, 0., 1);
+                t.phase = p;
+                t
+            });
+            let soldier = Soldier {
+                max_turn: 2., pitch_limits: [-0.8, 1.1], position: [1., 2., 3.], settled: [1., 2., 3.], normal: [0., 1., 0.],
+                posture, air, grounded, lock, aim_yaw: 0.3, ..Default::default()
+            };
+            let defs = bfe_sim::combat::defs::WeaponDefs::default();
+            let mut capture = bfe_sim::wire::store_own::Capture::new(&defs);
+            capture.foot_swbf2(&UnitBody::Soldier(soldier.clone()), &state, None).unwrap();
+            let bytes = capture.body.value.clone();
+            let mut words = vec![0.; ClientFrame::WORDS + Soldier::WORDS];
+            soldier.put(&mut words[ClientFrame::WORDS..], &mut Vec::new());
+            let correction_at = words.len() as u32;
+            for chunk in bytes.chunks(4) {
+                let mut padded = [0; 4];
+                padded[..chunk.len()].copy_from_slice(chunk);
+                words.push(u32::from_le_bytes(padded).into());
+            }
+            let weapons_at = words.len() as u32;
+            words.extend([0., 0., 0., 0., 0.]);
+            let frame = ClientFrame { epoch: 1., identity: 1., generation: 1., source: 1., movement: true, world,
+                ignored: -1., authority_tick: 10., actor_at: ClientFrame::WORDS as u32, actor_words: Soldier::WORDS as u32,
+                correction_at, correction_bytes: bytes.len() as u32, weapons_at, weapons_words: 5, mouse_scale: 1.,
+                ..Default::default() };
+            frame.put(&mut words, &mut Vec::new());
+            let mut prediction = ClientPrediction::default();
+            prediction.configure_actor_for_family(&[0.], bfe_family::GameFamily::Swbf2).unwrap();
+            prediction.configure_swbf2(tuning).unwrap();
+            prediction.predict_session(&words, &mut collision.state).unwrap();
+            let mut shown = soldier.clone();
+            turn_by_loose(&prediction, &loose, &mut shown, 1.);
+            let turn = shown.aim_yaw - 0.3;
+            if phase.is_none() {
+                standing_turn = turn;
+                assert!(standing_turn < 0.);
+            }
+            assert!((turn - standing_turn * share).abs() < 1e-12, "{phase:?}: turned {turn} against {}", standing_turn * share);
+        }
+    }
+
+    // Raising a 4x scope: the prediction is zoomed at once, the server's answer is still 1x.
+    // The frames before the next tick must turn at the scope's speed, as that tick will.
+    #[test]
+    fn the_loose_look_is_divided_by_the_predictions_zoom() {
+        assert_eq!(look_zoom(Some(4.), 1.), 4.);
+        assert_eq!(look_zoom(Some(1.), 4.), 1.);
+        assert_eq!(look_zoom(None, 2.5), 2.5);
+        assert_eq!(look_zoom(None, 0.), 1.);
+        let loose = Loose { x: 40., y: 0., scale: 1., invert: false, alpha: 0.5 };
+        let mut shown = body();
+        loose.turn(&mut shown, look_zoom(Some(4.), 1.));
+        let mut next_tick = body();
+        next_tick.look_raw(40. / 4., 0., 1., false);
+        assert_eq!(shown.aim_yaw, next_tick.aim_yaw);
+    }
+
+    // A turret held against its upper pitch stop with the mouse still pushing: every frame of
+    // the tick, and the next tick, shows it on the stop. (Unwinding the loose step by the
+    // servo's velocity drew it up to a tick's travel below the stop at the start of each tick.)
+    #[test]
+    fn a_turret_at_its_pitch_stop_stays_on_it_between_ticks() {
+        let command = ClientCommand { mouse_scale: 1., has_mouse_scale: true, invert: Some(false), ..Default::default() };
+        let shown = |commands: usize, loose: f64, alpha: f64| {
+            let mut history = History::default();
+            for n in 0..commands {
+                history.push(&command, &ClientLook { x: 0., y: -60. }, &ClientFlightCommand::default(), n as f64, 1., n as f64 + 1.);
+            }
+            history.loose = Loose { x: 0., y: loose, scale: 1., invert: false, alpha };
+            let mut phase = Phase::new();
+            phase.frame[f::ENABLED] = 1.;
+            phase.frame[f::PREDICTED] = 1.;
+            phase.frame[f::TURRET_ACTIVE] = 1.;
+            phase.frame[f::TURN_RATE] = 2.;
+            phase.frame[f::FILTER] = 20.;
+            phase.frame[f::TURRET_PITCH_LOW] = -0.3;
+            phase.frame[f::TURRET_PITCH_HIGH] = 0.3;
+            history.preview(&mut phase);
+            phase.present();
+            (phase.output[o::SHOWN_PITCH], phase.output[o::TURRET_PITCH], phase.output[o::TURRET_PITCH_VEL])
+        };
+        // Forty ticks of pushing up put the servo on the stop, still with a rate.
+        let (_, servo, rate) = shown(40, 0., 1.);
+        assert_eq!(servo, 0.3);
+        assert!(rate > 0.5, "{rate}");
+        for (loose, alpha) in [(0., 0.), (-15., 0.25), (-30., 0.5), (-45., 0.75), (-60., 1.)] {
+            assert_eq!(shown(40, loose, alpha).0, 0.3, "at {alpha} of the tick");
+        }
+        assert_eq!(shown(41, 0., 0.).0, 0.3);
+        // On the way to the stop the last tick is still drawn part by part, and ends on it.
+        let rising: Vec<f64> = [0., 0.5, 1.].iter().map(|alpha| shown(5, -60. * alpha, *alpha).0).collect();
+        assert!(rising[0] < rising[1] && rising[1] < rising[2] && rising[2] <= 0.3, "{rising:?}");
+    }
+
+    // A turret with a yaw arc, turned into its stop: the tick that reaches the stop is drawn
+    // part by part too (the stop drops the servo's rate, so unwinding by it showed the stop at
+    // the first frame of the tick).
+    #[test]
+    fn a_turret_eases_into_its_yaw_stop() {
+        let command = ClientCommand { mouse_scale: 1., has_mouse_scale: true, invert: Some(false), ..Default::default() };
+        let shown = |commands: usize, loose: f64, alpha: f64| {
+            let mut history = History::default();
+            for n in 0..commands {
+                history.push(&command, &ClientLook { x: -60., y: 0. }, &ClientFlightCommand::default(), n as f64, 1., n as f64 + 1.);
+            }
+            history.loose = Loose { x: loose, y: 0., scale: 1., invert: false, alpha };
+            let mut phase = Phase::new();
+            phase.frame[f::ENABLED] = 1.;
+            phase.frame[f::PREDICTED] = 1.;
+            phase.frame[f::TURRET_ACTIVE] = 1.;
+            phase.frame[f::TURN_RATE] = 2.;
+            phase.frame[f::FILTER] = 20.;
+            phase.frame[f::HAS_YAW_ARC] = 1.;
+            phase.frame[f::ARC_LOW] = -0.2;
+            phase.frame[f::ARC_HIGH] = 0.2;
+            phase.frame[f::TURRET_PITCH_LOW] = -1.;
+            phase.frame[f::TURRET_PITCH_HIGH] = 1.;
+            history.preview(&mut phase);
+            phase.present();
+            (phase.output[o::SHOWN_YAW], phase.output[o::TURRET_YAW])
+        };
+        // (The stop is 0.2 to the last bit or one below it: the arc wraps the angle before it clamps.)
+        let on_stop = |yaw: f64| (yaw - 0.2).abs() < 1e-12;
+        assert!(on_stop(shown(40, 0., 1.).1));
+        // The tick whose step reaches the stop: the servo is short of it before the step, on it after.
+        let reaching = (1..60).find(|&n| shown(n, 0., 0.).0 < 0.2 - 1e-9 && on_stop(shown(n, -60., 1.).0)).expect("the stop is reached");
+        let before = shown(reaching, 0., 0.).0;
+        let frames: Vec<f64> = [0.25, 0.5, 0.75, 1.].iter().map(|alpha| shown(reaching, -60. * alpha, *alpha).0).collect();
+        assert!(before < frames[0] && frames.windows(2).all(|pair| pair[0] < pair[1]) && on_stop(frames[3]), "{before} {frames:?}");
+        assert!(frames[0] < 0.2 - (0.2 - before) * 0.5, "the first quarter of the tick is not the stop: {before} {frames:?}");
+        assert!(on_stop(shown(reaching + 1, 0., 0.).0));
+    }
+
+    #[test]
+    fn a_command_takes_the_loose_look_with_it() {
+        let mut history = History::default();
+        history.loose = Loose { x: 5., y: 7., scale: 1., invert: false, alpha: 0.5 };
+        history.push(&ClientCommand::default(), &ClientLook { x: 5., y: 7. }, &ClientFlightCommand::default(), 3., 1., 1.);
+        assert_eq!((history.loose.x, history.loose.y), (0., 0.));
+        history.loose.x = 2.;
+        history.clear();
+        assert_eq!(history.loose, Loose::default());
+    }
+
+    // A seat's view (a vehicle's passenger or gunner) turns by the loose
+    // look on top of its commands, with the settings of the moment.
+    #[test]
+    fn a_seat_view_turns_by_the_loose_look_after_its_commands() {
+        let mut history = History::default();
+        let command = ClientCommand { mouse_scale: 1., has_mouse_scale: true, invert: Some(false), ..Default::default() };
+        history.push(&command, &ClientLook { x: 50., y: 0. }, &ClientFlightCommand::default(), 3., 1., 7.);
+        history.loose = Loose { x: 3., y: -4., scale: 0.5, invert: true, alpha: 0.25 };
+        let mut phase = Phase::new();
+        phase.frame[f::ENABLED] = 1.;
+        phase.frame[f::PREDICTED] = 1.;
+        phase.frame[f::VEHICLE_ACTIVE] = 1.;
+        phase.frame[f::VEHICLE_PITCH_LOW] = -1.;
+        phase.frame[f::VEHICLE_PITCH_HIGH] = 1.;
+        history.preview(&mut phase);
+        assert_eq!((phase.frame[f::COMMANDS], phase.frame[f::LOOKS], phase.frame[f::HAS_LOOSE]), (1., 1., 1.));
+        let last = phase.looks.len() - l::STRIDE;
+        assert_eq!((phase.looks[last + l::X], phase.looks[last + l::Y]), (3., -4.));
+        phase.present();
+        assert!((phase.output[o::VEHICLE_YAW] - -(50. + 3. * 0.5) / 2048.).abs() < 1e-15);
+        assert!((phase.output[o::VEHICLE_PITCH] - -4. * 0.5 / 2048.).abs() < 1e-15);
+    }
+
+    // A manned turret's servo is drawn part of the way into the step the
+    // loose look will drive: every frame between two ticks shows a new aim,
+    // and the last one before the tick is the aim the tick then computes.
+    #[test]
+    fn a_turret_aim_moves_between_ticks_and_meets_the_next_tick() {
+        let command = ClientCommand { mouse_scale: 1., has_mouse_scale: true, invert: Some(false), ..Default::default() };
+        let shown = |commands: &[f64], loose: f64, alpha: f64| {
+            let mut history = History::default();
+            for (n, x) in commands.iter().enumerate() {
+                history.push(&command, &ClientLook { x: *x, y: 0. }, &ClientFlightCommand::default(), n as f64, 1., n as f64 + 1.);
+            }
+            history.loose = Loose { x: loose, y: 0., scale: 1., invert: false, alpha };
+            let mut phase = Phase::new();
+            phase.frame[f::ENABLED] = 1.;
+            phase.frame[f::PREDICTED] = 1.;
+            phase.frame[f::TURRET_ACTIVE] = 1.;
+            phase.frame[f::TURN_RATE] = 2.;
+            phase.frame[f::FILTER] = 20.;
+            phase.frame[f::TURRET_PITCH_LOW] = -1.;
+            phase.frame[f::TURRET_PITCH_HIGH] = 1.;
+            history.preview(&mut phase);
+            phase.present();
+            phase.output[o::SHOWN_YAW]
+        };
+        let frames = [shown(&[30.], 0., 0.), shown(&[30.], 8., 0.3), shown(&[30.], 16., 0.6), shown(&[30.], 24., 1.)];
+        assert!(frames.windows(2).all(|pair| pair[1] < pair[0]), "{frames:?}");
+        let next_tick = shown(&[30., 24.], 0., 0.);
+        assert!((frames[3] - next_tick).abs() < 1e-12, "{} {next_tick}", frames[3]);
+    }
+
+    // Local 2005 infantry runs without client-side body prediction: body
+    // position interpolates on `clock.shown` while look angles come from
+    // `Sender`'s lag-free pointer preview so mouse turns stay monotonic across
+    // 60 Hz step drains and server acknowledgements at high frame rates.
+    #[test]
+    fn local_infantry_aim_tracks_mouse_monotonically_without_tick_snapback() {
+        let max_turn = 3.25;
+        let pitch_limits = [-0.75, 0.95];
+        let mouse_scale = 1.1;
+        let mut receiver = Receiver::new(serde_json::Value::Null);
+        receiver.enable_local_infantry_view();
+        receiver.welcomed = true;
+        receiver.complete = true;
+        receiver.corrections = 1;
+        receiver.own.id = 7.;
+        receiver.own.generation = 1.;
+        receiver.own.alive = true;
+        receiver.own.class = 1;
+        receiver.own.zoom = 1.;
+        let mut sender = Sender::new(&[
+            crate::online::input::ClassTurn::classic(2.0, [-0.8, 1.1]),
+            crate::online::input::ClassTurn::classic(max_turn, pitch_limits),
+        ]);
+        let mut auth = Soldier { max_turn, pitch_limits, ..Default::default() };
+        let mut pending: std::collections::VecDeque<(u32, f64, f64, f64)> = Default::default();
+        let command = ClientCommand { mouse_scale, has_mouse_scale: true, invert: Some(false), ..Default::default() };
+        let mut expected = Soldier { max_turn, pitch_limits, ..Default::default() };
+        let mut loose_x = 0.;
+        let mut loose_y = 0.;
+        let mut world_tick = 0.;
+
+        // 4 rendered frames per 60 Hz tick (240 Hz), 12 ticks, 2-tick ack latency,
+        // and display clock trailing 2.5 ticks behind the newest published tick.
+        for frame in 0..48 {
+            let (dx, dy) = (3.0, -1.0);
+            loose_x += dx;
+            loose_y += dy;
+            expected.look_raw(dx, dy, mouse_scale, false);
+
+            if frame % 4 == 0 {
+                world_tick += 1.;
+                // Acknowledge commands sent 2 ticks ago on the authoritative body.
+                if let Some((seq, px, py, pscale)) = pending.front().copied() {
+                    if world_tick >= f64::from(seq) + 2. {
+                        pending.pop_front();
+                        auth.look_raw(px, py, pscale, false);
+                        receiver.corrected_sequence = f64::from(seq);
+                    }
+                }
+                receiver.latest = world_tick;
+                receiver.own.tick = world_tick;
+                receiver.own.yaw = auth.aim_yaw;
+                receiver.own.pitch = auth.aim_pitch;
+                receiver.own.position[2] = world_tick * 0.1;
+                if let Some(view) = &mut receiver.infantry_view {
+                    view.publish(&receiver.own);
+                }
+                sender.feedback(&mut receiver);
+                sender.local_next_tick(world_tick + 1.);
+                let sent_look = ClientLook { x: loose_x, y: loose_y };
+                sender.tick(&command, &sent_look, &ClientFlightCommand::default(), &receiver, 0., frame as f64);
+                pending.push_back((sender.command_sequence() as u32, loose_x, loose_y, mouse_scale));
+                loose_x = 0.;
+                loose_y = 0.;
+            }
+
+            receiver.clock.shown = (world_tick - 2.5).max(1.);
+            sender.set_loose(&ClientLook { x: loose_x, y: loose_y }, mouse_scale, false, (frame % 4) as f64 / 4.);
+            sender.preview(&receiver);
+            sender.ease_walker_turn(&receiver, 1. / 240.);
+            let mut shown = receiver.infantry_view.as_ref().unwrap().sample(receiver.clock.shown).unwrap();
+            shown.max_turn = max_turn;
+            shown.pitch_limits = pitch_limits;
+            apply_local_infantry_aim(&mut shown, &receiver, &sender);
+
+            assert!(
+                (shown.aim_yaw - expected.aim_yaw).abs() < 1e-12,
+                "frame {frame}: yaw {} != expected {}",
+                shown.aim_yaw,
+                expected.aim_yaw,
+            );
+            assert!(
+                (shown.aim_pitch - expected.aim_pitch).abs() < 1e-12,
+                "frame {frame}: pitch {} != expected {}",
+                shown.aim_pitch,
+                expected.aim_pitch,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod walker_gun_tests {
+    use super::*;
+    // Twenty rounds shown with no correction: each leaves the next gun, the
+    // seventeenth too. A correction that has the world past some of them
+    // moves the count on from the world's counter by those it has not had,
+    // however few it covers (the first two here, then ten).
+    #[test]
+    fn a_droidekas_predicted_rounds_take_the_guns_in_turn_past_sixteen() {
+        let mut guns = WalkerGuns::new();
+        let shown: Vec<f64> = (0..20).map(|k| guns.next(4., 100., 101. + 6. * k as f64)).collect();
+        assert_eq!(shown, (0..20).map(|k| 4. + k as f64).collect::<Vec<_>>());
+        // The world fired the first two (ticks 101 and 107) by tick 110: its
+        // counter is 6, and 18 shown rounds are still ahead of it.
+        assert_eq!(guns.peek(6., 110.), 24.);
+        assert_eq!(guns.next(6., 110., 221.), 24.);
+        // The world fired the first ten (ticks 101..155): its counter is 14,
+        // and 11 shown rounds (ticks 161..215 and 221) are ahead of it.
+        assert_eq!(guns.next(14., 155., 227.), 25.);
+        // A correction past all 22 rounds shown: the world's counter is 26.
+        assert_eq!(guns.next(26., 227., 233.), 26.);
+        guns.clear();
+        assert_eq!(guns.next(0., 300., 301.), 0.);
+    }
+}
+
+#[cfg(test)]
+mod swbf2_controls_history_tests {
+    use super::*;
+    use bfe_sim::combat::combo::ComboButton;
+    use bfe_sim::units::infantry::Controls;
+
+    #[test]
+    fn history_keeps_held_controls_masks_tap_fire_and_resets_on_new_life() {
+        let mut h = History::default();
+        let fire = ComboButton::Fire.bit();
+        let sprint = ComboButton::Sprint.bit();
+
+        // Single-tick fire tap (Primary bit off in `held`) while holding Sprint.
+        let tap_cmd = ClientCommand {
+            held: 1 << bfe_sim::gen::ClientHeld::Sprint as u8,
+            ..ClientCommand::default()
+        };
+        h.push(&tap_cmd, &ClientLook::default(), &ClientFlightCommand::default(), 10., 1., 1.);
+        h.set_swbf2_controls(
+            1.,
+            Controls {
+                sprint: true,
+                melee_held: sprint | fire,
+                melee_pressed: fire,
+                roll: true,
+                ..Controls::default()
+            },
+        );
+        let mut out = Vec::new();
+        h.write_swbf2_controls(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].melee_held, sprint | fire);
+        assert_eq!(out[0].melee_pressed, fire);
+        assert!(out[0].roll);
+
+        // Acknowledging seq 1 preserves held Sprint, clears one-shot edges, and masks unheld tap Fire.
+        h.acknowledge(1.);
+        let held = h.held_swbf2_controls(1.);
+        assert!(held.sprint);
+        assert_eq!(held.melee_held, sprint);
+        assert_eq!(held.melee_pressed, 0);
+        assert!(!held.roll);
+        // A different life sees cleared held controls.
+        assert_eq!(h.held_swbf2_controls(2.).melee_held, 0);
+
+        // Held Primary stays set in `held_swbf2_controls` after acknowledgement.
+        let hold_cmd = ClientCommand {
+            held: 1 << bfe_sim::gen::ClientHeld::Primary as u8,
+            ..ClientCommand::default()
+        };
+        h.push(&hold_cmd, &ClientLook::default(), &ClientFlightCommand::default(), 11., 1., 2.);
+        h.set_swbf2_controls(2., Controls { melee_held: fire, ..Controls::default() });
+        h.acknowledge(2.);
+        assert_eq!(h.held_swbf2_controls(1.).melee_held, fire);
+    }
+}

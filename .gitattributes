@@ -1,0 +1,10 @@
+# Generated-file checks compare exact bytes on every platform.
+* text=auto eol=lf
+
+# The generator test schema's code, from rust/sim/schema-test/ by
+# `cargo xtask schema`: regenerate it on a conflict. (The production store's
+# code is generated at build time and not in the tree.)
+rust/sim/src/gen_test/** -merge linguist-generated
+
+# Generated presentation records and browser binding. Rebuild on conflicts.
+rust/bfe-presentation/src/layout.rs merge=binary

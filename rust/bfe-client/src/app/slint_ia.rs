@@ -1,0 +1,468 @@
+//! Slint synchronization and callback dispatch for the Instant Action flow
+//! (`Singleplayer`, `InstantAction`) and the loading
+//! screen's Saira page overlay (`LoadingPageOverlay`).
+
+use super::{
+    settings::AppSettingsStore,
+    shell::{ShellHost, ShellTransition},
+    slint_models::sync_rows,
+    slint_mp::{moved_value, playlist_cells, setting_row, stepped_value, sync_cells},
+    slint_pictures::{AsyncPictureCache, PictureLookup},
+    slint_ui::{GameUi, IaModel, ListEntry, MenuRowItem, PickTick, SettingRow, Theme},
+};
+use crate::audio::SharedAudioRouter;
+use bfe_shell::screens::{host, ia_setup::IaControl, match_pages, picker, ScreenId, ShellApp};
+use slint::{ComponentHandle, SharedString, VecModel};
+use std::{cell::RefCell, rc::Rc};
+
+pub(super) enum IaAction {
+    SpRowSelected(usize),
+    SpRowActivated(usize),
+    Back,
+    /// An action of the Instant Action screen's shared picker.
+    Setup(IaControl),
+    /// A settings row stepped by its arrows (row, -1 or 1).
+    SetupStepped(i32, i32),
+    /// A settings slider moved to a fraction of its range (row, fraction).
+    SetupMoved(i32, f32),
+    /// CLASSIC ONLY on the Instant Action screen (offered while a mod is installed).
+    ClassicToggled,
+}
+
+/// The list models behind the Instant Action screens. Each lives as long as the screens and is set
+/// into `IaModel` once; `sync_ia` only edits rows (see `slint_models`), so a row keeps its hover,
+/// held press and click timing from frame to frame.
+struct IaModels {
+    sp_rows: Rc<VecModel<MenuRowItem>>,
+    games: Rc<VecModel<SharedString>>,
+    maps: Rc<VecModel<ListEntry>>,
+    maps_shown: RefCell<Vec<Vec<String>>>,
+    modes: Rc<VecModel<PickTick>>,
+    eras: Rc<VecModel<PickTick>>,
+    playlist: Rc<VecModel<ListEntry>>,
+    playlist_shown: RefCell<Vec<Vec<String>>>,
+    ready: Rc<VecModel<SharedString>>,
+    pages: Rc<VecModel<SharedString>>,
+    settings: Rc<VecModel<SettingRow>>,
+    /// The map picture last applied (`(path, ready)`), so each file decodes off-thread once.
+    picture: RefCell<Option<(String, bool)>>,
+}
+
+/// The Slint callbacks' queue of actions, and the list models `sync_ia` keeps up to date.
+pub(super) struct IaActionQueue {
+    actions: Rc<RefCell<Vec<IaAction>>>,
+    models: IaModels,
+}
+
+pub(super) fn register_ia(root: &GameUi) -> IaActionQueue {
+    let queue: Rc<RefCell<Vec<IaAction>>> = Rc::new(RefCell::new(Vec::new()));
+    let ia = root.global::<IaModel>();
+    let models = IaModels {
+        sp_rows: Rc::new(VecModel::default()),
+        games: Rc::new(VecModel::default()),
+        maps: Rc::new(VecModel::default()),
+        maps_shown: RefCell::new(Vec::new()),
+        modes: Rc::new(VecModel::default()),
+        eras: Rc::new(VecModel::default()),
+        playlist: Rc::new(VecModel::default()),
+        playlist_shown: RefCell::new(Vec::new()),
+        ready: Rc::new(VecModel::default()),
+        pages: Rc::new(VecModel::default()),
+        settings: Rc::new(VecModel::default()),
+        picture: RefCell::new(None),
+    };
+    ia.set_sp_rows(models.sp_rows.clone().into());
+    ia.set_setup_games(models.games.clone().into());
+    ia.set_setup_maps(models.maps.clone().into());
+    ia.set_setup_modes(models.modes.clone().into());
+    ia.set_setup_eras(models.eras.clone().into());
+    ia.set_setup_playlist(models.playlist.clone().into());
+    ia.set_setup_ready_options(models.ready.clone().into());
+    ia.set_setup_pages(models.pages.clone().into());
+    ia.set_setup_settings(models.settings.clone().into());
+
+    {
+        let q = queue.clone();
+        ia.on_sp_row_selected(move |idx| {
+            if idx >= 0 {
+                q.borrow_mut().push(IaAction::SpRowSelected(idx as usize));
+            }
+        });
+    }
+    {
+        let q = queue.clone();
+        ia.on_sp_row_activated(move |idx| {
+            if idx >= 0 {
+                q.borrow_mut().push(IaAction::SpRowActivated(idx as usize));
+            }
+        });
+    }
+    {
+        let q = queue.clone();
+        ia.on_sp_back(move || q.borrow_mut().push(IaAction::Back));
+    }
+    {
+        let q = queue.clone();
+        ia.on_classic_toggled(move || q.borrow_mut().push(IaAction::ClassicToggled));
+    }
+    // The shared picker: each callback is one `IaControl`.
+    let index = |idx: i32| idx.max(0) as usize;
+    let push = |control: fn(usize) -> IaControl| {
+        let q = queue.clone();
+        move |idx: i32| q.borrow_mut().push(IaAction::Setup(control(index(idx))))
+    };
+    ia.on_setup_game_selected(push(IaControl::Game));
+    ia.on_setup_map_selected(push(IaControl::Map));
+    ia.on_setup_mode_toggled(push(IaControl::Mode));
+    ia.on_setup_era_toggled(push(IaControl::Era));
+    ia.on_setup_entry_selected(push(IaControl::Entry));
+    {
+        let q = queue.clone();
+        // Entry 0 is the list's own heading ("TAKE A READY-MADE LIST").
+        ia.on_setup_ready_selected(move |idx| {
+            if idx > 0 {
+                q.borrow_mut().push(IaAction::Setup(IaControl::Ready(idx as usize - 1)));
+            }
+        });
+    }
+    {
+        let q = queue.clone();
+        ia.on_setup_page_chosen(move |idx| {
+            q.borrow_mut().push(IaAction::Setup(IaControl::Page((idx >= 0).then_some(idx as usize))))
+        });
+    }
+    let plain = |control: IaControl| {
+        let q = queue.clone();
+        move || q.borrow_mut().push(IaAction::Setup(control.clone()))
+    };
+    ia.on_setup_select_all(plain(IaControl::SelectAll));
+    ia.on_setup_add(plain(IaControl::AddMaps));
+    ia.on_setup_remove(plain(IaControl::Remove));
+    ia.on_setup_remove_all(plain(IaControl::RemoveAll));
+    ia.on_setup_back(plain(IaControl::Back));
+    ia.on_setup_launch(plain(IaControl::Launch));
+    {
+        let q = queue.clone();
+        ia.on_setup_move(move |delta| q.borrow_mut().push(IaAction::Setup(IaControl::Move(delta as isize))));
+    }
+    {
+        let q = queue.clone();
+        ia.on_setup_setting_stepped(move |row, delta| q.borrow_mut().push(IaAction::SetupStepped(row, delta)));
+    }
+    {
+        let q = queue.clone();
+        ia.on_setup_setting_moved(move |row, fraction| q.borrow_mut().push(IaAction::SetupMoved(row, fraction)));
+    }
+
+    IaActionQueue { actions: queue, models }
+}
+
+fn menu_items(rows: &[bfe_shell::screens::MenuRow]) -> Vec<MenuRowItem> {
+    rows.iter()
+        .map(|r| MenuRowItem {
+            id: r.id.as_str().into(),
+            label: r.label.as_str().into(),
+            disabled: r.disabled,
+        })
+        .collect()
+}
+
+pub(super) fn sync_ia(
+    root: &GameUi,
+    queue: &IaActionQueue,
+    shell: &mut ShellHost,
+    pictures: &mut AsyncPictureCache,
+    shell_visible: bool,
+) {
+    let models = &queue.models;
+    let menu_theme = match shell.app.settings.menu_theme.as_str() {
+        "bf1" => "bf1",
+        "bf2" => "bf2",
+        _ => "eternal",
+    };
+    let theme = root.global::<Theme>();
+    if theme.get_menu_theme().as_str() != menu_theme {
+        theme.set_menu_theme(menu_theme.into());
+    }
+
+    let ia = root.global::<IaModel>();
+    let backdrop = shell.map_load_text();
+    let loading = backdrop.is_some() || shell.loading_overlay.is_some();
+    let (label, credit) = match (&shell.session_note, shell.loading_mod_credit()) {
+        (_, Some(credit)) if loading => ("A MOD", credit),
+        (Some(note), None) if loading => ("YOUR MODS", note.clone()),
+        _ => ("A MOD", String::new()),
+    };
+    if ia.get_loading_credit().as_str() != credit {
+        ia.set_loading_credit(credit.into());
+    }
+    if ia.get_loading_credit_label().as_str() != label {
+        ia.set_loading_credit_label(label.into());
+    }
+    ia.set_mods_installed(shell.mod_status.0 > 0);
+    ia.set_classic_only(shell.mod_status.1);
+    ia.set_map_loading(backdrop.is_some());
+    if let Some((place, title, tip, word)) = backdrop {
+        ia.set_loading_visible(!shell_visible);
+        if ia.get_loading_planet().as_str() != title { ia.set_loading_planet(title.into()); }
+        if ia.get_loading_tip().as_str() != tip { ia.set_loading_tip(tip.into()); }
+        if ia.get_loading_word().as_str() != word { ia.set_loading_word(word.into()); }
+        let mut pos = ia.get_map_placement();
+        pos.unit_width = place.unit_width;
+        [pos.title_x, pos.title_y] = place.title;
+        [pos.tip_x, pos.tip_y, pos.tip_width, pos.tip_height] = place.tip;
+        [pos.word_left, pos.word_bottom] = place.word;
+        pos.word_opacity = place.word_opacity;
+        ia.set_map_placement(pos);
+    } else if let Some((planet, word)) = &shell.loading_overlay {
+        ia.set_loading_visible(!shell_visible);
+        if ia.get_loading_planet().as_str() != planet {
+            ia.set_loading_planet(planet.as_str().into());
+        }
+        if ia.get_loading_word().as_str() != word {
+            ia.set_loading_word(word.as_str().into());
+        }
+    } else {
+        ia.set_loading_visible(false);
+    }
+
+    if !shell_visible {
+        return;
+    }
+
+    let id = if shell.app.current_screen() == ScreenId::Popup {
+        shell.app.stack.last().copied().unwrap_or(ScreenId::Main)
+    } else {
+        shell.app.current_screen()
+    };
+
+    match id {
+        ScreenId::Singleplayer => {
+            sync_rows(
+                &models.sp_rows,
+                &menu_items(&shell.app.rows_for(ScreenId::Singleplayer)),
+            );
+            let sp_sel = shell.app.selected_row_index(ScreenId::Singleplayer) as i32;
+            if ia.get_sp_selected() != sp_sel {
+                ia.set_sp_selected(sp_sel);
+            }
+        }
+        ScreenId::InstantAction => sync_setup(&ia, models, &shell.app, pictures),
+        _ => {}
+    }
+}
+
+pub(super) fn drain_ia(
+    queue: &IaActionQueue,
+    shell: &mut ShellHost,
+    settings: &mut AppSettingsStore,
+    audio_router: &SharedAudioRouter,
+) -> Option<ShellTransition> {
+    let pending: Vec<IaAction> = queue.actions.borrow_mut().drain(..).collect();
+    if pending.is_empty() {
+        return None;
+    }
+    let mut transition = None;
+    for action in pending {
+        let next = match action {
+            IaAction::SpRowSelected(idx) => {
+                shell.app.set_selected_row_index(ScreenId::Singleplayer, idx);
+                shell.flush_events(settings, audio_router)
+            }
+            IaAction::SpRowActivated(idx) => {
+                shell.app.set_selected_row_index(ScreenId::Singleplayer, idx);
+                shell.handle_key("Enter", settings, audio_router)
+            }
+            IaAction::Back => shell.handle_key("Escape", settings, audio_router),
+            IaAction::ClassicToggled => {
+                shell.toggle_classic_only(settings);
+                shell.flush_events(settings, audio_router)
+            }
+            IaAction::Setup(control) => {
+                shell.app.ia_control(control);
+                shell.flush_events(settings, audio_router)
+            }
+            IaAction::SetupStepped(row, delta) => {
+                if let Some(control) = shown_control(&shell.app, row) {
+                    let value = stepped_value(control, &shown_values(&shell.app), delta);
+                    shell.app.ia_control(IaControl::Setting(control.id.to_string(), value));
+                }
+                shell.flush_events(settings, audio_router)
+            }
+            IaAction::SetupMoved(row, fraction) => {
+                if let Some((control, value)) = shown_control(&shell.app, row).and_then(|c| moved_value(c, fraction).map(|v| (c, v))) {
+                    shell.app.ia_control(IaControl::Setting(control.id.to_string(), value));
+                }
+                shell.flush_events(settings, audio_router)
+            }
+        };
+        if next.is_some() {
+            transition = next;
+        }
+    }
+    transition
+}
+
+/// The Instant Action screen as the shared picker shows it: the games the player
+/// has prepared, every map of the chosen one with every mode and era it offers,
+/// the playlist of both games, and the settings page chosen (no Host page).
+fn sync_setup(ia: &IaModel, models: &IaModels, app: &ShellApp, pictures: &mut AsyncPictureCache) {
+    let setup = &app.ia_setup;
+    let picker = &setup.picker;
+    let games = app.ia_game_picker_options();
+    let labels: Vec<SharedString> = games.iter().map(|(_, label)| SharedString::from(*label)).collect();
+    sync_rows(&models.games, &labels);
+    ia.set_setup_game_index(games.iter().position(|(family, _)| *family == picker.family).unwrap_or(0) as i32);
+
+    let maps = app.ia_maps();
+    let rows: Vec<Vec<String>> = maps
+        .iter()
+        .map(|m| if m.any_playable() { vec![m.name.clone()] } else { vec![m.name.clone(), "NOT YET".to_string()] })
+        .collect();
+    // A mod's maps follow the game's own, together, each with a MOD badge (its mod is named below).
+    let badges: Vec<String> = maps.iter().map(|m| mod_badge(app, m.family, &m.id)).collect();
+    if badges.iter().all(String::is_empty) {
+        sync_cells(&models.maps, &models.maps_shown, rows);
+    } else {
+        sync_badged(&models.maps, &models.maps_shown, rows, &badges);
+    }
+    ia.set_setup_map_index(picker.map.min(maps.len().saturating_sub(1)) as i32);
+    ia.set_setup_all_maps(picker.all);
+    let modes: Vec<PickTick> = picker
+        .modes(&maps)
+        .iter()
+        .map(|m| PickTick { label: m.label.clone().into(), ticked: picker.mode_ticked(&maps, &m.code), playable: !m.playable.is_empty() })
+        .collect();
+    sync_rows(&models.modes, &modes);
+    let eras: Vec<PickTick> = picker
+        .eras(&maps)
+        .into_iter()
+        .map(|(code, label, playable)| PickTick { ticked: picker.era_ticked(&maps, &code), label: label.into(), playable })
+        .collect();
+    sync_rows(&models.eras, &eras);
+    let (title, line) = if maps.is_empty() {
+        (host::game_name(picker.family).to_string(), host::catalog_note(picker.family).to_string())
+    } else {
+        picker::description(picker, &maps)
+    };
+    // A mod's map says whose it is.
+    let line = match maps.get(picker.map).and_then(|m| app.data.maps.iter().find(|s| s.family == m.family && s.id == m.id)) {
+        Some(shown) if shown.mod_name.is_some() => {
+            let by = super::mods_manager::byline(&shown.mod_authors);
+            let credit = format!(
+                "From the mod {}{}.",
+                shown.mod_name.as_deref().unwrap_or(""),
+                if by.is_empty() { String::new() } else { format!(", {by}") }
+            );
+            if line.trim().is_empty() { credit } else { format!("{line} {credit}") }
+        }
+        _ => line,
+    };
+    ia.set_setup_desc_title(title.into());
+    ia.set_setup_desc_line(line.into());
+    let picture = picker::picture(picker, &maps);
+    let mut shown = models.picture.borrow_mut();
+    match picture {
+        None => {
+            if shown.is_some() {
+                ia.set_setup_has_picture(false);
+                ia.set_setup_picture(Default::default());
+                *shown = None;
+            }
+        }
+        Some(path) => {
+            let already_ready = shown
+                .as_ref()
+                .is_some_and(|(cur, ready)| *ready && *cur == path);
+            if !already_ready {
+                match pictures.get_file(&path) {
+                    PictureLookup::Ready(image) => {
+                        ia.set_setup_has_picture(image.is_some());
+                        ia.set_setup_picture(image.unwrap_or_default());
+                        *shown = Some((path, true));
+                    }
+                    PictureLookup::Pending => {
+                        if shown.as_ref().map(|(cur, _)| cur.as_str()) != Some(path.as_str()) {
+                            ia.set_setup_has_picture(false);
+                            ia.set_setup_picture(Default::default());
+                            *shown = Some((path, false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(shown);
+
+    sync_cells(&models.playlist, &models.playlist_shown, playlist_cells(&app.data, &app.ia_entries));
+    ia.set_setup_playlist_index(picker.entry as i32);
+    let note = setup.error.clone().unwrap_or_else(|| host::playlist_summary(&app.ia_entries));
+    ia.set_setup_playlist_note(note.into());
+    let mut ready: Vec<SharedString> = vec!["TAKE A READY-MADE LIST".into()];
+    ready.extend(host::ReadyMade::ALL.iter().map(|r| SharedString::from(r.label())));
+    sync_rows(&models.ready, &ready);
+    ia.set_setup_ready_index(0);
+
+    let pages = ShellApp::ia_pages();
+    let labels: Vec<SharedString> = pages.iter().map(|p| SharedString::from(p.label())).collect();
+    sync_rows(&models.pages, &labels);
+    ia.set_setup_page_index(setup.page.and_then(|page| pages.iter().position(|p| *p == page)).map_or(-1, |i| i as i32));
+    if let Some(page) = setup.page {
+        let values = shown_values(app);
+        let settings: Vec<SettingRow> = match_pages::controls(page)
+            .map(|c| setting_row(c, &values))
+            .collect();
+        sync_rows(&models.settings, &settings);
+    }
+}
+
+/// The badge of a mod's map in the list (its mod and authors are in the description below): "MOD";
+/// nothing for the game's own maps.
+fn mod_badge(app: &ShellApp, family: bfe_family::GameFamily, id: &str) -> String {
+    let is_mod = app.data.maps.iter().any(|m| m.family == family && m.id == id && m.mod_id.is_some());
+    if is_mod { "MOD".to_string() } else { String::new() }
+}
+
+/// `sync_cells` with a badge per row (the badge is kept with the cells it was shown with).
+fn sync_badged(model: &VecModel<ListEntry>, shown: &RefCell<Vec<Vec<String>>>, rows: Vec<Vec<String>>, badges: &[String]) {
+    use slint::Model;
+    let mut shown = shown.borrow_mut();
+    for (row, (cells, badge)) in rows.iter().zip(badges).enumerate() {
+        let mut key = cells.clone();
+        key.push(format!("\u{1}{badge}"));
+        if shown.get(row) == Some(&key) {
+            continue;
+        }
+        let entry = ListEntry {
+            cells: slint::ModelRc::new(VecModel::from(cells.iter().map(|c| SharedString::from(c.as_str())).collect::<Vec<_>>())),
+            badge: badge.as_str().into(),
+            disabled: false,
+        };
+        if row < model.row_count() {
+            model.set_row_data(row, entry);
+        } else {
+            model.push(entry);
+        }
+        if row < shown.len() {
+            shown[row] = key;
+        } else {
+            shown.push(key);
+        }
+    }
+    for row in (rows.len()..model.row_count()).rev() {
+        model.remove(row);
+    }
+    shown.truncate(rows.len());
+}
+
+/// The settings values as the page shows them (Map Playlist follows the playlist's order).
+fn shown_values(app: &ShellApp) -> match_pages::Values {
+    let mut values = app.ia_setup.settings.clone();
+    values.insert("mapOrder".to_string(), app.ia_setting("mapOrder"));
+    values
+}
+
+/// The control on row `row` of the settings page shown.
+fn shown_control(app: &ShellApp, row: i32) -> Option<&'static match_pages::Control> {
+    app.ia_setup.page.and_then(|page| match_pages::controls(page).nth(row.max(0) as usize))
+}

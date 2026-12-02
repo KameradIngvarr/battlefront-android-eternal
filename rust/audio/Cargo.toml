@@ -1,0 +1,15 @@
+[package]
+name = "audio"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+# The voice engine's per-block math (src/voices.rs), in Rust rather than
+# through the host's Math: a call out of the module costs several times
+# more on the audio thread.
+v8math = { path = "../v8math" }

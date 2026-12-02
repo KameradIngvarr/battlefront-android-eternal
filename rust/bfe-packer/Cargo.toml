@@ -1,0 +1,40 @@
+[package]
+name = "bfe-packer"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+description = "Standalone portable .bfepack content builder for Windows, Linux, and Android"
+
+[lib]
+name = "bfe_packer"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "bfe-packer"
+path = "src/main.rs"
+
+[features]
+default = []
+embed-python = []
+
+[dependencies]
+bfe-family = { path = "../bfe-family" }
+bfe-script = { path = "../bfe-script" }
+content = { path = "../content" }
+crc32fast = "1"
+flate2 = "1"
+image-webp = "=0.2.4"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+bfe-desktop = { path = "../bfe-desktop" }
+tempfile = "3"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+jni = "0.21"
+log = "0.4"

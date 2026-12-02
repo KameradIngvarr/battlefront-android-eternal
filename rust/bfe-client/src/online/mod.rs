@@ -1,0 +1,103 @@
+//! Direct online battle host. The server supplies snapshots and accepts input;
+//! this owner runs no authoritative simulation and never creates a world.
+pub mod blades;
+pub mod client;
+pub mod chat;
+pub mod clock;
+pub mod feedback;
+pub mod flags;
+pub mod index;
+pub mod info;
+pub mod input;
+pub mod lobby;
+pub mod lobby_client;
+pub mod match2005;
+pub mod mission;
+pub mod receiver;
+pub mod recording;
+pub mod stream_player;
+pub mod selection;
+pub mod sitout;
+pub mod replay;
+pub mod replicas;
+pub mod space_receiver;
+pub mod unit_light;
+
+pub mod checkpoint;
+
+pub mod hulls;
+
+pub mod props;
+pub mod publications;
+
+pub mod hud;
+mod hud_feed;
+mod hud_target;
+
+pub mod models;
+
+pub mod items;
+
+pub mod sound;
+pub mod sound_data;
+pub mod sound_data_swbf2;
+pub mod sound_output;
+pub mod enhanced_audio;
+
+pub mod combat;
+mod debris;
+pub mod destruction;
+mod effects;
+pub mod jetpacks;
+pub mod fountains;
+pub mod hull_effects;
+pub mod lightning;
+pub mod map_effects;
+pub(crate) mod shields;
+pub(crate) mod holograms;
+mod lights;
+pub mod particles;
+
+pub mod steam;
+pub mod trails;
+pub mod turrets;
+pub mod weather;
+
+pub mod cameras;
+
+pub mod hull_replay;
+
+mod events;
+
+pub mod first_person;
+pub mod first_person2;
+
+pub(crate) mod water;
+
+mod collision;
+
+mod stream_assets;
+
+mod seat_view;
+
+pub mod roster;
+
+pub mod rotation;
+
+mod sound_events;
+
+mod own_view;
+mod radar;
+
+pub mod shot_aim;
+
+pub mod buildings;
+
+pub mod animated_props;
+
+mod space_doors;
+pub(crate) mod ground_doors;
+#[cfg(test)]
+mod swbf2_guns_census;
+#[cfg(test)]
+mod swbf2_ordnance_census;

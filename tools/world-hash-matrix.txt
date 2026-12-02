@@ -1,0 +1,83 @@
+# The standing set of battles: one battle a line, "LABEL options". The
+# world's admission test (rust/sim/tests/admit_fleet.rs) loads each with
+# prepared content when BFE_CONTENT_DIR is set.
+#
+# The 31 battles the collision and movement kernels were proven on: every
+# side of the four maps the performance work measures, eleven maps in all,
+# and what a client adds (acknowledged snapshots, shots judged in the past,
+# a snapshot every third tick), 24 of 2,400 ticks and 7 longer ones.
+nab2-rep-1 --map nab2 --side rep --seed 1 --ticks 2400
+nab2-cis-2 --map nab2 --side cis --seed 2 --ticks 2400
+nab2-imp-3 --map nab2 --side imp --seed 3 --ticks 2400
+tat1-rep-1 --map tat1 --side rep --seed 1 --ticks 2400
+tat1-all-2 --map tat1 --side all --seed 2 --ticks 2400
+tat1-imp-3 --map tat1 --side imp --seed 3 --ticks 2400
+hot1-imp-1 --map hot1 --side imp --seed 1 --ticks 2400
+hot1-all-4 --map hot1 --side all --seed 4 --ticks 2400
+kas2-rep-1 --map kas2 --side rep --seed 1 --ticks 2400
+bes2-cis-1 --map bes2 --side cis --seed 1 --ticks 2400
+geo1-rep-2 --map geo1 --side rep --seed 2 --ticks 2400
+end1-all-1 --map end1 --side all --seed 1 --ticks 2400
+yav1-imp-2 --map yav1 --side imp --seed 2 --ticks 2400
+rhn1-rep-1 --map rhn1 --side rep --seed 1 --ticks 2400
+nab1-cis-1 --map nab1 --side cis --seed 1 --ticks 2400
+nab2-rep-1-ack --map nab2 --side rep --seed 1 --ticks 2400 --ack
+nab2-rep-1-int3 --map nab2 --side rep --seed 1 --ticks 2400 --interval 3
+nab2-rep-1-view --map nab2 --side rep --seed 1 --ticks 2400 --view 2.5
+tat1-rep-1-ackview --map tat1 --side rep --seed 1 --ticks 2400 --ack --view 2.5
+tat1-all-2-int3 --map tat1 --side all --seed 2 --ticks 2400 --interval 3
+hot1-imp-1-viewack --map hot1 --side imp --seed 1 --ticks 2400 --view 1.5 --ack
+bes1-rep-1 --map bes1 --side rep --seed 1 --ticks 2400
+bes1-cis-2 --map bes1 --side cis --seed 2 --ticks 2400
+bes1-rep-3-ackview --map bes1 --side rep --seed 3 --ticks 2400 --ack --view 2.5
+L-nab2-rep-1 --map nab2 --side rep --seed 1 --ticks 6000
+L-tat1-rep-1 --map tat1 --side rep --seed 1 --ticks 6000
+L-bes1-rep-1 --map bes1 --side rep --seed 1 --ticks 6000
+L-hot1-imp-1 --map hot1 --side imp --seed 1 --ticks 6000
+L-tat1-all-2-ackview --map tat1 --side all --seed 2 --ticks 9000 --ack --view 2.5
+L-bes1-cis-2-int3 --map bes1 --side cis --seed 2 --ticks 6000 --interval 3
+L-geo1-cis-1 --map geo1 --side cis --seed 1 --ticks 6000
+#
+# Added for the simulation's port to Rust, most with the player's shots
+# judged in the past (--view), which the seeded spread of a network player's
+# weapons and seats reaches: the Enhanced AI (E), a droideka as the player
+# (D), walkers over a long battle (W: Hoth's AT-ATs and the snowspeeders'
+# tow runs; Kashyyyk Docks' Separatists), one battle twice in one process
+# (T: what a module keeps between battles), every map not above once (R),
+# the kernels in the battle's own options (K), and the player manning a
+# turret, then a hull's armed seat (M).
+E-nab2-rep-1 --map nab2 --side rep --seed 1 --ticks 2400 --ai enhanced
+E-tat1-all-2-view --map tat1 --side all --seed 2 --ticks 2400 --ai enhanced --view 2.5
+D-nab2-cis-1-view --map nab2 --side cis --seed 1 --ticks 2400 --unit cis_inf_droideka --view 2.5
+D-geo1-cis-2-ackview --map geo1 --side cis --seed 2 --ticks 2400 --unit cis_inf_droideka --view 2.5 --ack
+W-hot1-all-1-view --map hot1 --side all --seed 1 --ticks 6000 --view 2.5
+W-kas2-cis-2-view --map kas2 --side cis --seed 2 --ticks 2400 --view 2.5
+T-nab2-rep-1-twice --map nab2 --side rep --seed 1 --ticks 1200 --twice --view 2.5
+R-kam1-rep-1-view --map kam1 --side rep --seed 1 --ticks 2400 --view 2.5
+R-kas1-rep-1-view --map kas1 --side rep --seed 1 --ticks 2400 --view 2.5
+R-rhn2-imp-1-view --map rhn2 --side imp --seed 1 --ticks 2400 --view 2.5
+R-tat2-all-1-view --map tat2 --side all --seed 1 --ticks 2400 --view 2.5
+R-tat3-imp-1-view --map tat3 --side imp --seed 1 --ticks 2400 --view 2.5
+R-yav2-all-1-view --map yav2 --side all --seed 1 --ticks 2400 --view 2.5
+K-tat1-rep-1-mvwasm --map tat1 --side rep --seed 1 --ticks 2400
+K-bes1-rep-1-mvwasm-view --map bes1 --side rep --seed 1 --ticks 2400 --view 2.5
+M-nab2-rep-1-mount --map nab2 --side rep --seed 1 --ticks 2400 --view 2.5 --mount 300
+M-hot1-all-1-mount --map hot1 --side all --seed 1 --ticks 2400 --view 2.5 --mount 300
+M-bes1-rep-1-mount --map bes1 --side rep --seed 1 --ticks 2400 --view 2.5 --mount 300
+M-tat1-rep-1-mount --map tat1 --side rep --seed 1 --ticks 2400 --view 2.5 --ack --mount 300
+M-kas2-cis-2-mount --map kas2 --side cis --seed 2 --ticks 2400 --view 2.5 --mount 600
+#
+# Instant Action heroes (Darth Vader has more health than a record holds).
+H-tat2-imp-1 --map tat2 --side imp --seed 1 --ticks 2400 --heroes
+H-rhn1-imp-2 --map rhn1 --side imp --seed 2 --ticks 2400 --heroes --view 2.5
+H-nab2-rep-3 --map nab2 --side rep --seed 3 --ticks 2400 --heroes --ai enhanced
+H-hot1-all-1 --map hot1 --side all --seed 1 --ticks 2400 --heroes
+# Mounted Hoth crews can move between hidden turrets and enclosed hulls.
+# Keep their published presentation state exact through death and respawn,
+# and retain long battles that reach cable transitions while shots fire.
+M-hot1-imp-203-mount --map hot1 --side imp --seed 203 --ticks 3000 --view 2.5 --mount 500
+M-hot1-all-217-mount --map hot1 --side all --seed 217 --ticks 3000 --view 2.5 --mount 400
+M-hot1-imp-227-mount --map hot1 --side imp --seed 227 --ticks 3600 --view 1.5 --mount 600 --ack
+M-hot1-all-239-mount --map hot1 --side all --seed 239 --ticks 3600 --view 2.5 --mount 300 --interval 3
+M-hot1-imp-251-mount --map hot1 --side imp --seed 251 --ticks 6000 --view 2.5 --mount 500
+M-hot1-all-263-mount --map hot1 --side all --seed 263 --ticks 6000 --view 2.5 --mount 300 --ack

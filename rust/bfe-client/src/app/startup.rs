@@ -1,0 +1,1379 @@
+//! Startup update check, content resolution, and background `PrepareSession` host.
+
+use crate::app::settings::{current_arch_str, current_platform_str, AppSettingsStore};
+use bfe_desktop::{
+    paths::likely_content_dirs,
+    prepare::{
+        resolve_startup_content, toolchain_paths, PrepareSession, PrepareSnapshot,
+        PrepareSpawnOptions, StartupMode, ToolchainOptions,
+    },
+    update::{
+        feed::{join_url, normalize_channel, verify_envelope, ChannelPayload},
+        handoff::boot_handoff_or_continue,
+        keys::{default_keys, FEED},
+        state::platform_key,
+        version::is_newer,
+    },
+};
+use bfe_render::interface::{Font, Glyph};
+use bfe_shell::render::ShellFonts;
+use std::{
+    collections::{BTreeMap, HashMap},
+    env,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Result of the non-blocking / bounded startup update check.
+///
+/// Returned by [`run_bounded_update_check`] before the OS window opens so that
+/// offline or firewalled environments proceed straight into the game without stalling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckOutcome {
+    /// No update needed or check disabled (`--skip-update-check` or `auto_check_updates == false`).
+    UpToDate,
+    /// A newer Ed25519-signed release is available on the release feed.
+    UpdateAvailable {
+        /// Semantic version of the available release.
+        version: String,
+        /// Update delivery kind (`"installer"` or `"payload"`).
+        kind: String,
+    },
+    /// Feed was unreachable or offline; proceeding directly to the game.
+    OfflineSkipped(String),
+}
+
+/// Hands off to any newer installed version under `<root>/versions` and schedules
+/// a bounded update check against the published channel (`<= 1.5s` timeout) so
+/// offline hosts proceed to the game well within 5 seconds.
+pub fn run_bounded_update_check(
+    store: &AppSettingsStore,
+    skip_network: bool,
+) -> UpdateCheckOutcome {
+    // Hand off to any newer installed version under `<root>/versions` before opening the window.
+    boot_handoff_or_continue();
+
+    // Honor `--skip-update-check` and the persisted `auto_check_updates` user preference.
+    if skip_network || !store.desktop.auto_check_updates {
+        return UpdateCheckOutcome::UpToDate;
+    }
+
+    // The background checks and downloads are the updater service's (app/updates.rs), started
+    // by the caller once the window exists; here only the channel is read for the log line.
+
+    let env_map: BTreeMap<String, String> = env::vars().collect();
+    let channel = normalize_channel(Some(&store.desktop.update_channel)).to_string();
+    if let Some(feed_file) = env_map.get("BFE_UPDATE_FEED_FILE").map(PathBuf::from) {
+        return check_local_feed_file(&feed_file, &channel);
+    }
+
+    // Resolve the canonical channel feed URL (`BFE_UPDATE_FEED`, `BFE_UPDATE_FEED_URL`, or built-in `FEED`).
+    let base_url = env_map
+        .get("BFE_UPDATE_FEED")
+        .or_else(|| env_map.get("BFE_UPDATE_FEED_URL"))
+        .cloned()
+        .unwrap_or_else(|| FEED.to_string());
+    let Ok(feed_url) = join_url(&base_url, &format!("updates/{channel}.json")) else {
+        return UpdateCheckOutcome::OfflineSkipped("invalid update feed URL".to_string());
+    };
+
+    // Perform feed verification on a detached worker thread with a strict 1500 ms recv timeout.
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = fetch_and_check_feed(&feed_url, &channel);
+        let _ = tx.send(res);
+    });
+
+    match rx.recv_timeout(Duration::from_millis(1500)) {
+        Ok(outcome) => outcome,
+        Err(_) => UpdateCheckOutcome::OfflineSkipped("update check timed out".to_string()),
+    }
+}
+
+fn has_prepared_sound(dir: &Path, swbf2: bool, enhanced: bool) -> bool {
+    enhanced && dir.join("audio/enhanced").is_dir()
+        || !swbf2 && (dir.join("audio/index.json").is_file()
+            || dir.join(".prepare.json").is_file() && dir.join("audio").is_dir())
+}
+
+/// The menu owns this optional preparation session. Dropping it also stops its encoders.
+pub(super) fn prepared_sound_session(dir: &Path, store: &AppSettingsStore) -> Option<PrepareSession> {
+    let swbf2 = dir.join(".prepare-swbf2.json").is_file();
+    let enhanced = store.desktop.enhanced_sound != Some(false);
+    if !has_prepared_sound(dir, swbf2, enhanced) {
+        return None;
+    }
+    let resources = super::settings::application_resources();
+    let platform = current_platform_str().to_string();
+    let tools = toolchain_paths(&ToolchainOptions {
+        packaged: resources.is_some(), resources_path: resources,
+        project_root: store.paths.project_root.clone(), platform: platform.clone(), arch: current_arch_str().to_string(),
+    });
+    let mut env: BTreeMap<_, _> = env::vars().collect();
+    env.insert("BFE_FAMILY".into(), if swbf2 { "swbf2" } else { "swbf1" }.into());
+    let options = PrepareSpawnOptions {
+        toolchain: tools, game_dir: store.desktop.game_dir.as_ref().map(PathBuf::from).unwrap_or_default(),
+        content_dir: dir.to_owned(), env, platform, include_add_ons: true, enhanced_sound: enhanced, plan_only: false,
+        family: if swbf2 { bfe_family::GameFamily::Swbf2 } else { bfe_family::GameFamily::Swbf1 },
+    };
+    let log = store.paths.prepare_log_file.with_file_name("sound-maintenance.log");
+    PrepareSession::start_sound_maintenance(options, log).map_err(|error| {
+        eprintln!("Sound maintenance deferred: {error}");
+    }).ok()
+}
+
+/// Decides whether a verified release feed payload offers an update for `current_version`
+/// on `platform`. A release whose build for `platform` has not been published yet (for
+/// example, a signed macOS build that follows Windows and Linux) counts as up to date.
+fn evaluate_feed_payload(
+    payload: &ChannelPayload,
+    current_version: &str,
+    platform: Option<&str>,
+) -> UpdateCheckOutcome {
+    if !is_newer(&payload.release.version, current_version) {
+        return UpdateCheckOutcome::UpToDate;
+    }
+    let Some(plat) = platform else {
+        return UpdateCheckOutcome::UpToDate;
+    };
+    if !payload.release.platforms.contains_key(plat) {
+        return UpdateCheckOutcome::UpToDate;
+    }
+    UpdateCheckOutcome::UpdateAvailable {
+        version: payload.release.version.clone(),
+        kind: "release".to_string(),
+    }
+}
+
+/// Reads, parses, and verifies a local Ed25519-signed release feed JSON file (`path`)
+/// and selects any newer update target for the running version and platform.
+fn check_local_feed_file(path: &Path, _channel: &str) -> UpdateCheckOutcome {
+    // Read the JSON text from disk; treat missing files as offline/skipped.
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return UpdateCheckOutcome::OfflineSkipped("missing feed file".to_string());
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return UpdateCheckOutcome::OfflineSkipped("malformed feed JSON".to_string());
+    };
+    // Verify the Ed25519 envelope signature against `default_keys()` and compare versions.
+    let Ok(payload) = verify_envelope(&val, &default_keys()) else {
+        return UpdateCheckOutcome::OfflineSkipped(
+            "feed signature verification failed".to_string(),
+        );
+    };
+    let plat = platform_key(env::consts::OS, env::consts::ARCH);
+    evaluate_feed_payload(&payload, &release_mark(), plat)
+}
+
+/// Fetches and verifies `feed_url` when pointed at a local `file://` URI, or skips
+/// immediately when offline.
+fn fetch_and_check_feed(feed_url: &str, channel: &str) -> UpdateCheckOutcome {
+    // Only local `file://` endpoints are inspected synchronously here; remote
+    // HTTP/HTTPS channels are handled by `schedule_background_check()`.
+    if let Some(local_path) = feed_url.strip_prefix("file://") {
+        return check_local_feed_file(Path::new(local_path), channel);
+    }
+    UpdateCheckOutcome::OfflineSkipped("offline or no local feed configured".to_string())
+}
+
+/// Checks for the common manifest required to load prepared 2004 content.
+pub fn is_usable_content_dir(dir: &Path) -> bool {
+    // Prepared 2004 content always contains a regular `common/common.json` file
+    // and never carries a `swbf2` family marker.
+    !bfe_content::layout::is_swbf2_marked_dir(dir)
+        && dir.join("common").join("common.json").is_file()
+}
+
+/// High-level state of startup content resolution and background preparation.
+///
+/// Driven each frame by `AppState::StartupLoader` in `app/mod.rs` until `Ready(PathBuf)`
+/// is reached and `ShellHost::load_prepared_content` transitions into `AppState::Shell`.
+#[allow(clippy::large_enum_variant)]
+pub enum StartupContentState {
+    /// Discovery runs before any content exists, while the window paints.
+    /// The search only changes desktop settings; it hands back those, never the whole store, so a choice made
+    /// while it ran (the first run's measured graphics preset) is not undone.
+    Searching(mpsc::Receiver<(Box<StartupContentState>, bfe_desktop::settings::DesktopSettings)>),
+    /// Prepared content is ready at the given directory path.
+    Ready(PathBuf),
+    /// `PrepareSession` is actively building prepared content on a background worker thread.
+    Preparing {
+        /// Active background preparation session handle (`bfe-desktop`).
+        session: PrepareSession,
+        /// Most recent progress snapshot received from `session.events`.
+        latest: PrepareSnapshot,
+        /// Destination directory where prepared assets are being written.
+        target_dir: PathBuf,
+        /// Wall-clock timestamp when preparation started.
+        started_at: Instant,
+        /// The games this run prepares: the one running, the ones done and the ones after it.
+        queue: super::first_run::PrepQueue,
+        /// The record that the Enhanced sound stage runs, which only a run the system ends leaves.
+        sound: super::sound_stage::Mark,
+    },
+    /// A checked content export is staged without blocking the window.
+    /// An import or export running on a worker thread (`transfer`).
+    Transfer(Box<super::first_run::TransferWork>),
+    /// Interactive first-run discovery, confirmation, validation or failure.
+    FirstRun(Box<super::first_run::Setup>),
+    /// A new release updates the prepared sound files once, as a named step before the menu.
+    UpdatingSound {
+        session: PrepareSession,
+        latest: PrepareSnapshot,
+        content: PathBuf,
+        started_at: Instant,
+    },
+}
+
+/// The window exists and draws: says so to a version that started this one (`BFE_LAUNCH_TOKEN`,
+/// the hand-off and the restart into an update wait for it) and schedules the 10-second update
+/// settlement. Once per run; every frame of the start-up screens calls it.
+pub fn window_up() {
+    static LAUNCH_LIFECYCLE: std::sync::Once = std::sync::Once::new();
+    LAUNCH_LIFECYCLE.call_once(|| {
+        bfe_desktop::launch::ready();
+        bfe_desktop::launch::schedule_settle();
+    });
+}
+
+/// Where the release that last updated a content folder's sound files is recorded, in the user
+/// folder: `{"content": <folder>, "release": <version>}`.
+const SOUND_MARK_FILE: &str = "sound-maintenance.json";
+
+/// The release this program is: the packaged release's version, else the crate's.
+fn release_mark() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .and_then(|dir| bfe_desktop::launch::read_release_info(&dir).version)
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// Whether this release has not yet updated the sound files of `content` (prepared content only).
+pub fn sound_update_due(content: &Path, store: &AppSettingsStore) -> bool {
+    let mark: Option<serde_json::Value> = std::fs::read_to_string(store.paths.user_data.join(SOUND_MARK_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+    !mark.is_some_and(|mark| {
+        mark["release"].as_str() == Some(release_mark().as_str())
+            && mark["content"].as_str() == Some(content.to_string_lossy().as_ref())
+    })
+}
+
+/// Records that this release updated the sound files of `content` (or prepared them itself).
+pub fn record_sound_update(content: &Path, store: &AppSettingsStore) {
+    let body = serde_json::json!({"content": content.to_string_lossy(), "release": release_mark()});
+    let _ = bfe_storage::write_text_record(
+        &store.paths.user_data.join(SOUND_MARK_FILE),
+        body.to_string().as_bytes(),
+        |text| serde_json::from_str::<serde_json::Value>(text).is_ok(),
+    );
+}
+
+impl StartupContentState {
+    pub fn begin(cli_content_dir: Option<&Path>, store: &AppSettingsStore) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let cli = cli_content_dir.map(Path::to_path_buf);
+        let mut snapshot = store.clone();
+        thread::spawn(move || {
+            // This computer's speed, measured here so the drawing thread never waits for it.
+            super::pace::computer();
+            let state = Self::resolve(cli.as_deref(), &mut snapshot);
+            let _ = tx.send((Box::new(state), snapshot.desktop));
+        });
+        Self::Searching(rx)
+    }
+
+    /// Resolves startup content from CLI override, environment, `DesktopSettings`,
+    /// or `bfe_desktop::prepare::resolve_startup_content`.
+    pub fn resolve(cli_content_dir: Option<&Path>, store: &mut AppSettingsStore) -> Self {
+        // 1. Honor an explicit `--content-dir` / positional CLI path if it is already usable.
+        if let Some(explicit) = cli_content_dir {
+            if is_usable_content_dir(explicit) {
+                // A folder already saved (under either key) is not a change: nothing is written.
+                let saved = store.desktop.chosen_content_dir.as_deref().or(store.desktop.content_dir.as_deref());
+                if saved.map(Path::new) != Some(explicit) {
+                    store.desktop.chosen_content_dir = Some(explicit.to_string_lossy().into_owned());
+                    let _ = store.save_desktop();
+                }
+                return Self::Ready(explicit.to_path_buf());
+            }
+        }
+
+        // 2. Collect candidate content directories from `DesktopPaths` and development worktrees.
+        let env_map: BTreeMap<String, String> = env::vars().collect();
+        let home = env_map
+            .get("HOME")
+            .or_else(|| env_map.get("USERPROFILE"))
+            .map(PathBuf::from);
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let exe_path = env::current_exe().unwrap_or_else(|_| cwd.join("bfe-client"));
+        let found_dir = store.desktop.found_content_dir.as_ref().map(PathBuf::from);
+        let home_ref = home.as_deref().unwrap_or(cwd.as_path());
+        let likely = likely_content_dirs(
+            found_dir.as_deref(),
+            false,
+            &store.paths.project_root,
+            &exe_path,
+            None,
+            home_ref,
+        );
+
+        // Locate `tools/content-version.json` if present so `resolve_startup_content` can verify stamps.
+        let tools_dir = store.paths.project_root.join("tools");
+        let tools_opt = tools_dir
+            .join("content-version.json")
+            .is_file()
+            .then_some(tools_dir.as_path());
+
+        // Clean up any leftover sibling staging folders from an interrupted re-preparation.
+        bfe_desktop::reprepare::cleanup_stale_staging(&store.paths.managed_content_dir);
+        if let Some(dir) = store
+            .desktop
+            .chosen_content_dir
+            .as_deref()
+            .or(store.desktop.content_dir.as_deref())
+            .map(Path::new)
+        {
+            bfe_desktop::reprepare::cleanup_stale_staging(dir);
+        }
+
+        // A saved library takes priority over other copies found on this computer.
+        // The 2004 discovery below cannot recognize a library holding only the 2005 game.
+        let saved = store.desktop.chosen_content_dir.as_deref()
+            .or(store.desktop.content_dir.as_deref())
+            .map(Path::new);
+        if let Some(dir) = saved {
+            if !is_usable_content_dir(dir) && super::games::prepared_games(dir, tools_opt).swbf2 {
+                if let Ok(changed) = bfe_desktop::reprepare::normalize_swbf2_library_in_place(dir) {
+                    if changed > 0 {
+                        eprintln!("game content: normalized {changed} legacy 2005 file(s) in place");
+                    }
+                }
+                return Self::Ready(dir.to_path_buf());
+            }
+        }
+
+        // 3. Query `bfe_desktop::prepare::resolve_startup_content` to pick prepared content or raw install.
+        match resolve_startup_content(
+            &store.desktop_store,
+            &likely,
+            home.as_deref(),
+            current_platform_str(),
+            &env_map,
+            tools_opt,
+        ) {
+            Ok(res) => {
+                // The 2005 game, looked for beside the released 2004 search where this build
+                // plays it. Its tree sits in the content folder the menu opens.
+                let root = res.content.as_ref().map(|content| content.dir.as_path()).unwrap_or_else(|| {
+                    // A library with only Battlefront II has no 2004 content record.
+                    store.desktop.chosen_content_dir.as_deref().into_iter()
+                        .chain(store.desktop.content_dir.as_deref())
+                        .map(Path::new)
+                        .chain([store.paths.content_root.as_path()])
+                        .find(|path| bfe_content::layout::family_dir(path, bfe_family::GameFamily::Swbf2).is_dir())
+                        .unwrap_or(&store.paths.managed_content_dir)
+                }).to_path_buf();
+                let swbf2 = super::games::find_swbf2(
+                    &root,
+                    store.desktop.game_dir_for(bfe_family::GameFamily::Swbf2),
+                    home.as_deref(),
+                    current_platform_str(),
+                    &env_map,
+                    tools_opt,
+                );
+                // A preparation that was started and did not finish, or content an update made
+                // out of date for the copy it came from, continues without a question.
+                let resume = store.desktop.preparing_content_dir.is_some()
+                    || res.mode == StartupMode::Prepare
+                    || swbf2.resumable;
+                // The next start searches the folder found here first: saved only when it changes.
+                if let Some(content) = res.content {
+                    let found = content.dir.to_string_lossy().into_owned();
+                    if store.desktop.found_content_dir.as_deref() != Some(found.as_str()) {
+                        store.desktop.found_content_dir = Some(found);
+                        let _ = store.save_desktop();
+                    }
+                    // A 2005 preparation stopped before it finished continues by itself, as a 2004
+                    // one does: its copy is checked and prepared without a question, then the
+                    // menu opens with both games.
+                    if swbf2.continues() {
+                        let mut setup = super::first_run::Setup::confirm_games(Vec::new(), swbf2.installs, store);
+                        setup.resume = true;
+                        setup.only = Some(bfe_family::GameFamily::Swbf2);
+                        setup.back = Some(content.dir);
+                        return Self::FirstRun(Box::new(setup));
+                    }
+                    if swbf2.prepared {
+                        if let Ok(changed) =
+                            bfe_desktop::reprepare::normalize_swbf2_library_in_place(&content.dir)
+                        {
+                            if changed > 0 {
+                                eprintln!(
+                                    "game content: normalized {changed} legacy 2005 file(s) in place"
+                                );
+                            }
+                        }
+                    }
+                    return Self::Ready(content.dir);
+                }
+                // One game ready is enough for the menu: the other is added from there.
+                if swbf2.prepared {
+                    if let Ok(changed) =
+                        bfe_desktop::reprepare::normalize_swbf2_library_in_place(&root)
+                    {
+                        if changed > 0 {
+                            eprintln!(
+                                "game content: normalized {changed} legacy 2005 file(s) in place"
+                            );
+                        }
+                    }
+                    return Self::Ready(root);
+                }
+                if let Some(install) = res.install {
+                    // A newly detected copy is checked and shown first. Reading
+                    // its archives is allowed only after the player's PREPARE.
+                    let copies = if res.installs.is_empty() {
+                        vec![install]
+                    } else {
+                        res.installs
+                    };
+                    let mut setup = super::first_run::Setup::confirm_games(copies, swbf2.installs, store);
+                    setup.resume = resume;
+                    return Self::FirstRun(Box::new(setup));
+                }
+                if !swbf2.installs.is_empty() {
+                    let mut setup = super::first_run::Setup::confirm_games(Vec::new(), swbf2.installs, store);
+                    setup.resume = resume;
+                    return Self::FirstRun(Box::new(setup));
+                }
+                Self::FirstRun(Box::new(super::first_run::Setup::missing(
+                    res.mode == StartupMode::Outdated,
+                )))
+            }
+            Err(err) => {
+                let mut model = super::first_run::Setup::missing(false);
+                model.message = Some(format!("Battlefront Eternal could not look for its game files: {err}"));
+                Self::FirstRun(Box::new(model))
+            }
+        }
+    }
+
+    /// Starts a background [`PrepareSession`] from `game_dir` into `target_dir`.
+    ///
+    /// ## Background Preparation Pipeline
+    /// - Resolves platform extraction binaries via [`bfe_desktop::prepare::toolchain_paths`].
+    /// - Spawns [`PrepareSession::start`] with `include_add_ons: true` and persists
+    ///   `game_dir` / `preparing_content_dir` into `DesktopSettings`.
+    pub fn start_prepare(
+        game_dir: &Path,
+        target_dir: &Path,
+        store: &mut AppSettingsStore,
+    ) -> Result<Self, String> {
+        Self::start_games(
+            super::first_run::PrepQueue {
+                running: bfe_family::GameFamily::Swbf1,
+                ..Default::default()
+            },
+            game_dir,
+            target_dir,
+            store,
+        )
+    }
+
+    /// Starts preparing `queue.running` from `game_dir` into `target_dir`; the games in
+    /// `queue.next` follow it, each when the one before is complete.
+    pub fn start_games(
+        mut queue: super::first_run::PrepQueue,
+        game_dir: &Path,
+        target_dir: &Path,
+        store: &mut AppSettingsStore,
+    ) -> Result<Self, String> {
+        use super::sound_stage::{self, Next};
+        let family = queue.running;
+        if queue.rebuild_beside && queue.staging.is_none() {
+            bfe_desktop::reprepare::cleanup_stale_staging(target_dir);
+            let stage = bfe_desktop::reprepare::create_staging_dir(target_dir, family)?;
+            queue.staging = Some(stage);
+        }
+        // After a sound stage the system ended, the stage runs narrower; at the floor the
+        // Enhanced sound is left out for now and the game plays the Classic sound.
+        let mut width = 1.;
+        if store.desktop.enhanced_sound != Some(false) {
+            match sound_stage::next(&store.paths.user_data) {
+                Next::Width(w) => width = w,
+                Next::LeaveOut => {
+                    eprintln!("Enhanced sound left out for now: the system ended the last three sound stages");
+                    store.desktop.enhanced_sound = Some(false);
+                    queue.sound_left_out = true;
+                }
+            }
+        }
+        let write_dir = queue.staging.as_deref().unwrap_or(target_dir);
+        let mut options = super::first_run::options_for(family, game_dir, write_dir, store, false);
+        if queue.from_manage && queue.resumed {
+            options.env.insert("BFE_VERIFY_OUTPUTS".into(), "1".into());
+        }
+        if width < 1. {
+            eprintln!("Enhanced sound stage at {width} of its width after a run the system ended");
+            options.env.insert(sound_stage::WIDTH_ENV.into(), width.to_string());
+        }
+        // Spawn the background preparation pipeline and record its initial snapshot.
+        let session = match PrepareSession::start_with_timings(
+            options,
+            Some(store.paths.timings_file.clone()),
+            Some(store.paths.prepare_log_file.clone()),
+        ) {
+            Ok(session) => session,
+            Err(err) => {
+                if let Some(stage) = queue.staging.take() {
+                    let _ = std::fs::remove_dir_all(stage);
+                }
+                return Err(err);
+            }
+        };
+        let latest = session
+            .snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| bfe_desktop::prepare::create_snapshot());
+        store.desktop.set_game_dir_for(
+            family,
+            Some(game_dir.to_string_lossy().into_owned()),
+        );
+        if queue.staging.is_none() {
+            store.desktop.preparing_content_dir = Some(target_dir.to_string_lossy().into_owned());
+        }
+        let _ = store.save_desktop();
+        Ok(Self::Preparing {
+            session,
+            latest,
+            target_dir: target_dir.to_path_buf(),
+            started_at: Instant::now(),
+            queue,
+            sound: sound_stage::Mark::new(&store.paths.user_data, width),
+        })
+    }
+
+    /// Polls any running background `PrepareSession` without blocking.
+    /// Returns `Some(ready_dir)` once preparation reaches a playable/complete state.
+    pub fn poll(&mut self, store: &mut AppSettingsStore) -> Option<PathBuf> {
+        window_up();
+
+        if let Self::Searching(rx) = self {
+            if let Ok((state, desktop)) = rx.try_recv() {
+                store.adopt_desktop(desktop);
+                *self = *state;
+                // The first start of a new release updates the prepared sound files once, before
+                // the menu, as a step the player sees by name.
+                if let Self::Ready(content) = self {
+                    if sound_update_due(content, store) {
+                        let content = content.clone();
+                        match prepared_sound_session(&content, store) {
+                            Some(session) => {
+                                let latest = bfe_desktop::prepare::create_snapshot();
+                                *self = Self::UpdatingSound { session, latest, content, started_at: Instant::now() };
+                            }
+                            None => record_sound_update(&content, store),
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        if let Self::UpdatingSound { session, latest, content, .. } = self {
+            while let Ok(snap) = session.events.try_recv() {
+                *latest = snap;
+            }
+            // The session reports the end only once its tools have exited, so letting it go
+            // cannot stop them mid-write.
+            let ended = latest.status.clone();
+            if matches!(ended.as_str(), "done" | "failed" | "cancelled") {
+                if ended == "done" {
+                    record_sound_update(content, store);
+                } else {
+                    eprintln!("Sound update before the menu ended {ended}; the menu runs it again");
+                }
+                let content = content.clone();
+                *self = Self::Ready(content);
+            }
+            return None;
+        }
+        if let Self::Transfer(work) = self {
+            if let Some(result) = work.poll() {
+                use super::first_run::{Setup, TransferEnd};
+                use bfe_shell::screens::TransferKind;
+                let operation = work.operation();
+                let in_use = work.content().map(Path::to_path_buf);
+                let mut end = TransferEnd {
+                    failed: false,
+                    operation,
+                    file: None,
+                    content: in_use,
+                };
+                let message = match (result, operation) {
+                    (Ok(path), TransferKind::Import) => {
+                        // makes the imported folder the content in use; whether it is
+                        // current is decided when MAIN MENU runs the startup check.
+                        store.desktop.chosen_content_dir =
+                            Some(path.to_string_lossy().into_owned());
+                        store.desktop.preparing_content_dir = None;
+                        let _ = store.save_desktop();
+                        end.file = Some(path.to_string_lossy().into_owned());
+                        end.content = Some(path);
+                        "The prepared files are checked and in place. You can play without installing or preparing the original game on this computer.".to_string()
+                    }
+                    (Ok(path), TransferKind::Export) => {
+                        end.file = Some(path.to_string_lossy().into_owned());
+                        "Your prepared maps, enhanced media and preparation records are ready to copy to another computer.".to_string()
+                    }
+                    (Err(error), _) => {
+                        end.failed = true;
+                        error
+                    }
+                };
+                let mut setup = Setup::missing(false);
+                setup.message = Some(message);
+                setup.transfer = Some(end);
+                *self = Self::FirstRun(Box::new(setup));
+            }
+            return None;
+        }
+        if let Self::FirstRun(model) = self {
+            model.poll();
+            return None;
+        }
+        let Self::Preparing {
+            session,
+            latest,
+            target_dir,
+            queue,
+            sound,
+            ..
+        } = self
+        else {
+            return None;
+        };
+
+        // Drain all queued progress snapshots from the background preparation worker.
+        let mut changed = false;
+        while let Ok(snap) = session.events.try_recv() {
+            *latest = snap;
+            changed = true;
+        }
+        if changed {
+            sound.started(&latest.steps);
+        }
+        // The time left the screen shows moves steadily from frame to frame.
+        let now = Instant::now();
+        let work = super::first_run::work(latest, queue.running, Some(&queue.book));
+        // The steady countdown starts once the tools have planned the work: before that there is
+        // no estimate to hold to.
+        let planned = work.measured && work.left > 0.;
+        queue.shown_left = super::first_run::keep_shown(queue.shown_left, planned.then_some(work.left), now);
+        let shown = queue.shown_left.map_or(work.left, |shown| shown.left);
+        if work.known {
+            queue.shown_fraction = queue.shown_fraction.max(work.fraction.min(0.999));
+        }
+        if queue.logged.is_none_or(|at| now.duration_since(at).as_secs() >= 30) && work.known {
+            queue.logged = Some(now);
+            eprintln!(
+                "preparation: {} {:.1}% after {:.0} s, about {:.0} s left shown (estimate {:.0} s)",
+                queue.running.as_str(),
+                work.fraction * 100.,
+                work.elapsed,
+                shown,
+                work.left
+            );
+        }
+        // The finished preparation is judged once, when its last report arrives.
+        if !changed || !(latest.complete || latest.status == "failed" || latest.status == "cancelled") {
+            return None;
+        }
+        // Ended with this client watching: the sound stage's record goes.
+        sound.finish();
+        let family = queue.running;
+        // What this run measured paces the next preparation on this computer, whatever its end.
+        super::pace::learn(&mut queue.book, latest, family);
+        super::pace::save_book(&store.paths.user_data, &queue.book);
+
+        // Transition to `Self::Ready` once preparation completes and `write_dir` is usable.
+        let write_dir = queue.staging.as_deref().unwrap_or(target_dir);
+        let tools_res = super::settings::application_resources().map(|r| r.join("tools"));
+        let tools_fallback = store.paths.project_root.join("tools");
+        let tools_opt = tools_res
+            .as_deref()
+            .filter(|d| d.join("content-version.json").is_file())
+            .or_else(|| {
+                tools_fallback
+                    .join("content-version.json")
+                    .is_file()
+                    .then_some(tools_fallback.as_path())
+            });
+        let complete = match family {
+            bfe_family::GameFamily::Swbf1 => {
+                let current = bfe_desktop::prepare::checkout_content_version().is_ok_and(|version| {
+                    bfe_desktop::prepare::prepared_content_current(
+                        bfe_desktop::prepare::read_prepare_state(Some(write_dir)).as_ref(),
+                        &version,
+                    )
+                });
+                latest.complete && current && is_usable_content_dir(write_dir)
+            }
+            bfe_family::GameFamily::Swbf2 => {
+                latest.complete && super::games::prepared_games(write_dir, tools_opt).swbf2
+            }
+        };
+        if complete {
+            let ready = target_dir.clone();
+            let mut queue = std::mem::take(queue);
+            if let Some(stage_dir) = queue.staging.take() {
+                if let Err(err) = bfe_desktop::reprepare::commit_staged_family(
+                    &stage_dir, &ready, family, tools_opt,
+                ) {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    let mut setup = super::first_run::Setup::failure(err, None, latest.logs.clone());
+                    setup.back = queue.back.clone();
+                    *self = Self::FirstRun(Box::new(setup));
+                    return None;
+                }
+            }
+            queue.done.push(family);
+            if family == bfe_family::GameFamily::Swbf1 {
+                store.desktop.chosen_content_dir = Some(ready.to_string_lossy().into_owned());
+            }
+            if !queue.next.is_empty() {
+                let (next, game, seconds) = queue.next.remove(0);
+                // The next game's time as the screen showed it: at this run's pace.
+                queue.expected = seconds * super::first_run::work(latest, family, Some(&queue.book)).calibration;
+                queue.running = next;
+                queue.resumed = false;
+                queue.needed = 0.;
+                queue.shown_left = None;
+                queue.shown_fraction = 0.;
+                let done = queue.done.clone();
+                let back = queue.back.clone();
+                match Self::start_games(queue, &game, &ready, store) {
+                    Ok(state) => *self = state,
+                    Err(error) => {
+                        let mut setup = super::first_run::Setup::stopped_with(
+                            super::first_run::StopKind::Partial { ready: done[0], failed: next },
+                            Vec::new(),
+                        );
+                        setup.message = Some(plain_failure(&error));
+                        setup.retry = vec![(next, game)];
+                        setup.back = back;
+                        *self = Self::FirstRun(Box::new(setup));
+                    }
+                }
+                return None;
+            }
+            store.desktop.preparing_content_dir = None;
+            let _ = store.save_desktop();
+            // The tools brought the sound files up to date at the end of the preparation.
+            record_sound_update(&ready, store);
+            *self = Self::Ready(ready.clone());
+            return Some(ready);
+        }
+
+        // Only its Enhanced sound steps failed (the tools already tried them narrower): the game
+        // plays with the Classic sound for now, and the Enhanced sound can be added later.
+        if latest.status != "cancelled" && latest.enhanced_sound && super::sound_stage::only_sound_failed(&latest.steps) {
+            if let Some(game) = latest.game.as_ref().map(PathBuf::from) {
+                eprintln!("Enhanced sound left out for now: only its steps failed");
+                store.desktop.enhanced_sound = Some(false);
+                let target = target_dir.clone();
+                let mut queue = std::mem::take(queue);
+                let back = queue.back.clone();
+                queue.sound_left_out = true;
+                queue.resumed = true;
+                queue.shown_left = None;
+                match Self::start_games(queue, &game, &target, store) {
+                    Ok(state) => *self = state,
+                    Err(error) => {
+                        let mut setup = super::first_run::Setup::failure(plain_failure(&error), Some(game), Vec::new());
+                        setup.back = back;
+                        *self = Self::FirstRun(Box::new(setup));
+                    }
+                }
+                return None;
+            }
+        }
+        // Surface preparation failures or cancellations on the loader screen.
+        let msg = super::first_run::failure_message_for(write_dir, family, latest);
+        if let Some(stage_dir) = queue.staging.take() {
+            let _ = std::fs::remove_dir_all(stage_dir);
+        }
+        let back = queue.back.clone();
+        let game = latest.game.as_ref().map(PathBuf::from);
+        let mut retry: Vec<(bfe_family::GameFamily, PathBuf)> = game.iter().map(|g| (family, g.clone())).collect();
+        retry.extend(queue.next.iter().map(|(f, g, _)| (*f, g.clone())));
+        let mut setup = if super::games::ran_out_of_space(&latest.logs, latest.error.as_deref()) {
+            let mut setup = super::first_run::Setup::stopped_with(
+                super::first_run::StopKind::Space {
+                    game: family,
+                    needed: (queue.needed > 0.).then_some(queue.needed),
+                    free: super::games::free_bytes(target_dir),
+                    folder: target_dir.clone(),
+                    started: true,
+                },
+                latest.logs.clone(),
+            );
+            setup.retry = retry;
+            setup
+        } else if let Some(ready) = queue.done.first() {
+            let mut setup = super::first_run::Setup::stopped_with(
+                super::first_run::StopKind::Partial { ready: *ready, failed: family },
+                latest.logs.clone(),
+            );
+            setup.message = Some(plain_failure(&msg));
+            setup.retry = retry;
+            setup
+        } else {
+            let mut setup = super::first_run::Setup::failure(plain_failure(&msg), game, latest.logs.clone());
+            if family == bfe_family::GameFamily::Swbf2 {
+                setup.copies.clear();
+            }
+            setup.retry = retry;
+            setup.failed_snapshot = Some(Box::new(latest.clone()));
+            setup
+        };
+        setup.back = back;
+        *self = Self::FirstRun(Box::new(setup));
+        None
+    }
+
+    /// Cancels an active preparation cleanly, removing any beside-and-swap staging
+    /// folder so the existing library stays untouched and playable.
+    /// Returns `(back_content_root, from_manage, had_staging)`.
+    pub fn cancel_preparing(
+        &mut self,
+        store: &mut AppSettingsStore,
+    ) -> Option<(Option<PathBuf>, bool, bool)> {
+        let Self::Preparing {
+            session,
+            queue,
+            sound,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        session.cancel();
+        sound.finish();
+        let had_staging = queue.staging.is_some();
+        if let Some(stage_dir) = queue.staging.take() {
+            let _ = std::fs::remove_dir_all(stage_dir);
+        }
+        if had_staging {
+            store.desktop.preparing_content_dir = None;
+            let _ = store.save_desktop();
+        }
+        Some((queue.back.clone(), queue.from_manage, had_staging))
+    }
+}
+
+/// A failure in plain words: the tools' bare exit report becomes what happened, what was kept
+/// and what to do; every other message is the tools' own.
+pub fn plain_failure(message: &str) -> String {
+    if message.starts_with("Preparation failed (exit") || message.starts_with("Preparation ended without a completion event") {
+        "Preparation stopped before it finished. The work done so far is kept: TRY AGAIN continues where it stopped. If it stops again, SHOW DETAILS has the log to send with a bug report.".into()
+    } else {
+        message.to_string()
+    }
+}
+
+/// Generates a 128x64 RGBA texture containing a crisp 5x7 ASCII bitmap font
+/// (`0x20..=0x5F`, 16 columns x 4 rows of 8x16 cells) and a matching [`ShellFonts`]
+/// table so `draw_loading` can render readable text before
+/// `common/common.json` exists on disk.
+pub fn build_fallback_ascii_font(page_handle: u32) -> (Vec<u8>, u32, u32, ShellFonts) {
+    const TEX_W: u32 = 128;
+    const TEX_H: u32 = 64;
+    const CELL_W: u32 = 8;
+    const CELL_H: u32 = 16;
+
+    // Rasterize each 5x7 glyph bitmap into its 8x16 cell in the 128x64 RGBA8 texture.
+    let mut rgba = vec![0u8; (TEX_W * TEX_H * 4) as usize];
+    for code in 0x20u8..=0x5Fu8 {
+        let idx = (code - 0x20) as u32;
+        let col = idx % 16;
+        let row = idx / 16;
+        let base_x = col * CELL_W + 1;
+        let base_y = row * CELL_H + 4;
+        let bitmap = glyph_5x7(code as char);
+        for (ry, bits) in bitmap.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits >> (4 - rx)) & 1 != 0 {
+                    let px = base_x + rx;
+                    let py = base_y + ry as u32;
+                    let off = ((py * TEX_W + px) * 4) as usize;
+                    rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+    }
+
+    // Build scaled `Font` glyph tables mapping both uppercase and lowercase ASCII to the atlas.
+    let make_font = |scale: f64, line_h: f64| -> Font {
+        let mut glyphs = HashMap::new();
+        for code in 0x20u16..=0x7Eu16 {
+            let mapped = if (0x61..=0x7A).contains(&code) {
+                code - 32
+            } else {
+                code.clamp(0x20, 0x5F)
+            };
+            let idx = (mapped - 0x20) as u32;
+            let col = idx % 16;
+            let row = idx / 16;
+            let u0 = (col * CELL_W) as f64 / TEX_W as f64;
+            let v0 = (row * CELL_H) as f64 / TEX_H as f64;
+            let u1 = ((col + 1) * CELL_W) as f64 / TEX_W as f64;
+            let v1 = ((row + 1) * CELL_H) as f64 / TEX_H as f64;
+            glyphs.insert(
+                code,
+                Glyph {
+                    page: page_handle,
+                    advance: 7.0 * scale,
+                    bounds: [0.0, -10.0 * scale, 7.0 * scale, 4.0 * scale],
+                    uv: [u0, v0, u1, v1],
+                },
+            );
+        }
+        Font {
+            height: line_h,
+            glyphs,
+        }
+    };
+
+    let fonts = ShellFonts {
+        large: make_font(2.0, 26.0),
+        medium: make_font(1.5, 20.0),
+        small: make_font(1.2, 16.0),
+        tiny: make_font(1.0, 14.0),
+    };
+    (rgba, TEX_W, TEX_H, fonts)
+}
+
+/// Returns the 7-row 5-bit scanline pattern for an uppercase ASCII character in the fallback font.
+///
+/// Each element of the returned `[u8; 7]` array encodes one 5-pixel horizontal row
+/// (`bit 4` = leftmost pixel, `bit 0` = rightmost pixel).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        // Uppercase Latin letters A..Z.
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        // Decimal digits 0..9.
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        // Punctuation and status symbols.
+        '.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
+        ',' => [0, 0, 0, 0, 0b00100, 0b00100, 0b01000],
+        ':' => [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0],
+        '-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        '/' => [0b00001, 0b00010, 0b00100, 0b00100, 0b01000, 0b10000, 0],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        '%' => [0b11001, 0b11010, 0b00100, 0b00100, 0b01011, 0b10011, 0],
+        '?' => [0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0, 0b00100],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
+        _ => [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn original_sound_maintenance_can_restore_a_missing_battle_index() {
+        let root = env::temp_dir().join(format!("bfe-sound-index-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("audio")).unwrap();
+        std::fs::write(root.join(".prepare.json"), b"{}").unwrap();
+        assert!(has_prepared_sound(&root, false, false));
+        assert!(!has_prepared_sound(&root, true, false));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Verifies that the fallback font atlas produces valid non-empty RGBA pixels and glyph entries.
+    #[test]
+    fn fallback_font_builds_nonempty_glyphs_and_pixels() {
+        let (rgba, w, h, fonts) = build_fallback_ascii_font(2);
+        assert_eq!(w, 128);
+        assert_eq!(h, 64);
+        assert_eq!(rgba.len(), 128 * 64 * 4);
+        assert!(rgba.iter().any(|&b| b != 0));
+        assert!(fonts.large.glyphs.contains_key(&(b'A' as u16)));
+        assert!(fonts.small.glyphs.contains_key(&(b'a' as u16)));
+    }
+
+    /// The first run picks its graphics preset while the content search runs; the search's result must not
+    /// put the store it copied at start back over that choice.
+    #[test]
+    fn content_search_result_keeps_settings_chosen_while_it_ran() {
+        let mut store = AppSettingsStore::load(crate::app::settings::current_desktop_paths());
+        let (tx, rx) = mpsc::channel();
+        let mut state = StartupContentState::Searching(rx);
+        store.interface.set("performancePreset", "minimum");
+        let mut desktop = store.desktop.clone();
+        desktop.found_content_dir = Some("found".into());
+        tx.send((Box::new(StartupContentState::Ready(PathBuf::from("found"))), desktop)).unwrap();
+        state.poll(&mut store);
+        assert!(matches!(state, StartupContentState::Ready(_)));
+        assert_eq!(store.desktop.found_content_dir.as_deref(), Some("found"));
+        assert_eq!(store.interface.get_f64("renderScale"), 0.5);
+    }
+
+    /// Verifies that `run_bounded_update_check` returns immediately when `skip_network` is true.
+    #[test]
+    fn bounded_update_check_skips_when_requested() {
+        let store = AppSettingsStore::load(crate::app::settings::current_desktop_paths());
+        let start = Instant::now();
+        let outcome = run_bounded_update_check(&store, true);
+        assert_eq!(outcome, UpdateCheckOutcome::UpToDate);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn is_usable_content_dir_requires_regular_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "bfe-usable-dir-check-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // An empty directory literally named `common/common.json` must NOT be accepted.
+        std::fs::create_dir_all(dir.join("common/common.json")).unwrap();
+        assert!(
+            !is_usable_content_dir(&dir),
+            "is_usable_content_dir must require common/common.json to be a regular file"
+        );
+        // A regular file under a swbf2-marked `.content` directory must be rejected as 2004,
+        // while a genuine 2004 folder literally named `swbf2` stays accepted.
+        let bf2_marked = dir.join("bf2-marked");
+        let inner = bfe_content::layout::family_dir(&bf2_marked, bfe_family::GameFamily::Swbf2);
+        bfe_desktop::swbf2_tree::mark_new_tree(&inner).unwrap();
+        std::fs::create_dir_all(inner.join("common")).unwrap();
+        std::fs::write(inner.join("common/common.json"), b"{}").unwrap();
+        assert!(
+            !is_usable_content_dir(&inner),
+            "is_usable_content_dir must reject swbf2-marked .content dir"
+        );
+        let container = bf2_marked.join("swbf2");
+        std::fs::create_dir_all(container.join("common")).unwrap();
+        std::fs::write(container.join("common/common.json"), b"{}").unwrap();
+        assert!(
+            is_usable_content_dir(&container),
+            "a 2004 folder literally named swbf2 must never be refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_import_takes_a_2005_archive_of_its_generation_and_keeps_settings_unchanged() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "bfe-client-import-swbf2-{}-{nanos}",
+            std::process::id()
+        ));
+        let user_data = root.join("user-data");
+        std::fs::create_dir_all(&user_data).unwrap();
+        let paths = bfe_desktop::paths::DesktopPaths {
+            user_data_dir: user_data.clone(),
+            user_data: user_data.clone(),
+            managed_content_dir: user_data.join("game-data"),
+            content_root: user_data.join("game-data"),
+            settings_file: user_data.join("desktop-settings.json"),
+            player_settings_file: user_data.join("player-settings.json"),
+            timings_file: user_data.join("prepare-timings.json"),
+            prepare_log_file: user_data.join("logs").join("prepare.log"),
+            update_root: None,
+            project_root: user_data.clone(),
+        };
+        let saved_2004 = root.join("existing-2004");
+        std::fs::create_dir_all(saved_2004.join("common")).unwrap();
+        std::fs::write(saved_2004.join("common/common.json"), b"{}").unwrap();
+        let initial_settings = serde_json::json!({
+            "chosenContentDir": saved_2004.to_string_lossy(),
+            "contentDir": saved_2004.to_string_lossy(),
+        });
+        let initial_bytes = serde_json::to_string_pretty(&initial_settings).unwrap();
+        std::fs::write(&paths.settings_file, &initial_bytes).unwrap();
+        let store = AppSettingsStore::load(paths.clone());
+
+        // Export a synthetic 2005 archive.
+        let src_root = root.join("src-swbf2");
+        let bf2_dir = bfe_content::layout::family_dir(&src_root, bfe_family::GameFamily::Swbf2);
+        let ver = bfe_desktop::prepare::checkout_content_version().unwrap();
+        std::fs::create_dir_all(bf2_dir.join("common")).unwrap();
+        std::fs::create_dir_all(bf2_dir.join("maps/testmap1")).unwrap();
+        std::fs::write(bf2_dir.join("common/common.json"), b"{}").unwrap();
+        std::fs::write(bf2_dir.join("maps/testmap1/map.json"), b"{}").unwrap();
+        std::fs::write(bf2_dir.join("maps/testmap1/geom.bin"), [1]).unwrap();
+        let prep = serde_json::json!({
+            "family": "swbf2",
+            "version": ver.state,
+            "mapImportVersion": ver.maps,
+            "muzzleVersion": ver.sides,
+            "commonVersion": ver.common,
+            "swbf2Version": 8,
+            "complete": true,
+            "game": "/games/test-swbf2/GameData/data/_lvl_pc",
+            "addOns": [],
+            "plan": ["map:testmap1", "common"],
+            "done": ["common", "map:testmap1"],
+            "outputs": {
+                "map:testmap1": [["maps/testmap1/map.json", 2], ["maps/testmap1/geom.bin", 1]],
+                "common": [["common/common.json", 2]],
+                "*": [],
+            },
+            "failed": [],
+            "skipped": [],
+        });
+        std::fs::write(
+            bf2_dir.join(bfe_content::layout::SWBF2_PREPARE_STATE_FILE),
+            serde_json::to_vec(&prep).unwrap(),
+        )
+        .unwrap();
+        // Tools that prepare the 2005 game publish its generation, the lock handover and the
+        // inventory format.
+        let tools = root.join("tools");
+        let mut published: serde_json::Value =
+            serde_json::from_str(bfe_desktop::prepare::CHECKOUT_CONTENT_VERSION_JSON).unwrap();
+        published["swbf2"] = serde_json::json!(8);
+        published["swbf2Lock"] = serde_json::json!("stdin");
+        published["swbf2Outputs"] = serde_json::json!(1);
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(tools.join("content-version.json"), published.to_string()).unwrap();
+        let archive = root.join("swbf2.bfecontent");
+        bfe_desktop::archive::export_content_for(
+            &src_root,
+            bfe_family::GameFamily::Swbf2,
+            &archive,
+            Some(&tools),
+        )
+        .unwrap();
+
+        // The client imports 2005 archives now. Tools of another 2005 generation (this build's
+        // own) refuse this one before anything is written; tools of its generation take it.
+        // Either way the work itself leaves the saved settings alone.
+        let wait = |mut work: crate::app::first_run::TransferWork| loop {
+            if let Some(done) = work.poll() {
+                break done;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let refused = wait(crate::app::first_run::TransferWork::start_import(
+            archive.clone(),
+            &store,
+            Some(saved_2004.clone()),
+        ))
+        .unwrap_err();
+        assert!(refused.contains("another version"), "{refused}");
+        assert!(!user_data.join("content-imports").read_dir().is_ok_and(|mut d| d.any(|e| e
+            .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("content-")))));
+        let mut with_tools = paths.clone();
+        with_tools.project_root = root.clone();
+        let imported = wait(crate::app::first_run::TransferWork::start_import(
+            archive,
+            &AppSettingsStore::load(with_tools),
+            Some(saved_2004.clone()),
+        ))
+        .unwrap();
+        // The import answers with the physical place, which on Windows may spell a parent
+        // folder by its long name where the temporary folder's path used the short one.
+        assert!(std::fs::canonicalize(&imported)
+            .unwrap()
+            .starts_with(std::fs::canonicalize(user_data.join("content-imports")).unwrap()));
+        assert!(super::super::games::prepared_games(&imported, Some(&tools)).swbf2);
+        assert_eq!(
+            std::fs::read_to_string(&paths.settings_file).unwrap(),
+            initial_bytes,
+            "an import's work never repoints or modifies saved settings"
+        );
+
+        // A saved library also wins over a different 2004 library found on this computer.
+        let classic = serde_json::json!({
+            "version": ver.state, "mapImportVersion": ver.maps,
+            "muzzleVersion": ver.sides, "commonVersion": ver.common,
+            "complete": true, "failed": [], "skipped": []
+        });
+        std::fs::write(saved_2004.join(".prepare.json"), serde_json::to_vec(&classic).unwrap()).unwrap();
+        assert!(super::super::games::prepared_games(&saved_2004, Some(&tools)).swbf1);
+        assert!(super::super::games::prepared_games(&src_root, Some(&tools)).swbf2);
+        let mut launch_paths = paths.clone();
+        launch_paths.project_root = root.clone();
+        for field in ["chosenContentDir", "contentDir"] {
+            let saved = serde_json::json!({(field): src_root, "foundContentDir": saved_2004});
+            std::fs::write(&paths.settings_file, serde_json::to_vec(&saved).unwrap()).unwrap();
+            let mut saved_store = AppSettingsStore::load(launch_paths.clone());
+            let StartupContentState::Ready(folder) = StartupContentState::resolve(None, &mut saved_store) else {
+                panic!("The saved library in {field} should open the menu");
+            };
+            assert_eq!(folder, src_root, "{field}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_feed_requires_current_platform_build() {
+        use bfe_desktop::update::feed::{ChannelPlatformEntry, ChannelRelease};
+        let mut platforms = BTreeMap::new();
+        platforms.insert(
+            "linux-x64".to_string(),
+            ChannelPlatformEntry {
+                manifest: "preview-396/update-linux-x64.json.zst".to_string(),
+                sha256: "0".repeat(64),
+                size: 100,
+                total_size: Some(100),
+            },
+        );
+        let payload = ChannelPayload {
+            channel: "development-preview".to_string(),
+            published_at: Some("2026-11-30T00:00:00Z".to_string()),
+            release: ChannelRelease {
+                id: "preview-396".to_string(),
+                version: "0.1.0-preview.396".to_string(),
+                platforms,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            evaluate_feed_payload(&payload, "0.1.0-preview.395", Some("darwin-arm64")),
+            UpdateCheckOutcome::UpToDate,
+            "missing darwin-arm64 entry must not advertise an unavailable update"
+        );
+        assert_eq!(
+            evaluate_feed_payload(&payload, "0.1.0-preview.395", Some("linux-x64")),
+            UpdateCheckOutcome::UpdateAvailable {
+                version: "0.1.0-preview.396".to_string(),
+                kind: "release".to_string(),
+            }
+        );
+        assert_eq!(
+            evaluate_feed_payload(&payload, "0.1.0-preview.396", Some("linux-x64")),
+            UpdateCheckOutcome::UpToDate
+        );
+        assert_eq!(
+            evaluate_feed_payload(&payload, "0.1.0-preview.395", None),
+            UpdateCheckOutcome::UpToDate
+        );
+    }
+}

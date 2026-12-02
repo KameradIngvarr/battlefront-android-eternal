@@ -1,0 +1,50 @@
+.DS_Store
+*.log
+__pycache__/
+
+# Retail game data. Never commit an ISO, extract, or asset dump. The
+# extractor's output (public/maps, sides, common) is retail-derived too.
+*.iso
+*.mds
+*.mdf
+*.cue
+data/game/
+extract/
+public/maps/
+public/sides/
+public/common/
+# Decoded and enhanced game audio (tools/zero_sound.py, tools/enhance_audio.py)
+# is retail-derived too, as are any model weights the enhancer downloads.
+# The headphone decoder (tools/make_binaural.py) and the HRIRs it is built
+# from live there as well.
+public/audio/
+tools/models/
+# The optional audio tools' virtual environment (tools/requirements-audio.txt).
+.venv-audio/
+
+# Desktop packages (the fetched toolchain; build/toolchain/ is its build script, tracked)
+release/
+/toolchain/
+
+# Android build artifacts & staged native libs
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+
+# Android Packer build artifacts, staged native libs & generated tool copies
+android-packer/.gradle/
+android-packer/.kotlin/
+android-packer/build/
+android-packer/app/build/
+android-packer/app/src/main/jniLibs/
+android-packer/app/src/main/python/bfe_tools/
+
+# Local SDK config, release packages & keystores
+local.properties
+*.apk
+*.aab
+*.bfepack
+*.jks
+*.keystore

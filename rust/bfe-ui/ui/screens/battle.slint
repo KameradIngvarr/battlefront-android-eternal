@@ -1,0 +1,1067 @@
+// Page-look battle screens: spawn screen, scoreboard, and pause menu.
+// The 3D turntable, hologram map, and faction emblems are rendered by the game
+// renderer into the GL framebuffer before Slint renders, showing through
+// transparent regions here (see SCREENS.md section 4).
+
+import { Theme, MenuSound } from "../theme.slint";
+import { Motion, MotionClock, MotionRole } from "../motion.slint";
+import { PageButton, ButtonVariant } from "../components/button.slint";
+import { PageTab, TabStrip } from "../components/tab.slint";
+import { PageList, ListEntry } from "../components/list.slint";
+import { ScreenFrame, ScreenLayout } from "../components/screen-frame.slint";
+import { PagePattern, PageScrim, PageDim } from "../components/scrim.slint";
+import { PageBrand, PageTitle, PageText, TextRole } from "../components/typography.slint";
+import { PopupBox } from "../components/dialog.slint";
+import { Surface } from "../components/surface.slint";
+import { ThemePicker } from "main.slint";
+import { OptionsModel, OptionsScreenHost, OptionsModalOverlay } from "options.slint";
+import {
+    BattleTeamModel,
+    BattleClassModel,
+    BattlePinModel,
+    BattleScorePlayerModel,
+    BattleStatLineModel,
+    BattlePauseActionModel,
+    BattleTeamCard,
+    BattleSwapControl,
+    BattleRosterHeader,
+    BattleClassCard,
+    BattleTurntableArea,
+    BattleClassBanner,
+    BattleSpawnButton,
+    BattleObjectivesCard,
+    BattleSwitchGlow,
+    SpawnCss,
+    ScoreTeamPanel,
+    ScoreStatSheet,
+} from "../components/battle-widgets.slint";
+
+export {
+    BattleTeamModel,
+    BattleClassModel,
+    BattlePinModel,
+    BattleScorePlayerModel,
+    BattleStatLineModel,
+    BattlePauseActionModel,
+}
+
+export struct BattleChatLine { text: string, color: color }
+
+export global BattleModel {
+    in-out property <bool> spectate-available;
+    in-out property <string> spectator-mode;
+    in-out property <string> replay-status;
+    callback spectate();
+    in-out property <[BattleChatLine]> chat-lines: [];
+    in-out property <bool> chat-open: false;
+    in-out property <string> chat-prompt;
+    in-out property <string> chat-draft;
+    in-out property <color> chat-color: #ffff40;
+    in-out property <bool> chat-caret-visible: true;
+    in-out property <bool> page-spawn-look: false;
+    in-out property <bool> page-score-look: false;
+    in-out property <bool> spawn-visible: false;
+    in-out property <bool> scoreboard-visible: false;
+    in-out property <bool> pause-open: false;
+    in-out property <bool> waiting-prompt-visible: false;
+    // A line from the server in the middle of the screen (its "Waiting for players ..." while the
+    // battle waits for its Min Players to Start); empty: none.
+    in-out property <string> battle-notice: "";
+    in-out property <float> waiting-prompt-opacity: 1.0;
+
+    in-out property <int> theme-index: 2;
+    in-out property <bool> theme-picker-open: false;
+
+    // Spawn screen properties
+    // Seconds since the screen opened, the team, class and post changed (2: over).
+    in-out property <float> entry: 2.0;
+    in-out property <float> turn: 2.0;
+    in-out property <float> class-change: 2.0;
+    in-out property <float> post-change: 2.0;
+    in-out property <BattleTeamModel> team-one;
+    in-out property <BattleTeamModel> team-two;
+    in-out property <bool> can-switch-teams: false;
+    in-out property <float> swap-x: 0.0;
+    in-out property <float> swap-y: 0.0;
+    in-out property <float> swap-size: 40.0;
+    in-out property <float> switch-hint-y: 0.0;
+    in-out property <bool> countdown-visible: false;
+    // The hero offered to the player: the game's question ("Play as <hero>?") and the whole seconds
+    // left to take it, while its row is on the list.
+    in-out property <string> hero-offer-text: "";
+    in-out property <string> hero-offer-seconds: "";
+    in-out property <string> countdown-text: "";
+    in-out property <bool> countdown-winning: false;
+    in-out property <float> countdown-y: 0.0;
+    in-out property <float> pulse-alpha: 1.0;
+
+    in-out property <float> roster-x: 0.0;
+    in-out property <float> roster-y: 0.0;
+    in-out property <float> roster-w: 260.0;
+    in-out property <[BattleClassModel]> classes: [];
+
+    in-out property <float> figure-x: 0.0;
+    in-out property <float> figure-y: 0.0;
+    in-out property <float> figure-w: 300.0;
+    in-out property <float> figure-h: 300.0;
+    in-out property <bool> figure-dragging: false;
+    in-out property <bool> figure-turned: false;
+    in-out property <string> selected-class-title: "";
+    in-out property <string> selected-post-name: "";
+    in-out property <bool> posts-unnamed: false;
+    in-out property <string> selected-vehicles: "";
+    in-out property <float> title-y: 0.0;
+    in-out property <float> title-x: 0.0;
+    in-out property <float> title-w: 300.0;
+
+    in-out property <float> spawn-x: 0.0;
+    in-out property <float> spawn-y: 0.0;
+    in-out property <float> spawn-w: 220.0;
+    in-out property <float> spawn-h: 48.0;
+    in-out property <string> spawn-label: "SPAWN [ENTER]";
+    in-out property <bool> can-spawn: false;
+    in-out property <string> class-limit-text;
+
+    in-out property <float> objectives-x: 0.0;
+    in-out property <float> objectives-y: 0.0;
+    in-out property <float> objectives-w: 300.0;
+    in-out property <float> objectives-h: 120.0;
+    in-out property <[string]> objectives: [];
+
+    in-out property <float> map-x: 0.0;
+    in-out property <float> map-y: 0.0;
+    in-out property <float> map-w: 300.0;
+    in-out property <float> map-h: 300.0;
+    in-out property <[BattlePinModel]> pins: [];
+
+    // Scoreboard properties
+    in-out property <string> score-page: "table"; // "table" | "details" | "awards"
+    in-out property <bool> score-is-end: false;
+    in-out property <bool> score-show-ping: false;
+    in-out property <string> score-sort-key: "kills";
+    in-out property <bool> score-sort-asc: false;
+
+    in-out property <string> score-team1-name: "REBELS";
+    in-out property <string> score-team1-tickets: "150";
+    in-out property <int> score-team1-tone: 1;
+    in-out property <[BattleScorePlayerModel]> score-team1-rows: [];
+    in-out property <int> score-team1-scroll: 0;
+    in-out property <int> score-team1-total: 0;
+    in-out property <int> score-team1-visible: 12;
+
+    in-out property <string> score-team2-name: "EMPIRE";
+    in-out property <string> score-team2-tickets: "150";
+    in-out property <int> score-team2-tone: 2;
+    in-out property <[BattleScorePlayerModel]> score-team2-rows: [];
+    in-out property <int> score-team2-scroll: 0;
+    in-out property <int> score-team2-total: 0;
+    in-out property <int> score-team2-visible: 12;
+
+    in-out property <string> score-subject-name: "";
+    in-out property <string> score-subject-team: "";
+    in-out property <int> score-subject-tone: 1;
+    in-out property <string> score-subject-kills: "0";
+    in-out property <string> score-subject-deaths: "0";
+    in-out property <string> score-subject-cp: "0";
+    in-out property <[BattleStatLineModel]> score-detail-lines: [];
+    in-out property <[BattleStatLineModel]> score-award-lines: [];
+
+    in-out property <bool> score-show-left-foot: true;
+    in-out property <string> score-left-foot-label: "BACK";
+    in-out property <bool> score-show-mid-foot: true;
+    in-out property <bool> score-show-right-foot: false;
+
+    // Pause menu properties
+    in-out property <string> pause-subscreen: "main"; // "main" | "options" | "playerlist" | "confirm"
+    in-out property <[BattlePauseActionModel]> pause-main-rows: [];
+    in-out property <int> pause-option-focused: 0;
+    in-out property <[ListEntry]> pause-players: [];
+    in-out property <int> pause-selected-player: 0;
+    in-out property <bool> pause-back-focused: false;
+    in-out property <string> pause-confirm-message: "";
+    in-out property <int> pause-confirm-focused-button: 1;
+
+    // Spawn callbacks
+    callback select-team(int);
+    callback toggle-team();
+    callback select-class(int);
+    callback select-pin(string);
+    callback spawn-clicked();
+    callback figure-pointer-down(float, float);
+    callback figure-pointer-move(float, float);
+    callback figure-pointer-up();
+
+    // Scoreboard callbacks
+    callback score-select-page(string);
+    callback score-sort-clicked(string);
+    callback score-row-clicked(int, int);
+    callback score-row-double-clicked(int, int);
+    callback score-team-scrolled(int, int);
+    callback score-left-foot-clicked();
+    callback score-mid-foot-clicked();
+    callback score-right-foot-clicked();
+
+    // Pause callbacks
+    callback pause-row-hovered(int);
+    callback pause-row-activated(int);
+    callback pause-option-hovered(int);
+    callback pause-option-activated(int);
+    callback pause-player-selected(int);
+    callback pause-back-hovered();
+    callback pause-back-activated();
+    callback pause-confirm-hovered(int);
+    callback pause-confirm-accepted();
+    callback pause-confirm-cancelled();
+    callback pause-theme-changed(int);
+}
+
+export component BattleSpawnScreen inherits Rectangle {
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    // .bfe-spawn-go-slot.ready breathes its accent glow (2.2s); drawn under the cached chrome, the
+    // shadow's blur held and its strength breathing.
+    if BattleModel.can-spawn : Rectangle {
+        property <float> breath: 0.5 - 0.5 * cos(360deg * mod(animation-tick() / 1ms, 2200) / 2200);
+        x: BattleModel.spawn-x * 1px;
+        y: BattleModel.spawn-y * 1px;
+        width: BattleModel.spawn-w * 1px;
+        height: BattleModel.spawn-h * 1px;
+        border-radius: Theme.bf2 ? self.height * 0.5 : 0px;
+        background: Theme.bfe-accent.with-alpha(0.01);
+        drop-shadow-blur: 18px;
+        drop-shadow-color: Theme.bfe-accent.with-alpha(0.85);
+        opacity: (0.3 + 0.7 * self.breath) * SpawnCss.appear(BattleModel.entry, 0.6, 0.7);
+    }
+
+    BattleSwitchGlow { model: BattleModel.team-one; right-aligned: false; }
+    BattleSwitchGlow { model: BattleModel.team-two; right-aligned: true; }
+
+    // The screen's chrome changes only on a pick, a hover or a clock tick: FemtoVG keeps it in one cached
+    // layer and redraws it only then (it cost every frame before). The post hit targets move with the
+    // stage's camera each frame, so they stay outside it.
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        cache-rendering-hint: true;
+
+        // .bfe-spawn-head: drops in from 3vh above (.6s after .15s).
+        Rectangle {
+            property <float> k: SpawnCss.appear(BattleModel.entry, 0.15, 0.6);
+            y: -3 * Theme.vh * (1 - self.k);
+            width: 100%;
+            height: 100%;
+            opacity: self.k;
+
+            BattleTeamCard {
+                model: BattleModel.team-one;
+                joined: BattleModel.team-one.own && BattleModel.turn < 2 ? SpawnCss.appear(BattleModel.turn, 0, 0.6) : 1;
+                right-aligned: false;
+                pulse-alpha: BattleModel.pulse-alpha;
+                clicked => { BattleModel.select-team(BattleModel.team-one.id); }
+            }
+
+            BattleTeamCard {
+                model: BattleModel.team-two;
+                joined: BattleModel.team-two.own && BattleModel.turn < 2 ? SpawnCss.appear(BattleModel.turn, 0, 0.6) : 1;
+                right-aligned: true;
+                pulse-alpha: BattleModel.pulse-alpha;
+                clicked => { BattleModel.select-team(BattleModel.team-two.id); }
+            }
+
+            BattleSwapControl {
+                active: BattleModel.can-switch-teams;
+                swap-x: BattleModel.swap-x;
+                swap-y: BattleModel.swap-y;
+                swap-size: BattleModel.swap-size;
+                switch-hint-y: BattleModel.switch-hint-y;
+                toggled => { BattleModel.toggle-team(); }
+            }
+        }
+
+        if BattleModel.countdown-visible : PageText {
+            x: 0px;
+            y: BattleModel.countdown-y * 1px;
+            width: parent.width;
+            role: TextRole.heading;
+            text: BattleModel.countdown-text;
+            color: BattleModel.countdown-winning ? Theme.bfe-team-own : Theme.bfe-team-foe;
+            opacity: BattleModel.countdown-winning ? 1.0 : BattleModel.pulse-alpha;
+            horizontal-alignment: center;
+        }
+
+        BattleRosterHeader {
+            property <float> k: SpawnCss.appear(BattleModel.entry, 0.3, 0.6);
+            opacity: self.k;
+            x: BattleModel.roster-x * 1px - 4 * Theme.vw * (1 - self.k);
+            y: BattleModel.roster-y * 1px;
+            width: BattleModel.roster-w * 1px;
+            label: "SELECT SOLDIER";
+        }
+
+        // .bfe-spawn-classes clips its windows at the roster column (a hovered one slides 4px into it).
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: (BattleModel.roster-x + BattleModel.roster-w) * 1px;
+            height: parent.height;
+            clip: true;
+
+            for cls in BattleModel.classes : BattleClassCard {
+                model: cls;
+                // Entering: .5s each after .35s, 60ms apart; a team's classes (turning) without the .35s.
+                enter: BattleModel.turn < 2 ? SpawnCss.appear(BattleModel.turn, cls.index * 0.06, 0.5)
+                    : SpawnCss.appear(BattleModel.entry, 0.35 + cls.index * 0.06, 0.5);
+                clicked => { BattleModel.select-class(cls.index); }
+            }
+        }
+
+
+        // The caption and SPAWN rise in (.7s after .6s); the caption again on another class (.5s).
+        if BattleModel.selected-class-title != "" : BattleClassBanner {
+            property <float> k: min(SpawnCss.appear(BattleModel.entry, 0.6, 0.7),
+                BattleModel.class-change < 2 ? SpawnCss.appear(BattleModel.class-change, 0, 0.5) : 1);
+            opacity: self.k;
+            post-enter: BattleModel.post-change < 2 ? SpawnCss.appear(BattleModel.post-change, 0, 0.45) : 1;
+            x: BattleModel.title-x * 1px;
+            y: BattleModel.title-y * 1px + 1.2 * Theme.vh * (1 - self.k);
+            width: BattleModel.title-w * 1px;
+            class-title: BattleModel.selected-class-title;
+            limit-text: BattleModel.class-limit-text;
+            post-name: BattleModel.selected-post-name;
+            posts-unnamed: BattleModel.posts-unnamed;
+            vehicles: BattleModel.selected-vehicles;
+        }
+
+        BattleSpawnButton {
+            property <float> k: SpawnCss.appear(BattleModel.entry, 0.6, 0.7);
+            opacity: self.k * (BattleModel.can-spawn ? 1.0 : 0.45);
+            x: BattleModel.spawn-x * 1px;
+            y: BattleModel.spawn-y * 1px + 1.2 * Theme.vh * (1 - self.k);
+            width: BattleModel.spawn-w * 1px;
+            height: BattleModel.spawn-h * 1px;
+            can-spawn: BattleModel.can-spawn;
+            clicked => { BattleModel.spawn-clicked(); }
+        }
+
+        // The hero offer, as the game's HUD shows it (its question, then its seconds in large
+        // type), beside SPAWN while the hero's row is on the list.
+        if BattleModel.hero-offer-text != "" : VerticalLayout {
+            x: (BattleModel.spawn-x + BattleModel.spawn-w) * 1px + 2 * Theme.vw;
+            width: 24 * Theme.vw;
+            height: self.preferred-height;
+            y: (BattleModel.spawn-y + BattleModel.spawn-h * 0.5) * 1px - self.preferred-height / 2;
+            spacing: 0.2 * Theme.vh;
+            PageText {
+                role: TextRole.prompt;
+                text: BattleModel.hero-offer-text;
+                color: Theme.bfe-team-own;
+                horizontal-alignment: left;
+            }
+            PageText {
+                role: TextRole.heading;
+                text: BattleModel.hero-offer-seconds;
+                color: Theme.bfe-team-foe;
+                horizontal-alignment: left;
+            }
+        }
+
+        // .bfe-spawn-tactical's windows slide in from 4vw right (.6s after .3s).
+        BattleObjectivesCard {
+            property <float> k: SpawnCss.appear(BattleModel.entry, 0.3, 0.6);
+            opacity: self.k;
+            x: BattleModel.objectives-x * 1px + 4 * Theme.vw * (1 - self.k);
+            y: BattleModel.objectives-y * 1px;
+            width: BattleModel.objectives-w * 1px;
+            height: BattleModel.objectives-h * 1px;
+            objectives: BattleModel.objectives;
+        }
+    }
+
+    // His place: drag to turn; its hint pulses, so it stays out of the cached layer.
+    BattleTurntableArea {
+        x: BattleModel.figure-x * 1px;
+        y: BattleModel.figure-y * 1px;
+        width: BattleModel.figure-w * 1px;
+        height: BattleModel.figure-h * 1px;
+        dragging: BattleModel.figure-dragging;
+        turned: BattleModel.figure-turned;
+        pointer-down(x, y) => { BattleModel.figure-pointer-down(x, y); }
+        pointer-move(x, y) => { BattleModel.figure-pointer-move(x, y); }
+        pointer-up => { BattleModel.figure-pointer-up(); }
+    }
+
+    // .bfe-spawn-class.picked::after: a sheen crosses the picked window every 3.2s (after 1s).
+    for cls in BattleModel.classes : Rectangle {
+        property <float> t: mod(animation-tick() / 1ms + 2200, 3200) / 3200;
+        property <float> run: self.t < 0.6 ? 0 : (self.t - 0.6) / 0.4;
+        property <float> eased: self.run < 0.5 ? 2 * self.run * self.run : 1 - 2 * (1 - self.run) * (1 - self.run);
+        visible: cls.picked && BattleModel.entry >= 1;
+        x: cls.rect-x * 1px;
+        y: cls.rect-y * 1px;
+        width: cls.rect-w * 1px;
+        height: cls.rect-h * 1px;
+        clip: true;
+        border-radius: Theme.bfe-battle-card-radius;
+
+        Rectangle {
+            x: parent.width * (-1.2 + 2.4 * parent.eased);
+            width: parent.width;
+            height: parent.height;
+            background: @linear-gradient(105deg, transparent 35%, rgba(255, 255, 255, 0.16) 50%, transparent 65%);
+        }
+    }
+
+    // Subtle tether lines drawn underneath all labels when decluttering nudged a label away from its post.
+    for pin in BattleModel.pins : Path {
+        visible: pin.leader && pin.label-visible && pin.label != "";
+        property <float> bx: min(pin.x, pin.leader-x);
+        property <float> by: min(pin.y, pin.leader-y);
+        property <float> bw: max(2.0, abs(pin.leader-x - pin.x));
+        property <float> bh: max(2.0, abs(pin.leader-y - pin.y));
+        x: self.bx * 1px;
+        y: self.by * 1px;
+        width: self.bw * 1px;
+        height: self.bh * 1px;
+        viewbox-x: self.bx;
+        viewbox-y: self.by;
+        viewbox-width: self.bw;
+        viewbox-height: self.bh;
+        stroke: pin.selected ? Theme.bfe-accent : pin.relation == 1 ? #6bff96.with-alpha(0.65) : pin.relation == 2 ? #ff7c7c.with-alpha(0.65) : #d8e2ee.with-alpha(0.55);
+        stroke-width: 1.25px;
+        MoveTo { x: pin.x; y: pin.y; }
+        LineTo { x: pin.leader-x; y: pin.leader-y; }
+    }
+
+    // Scaled clickable and controller-pointer hit targets centered on each eligible post.
+    for pin in BattleModel.pins : TouchArea {
+        visible: pin.eligible;
+        enabled: pin.eligible;
+        x: (pin.x - pin.hit-size * 0.5) * 1px;
+        y: (pin.y - pin.hit-size * 0.5) * 1px;
+        width: pin.hit-size * 1px;
+        height: pin.hit-size * 1px;
+        mouse-cursor: pointer;
+        clicked => { BattleModel.select-pin(pin.id); }
+    }
+
+    // Crisp, decluttered screen-space post labels with dark backing for contrast.
+    for pin in BattleModel.pins : Rectangle {
+        visible: pin.label-visible && pin.label != "";
+        x: pin.label-x * 1px;
+        y: pin.label-y * 1px;
+        width: pin.label-w * 1px;
+        height: pin.label-h * 1px;
+        border-radius: 3px;
+        background: pin.selected ? rgba(6, 20, 14, 0.9) : rgba(6, 10, 18, 0.8);
+        border-width: pin.selected ? 1.5px : 1px;
+        border-color: pin.selected
+            ? #7affb0
+            : pin.relation == 1 ? rgba(107, 255, 150, 0.45) : pin.relation == 2 ? rgba(255, 118, 118, 0.45) : rgba(216, 226, 238, 0.35);
+
+        Text {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            text: pin.label;
+            font-family: Theme.font-family;
+            font-size: pin.label-font * 1px;
+            font-weight: pin.selected ? 900 : 700;
+            letter-spacing: 0.06 * pin.label-font * 1px;
+            color: pin.selected
+                ? #e4fff0
+                : pin.relation == 1 ? #80ffa8 : pin.relation == 2 ? #ff9494 : #e6eef8;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        if pin.eligible : TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: pointer;
+            clicked => { BattleModel.select-pin(pin.id); }
+        }
+    }
+}
+
+export component BattleScoreboardScreen inherits Rectangle {
+    width: 100%;
+    height: 100%;
+    background: Theme.bfe-overlay;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 22 * Theme.vh;
+        background: Theme.bfe-score-top-vignette;
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 80 * Theme.vh;
+        width: 100%;
+        height: 20 * Theme.vh;
+        background: Theme.bfe-score-bottom-vignette;
+    }
+
+    PageTitle {
+        x: (parent.width - self.width) * 0.5;
+        y: 5.0 * Theme.vh;
+        title: "STATS";
+    }
+
+    property <length> edge: 3.0 * Theme.vw;
+    property <length> tab-y: 12.2 * Theme.vh;
+    property <length> body-y: self.tab-y + 49px + 1.6 * Theme.vh;
+    property <length> body-h: 89.0 * Theme.vh - self.body-y;
+    property <length> col-gap: 1.6 * Theme.vw;
+    property <length> col-w: (self.width - self.edge * 2 - self.col-gap) * 0.5;
+
+    TabStrip {
+        x: root.edge;
+        y: root.tab-y;
+        width: root.width - root.edge * 2;
+
+        PageTab {
+            label: "TABLE";
+            selected-tab: BattleModel.score-page == "table";
+            activated => { BattleModel.score-select-page("table"); }
+        }
+
+        PageTab {
+            label: "DETAILS";
+            selected-tab: BattleModel.score-page == "details";
+            activated => { BattleModel.score-select-page("details"); }
+        }
+
+        if BattleModel.score-is-end : PageTab {
+            label: "AWARDS";
+            selected-tab: BattleModel.score-page == "awards";
+            activated => { BattleModel.score-select-page("awards"); }
+        }
+    }
+
+    if BattleModel.score-page == "table" : ScoreTeamPanel {
+        x: root.edge;
+        y: root.body-y;
+        width: root.col-w;
+        height: root.body-h;
+        team-id: 1;
+        team-name: BattleModel.score-team1-name;
+        tickets: BattleModel.score-team1-tickets;
+        tone: BattleModel.score-team1-tone;
+        show-ping: BattleModel.score-show-ping;
+        sort-key: BattleModel.score-sort-key;
+        sort-asc: BattleModel.score-sort-asc;
+        rows: BattleModel.score-team1-rows;
+        scroll-offset: BattleModel.score-team1-scroll;
+        total-rows: BattleModel.score-team1-total;
+        visible-rows: BattleModel.score-team1-visible;
+        sort-clicked(k) => { BattleModel.score-sort-clicked(k); }
+        row-clicked(slot, tid) => { BattleModel.score-row-clicked(slot, tid); }
+        row-double-clicked(slot, tid) => { BattleModel.score-row-double-clicked(slot, tid); }
+        scrolled(tid, dir) => { BattleModel.score-team-scrolled(tid, dir); }
+    }
+
+    if BattleModel.score-page == "table" : ScoreTeamPanel {
+        x: root.edge + root.col-w + root.col-gap;
+        y: root.body-y;
+        width: root.col-w;
+        height: root.body-h;
+        team-id: 2;
+        team-name: BattleModel.score-team2-name;
+        tickets: BattleModel.score-team2-tickets;
+        tone: BattleModel.score-team2-tone;
+        show-ping: BattleModel.score-show-ping;
+        sort-key: BattleModel.score-sort-key;
+        sort-asc: BattleModel.score-sort-asc;
+        rows: BattleModel.score-team2-rows;
+        scroll-offset: BattleModel.score-team2-scroll;
+        total-rows: BattleModel.score-team2-total;
+        visible-rows: BattleModel.score-team2-visible;
+        sort-clicked(k) => { BattleModel.score-sort-clicked(k); }
+        row-clicked(slot, tid) => { BattleModel.score-row-clicked(slot, tid); }
+        row-double-clicked(slot, tid) => { BattleModel.score-row-double-clicked(slot, tid); }
+        scrolled(tid, dir) => { BattleModel.score-team-scrolled(tid, dir); }
+    }
+
+    if BattleModel.score-page == "details" : ScoreStatSheet {
+        x: root.edge;
+        y: root.body-y;
+        width: root.width - root.edge * 2;
+        height: root.body-h;
+        heading: "PERSONAL STATS";
+        show-subject: true;
+        subject-name: BattleModel.score-subject-name;
+        subject-team: BattleModel.score-subject-team;
+        subject-tone: BattleModel.score-subject-tone;
+        subject-kills: BattleModel.score-subject-kills;
+        subject-deaths: BattleModel.score-subject-deaths;
+        subject-cp: BattleModel.score-subject-cp;
+        lines: BattleModel.score-detail-lines;
+    }
+
+    if BattleModel.score-page == "awards" : ScoreStatSheet {
+        x: root.edge;
+        y: root.body-y;
+        width: root.width - root.edge * 2;
+        height: root.body-h;
+        heading: "PLAYER AWARDS";
+        show-subject: false;
+        lines: BattleModel.score-award-lines;
+    }
+
+    if BattleModel.score-show-left-foot : PageButton {
+        x: root.edge;
+        y: 97.0 * Theme.vh - self.height;
+        variant: ButtonVariant.small;
+        label: BattleModel.score-left-foot-label;
+        activated => { BattleModel.score-left-foot-clicked(); }
+    }
+
+    if BattleModel.score-show-mid-foot : PageButton {
+        x: (root.width - self.width) * 0.5;
+        y: 97.0 * Theme.vh - self.height;
+        variant: ButtonVariant.small;
+        label: "DETAILS";
+        activated => { BattleModel.score-mid-foot-clicked(); }
+    }
+
+    if BattleModel.score-show-right-foot : PageButton {
+        x: root.width - root.edge - self.width;
+        y: 97.0 * Theme.vh - self.height;
+        variant: ButtonVariant.small;
+        label: "AWARDS";
+        activated => { BattleModel.score-right-foot-clicked(); }
+    }
+}
+
+component PauseMainBody inherits Rectangle {
+    in property <bool> leaving: false;
+    property <length> button-width: min(400px, 30 * Theme.vw) - 16px;
+    property <length> rows-height: BattleModel.pause-main-rows.length * Theme.button-height
+        + max(0, BattleModel.pause-main-rows.length - 1) * Theme.bfe-gap + 8px;
+    property <length> pad-top: 7 * Theme.vh;
+    property <length> pad-bottom: 6 * Theme.vh + max(34px, min(46px, 4.6 * Theme.vh));
+    property <length> avail-height: root.height - root.pad-top - root.pad-bottom;
+    property <length> head-body-gap: 5 * Theme.vh;
+
+    m-pause := VerticalLayout { visible: false; x: 0px; y: 0px; for item in BattleModel.pause-main-rows: PageButton { label: item.label; } }
+
+    heading := PageTitle {
+        x: (root.width - self.width) / 2;
+        y: root.pad-top + (root.avail-height - (self.height + root.head-body-gap + root.rows-height)) / 2;
+        title: "GAME PAUSED";
+        motion-leaving: root.leaving;
+    }
+
+    VerticalLayout {
+        x: (root.width - self.width) * 0.5;
+        y: heading.y + heading.height + root.head-body-gap + 4px;
+        width: min(max(root.button-width, m-pause.preferred-width), 86 * Theme.vw - 16px);
+        spacing: Theme.bfe-gap;
+
+        for item[idx] in BattleModel.pause-main-rows : PageButton {
+            width: parent.width;
+            label: item.label;
+            disabled: !item.enabled;
+            motion-leaving: root.leaving;
+            // Under the YES/NO popup or while leaving, rows take no input.
+            interactive: !root.leaving && BattleModel.pause-subscreen != "confirm";
+            highlighted: item.highlighted;
+            selected => { if (!root.leaving) { BattleModel.pause-row-hovered(idx); } }
+            activated => { if (!root.leaving) { BattleModel.pause-row-activated(idx); } }
+        }
+    }
+}
+
+component PauseOptionsBody inherits Rectangle {
+    in property <bool> leaving: false;
+    property <length> button-width: min(400px, 30 * Theme.vw) - 16px;
+    property <length> rows-height: 5 * Theme.button-height + 4 * Theme.bfe-gap + 8px;
+    property <length> pad-top: 7 * Theme.vh;
+    property <length> pad-bottom: 6 * Theme.vh + max(34px, min(46px, 4.6 * Theme.vh));
+    property <length> avail-height: root.height - root.pad-top - root.pad-bottom;
+    property <length> head-body-gap: 5 * Theme.vh;
+
+    m-popt := VerticalLayout { visible: false; x: 0px; y: 0px; for label in ["GAME OPTIONS", "VIDEO OPTIONS", "AUDIO OPTIONS", "CONTROL OPTIONS", "CONTROLLER OPTIONS"]: PageButton { label: label; } }
+
+    heading := PageTitle {
+        x: (root.width - self.width) / 2;
+        y: root.pad-top + (root.avail-height - (self.height + root.head-body-gap + root.rows-height)) / 2;
+        title: "OPTIONS";
+        motion-leaving: root.leaving;
+    }
+
+    VerticalLayout {
+        x: (root.width - self.width) * 0.5;
+        y: heading.y + heading.height + root.head-body-gap + 4px;
+        width: min(max(root.button-width, m-popt.preferred-width), 86 * Theme.vw - 16px);
+        spacing: Theme.bfe-gap;
+
+        for label[idx] in [
+            "GAME OPTIONS",
+            "VIDEO OPTIONS",
+            "AUDIO OPTIONS",
+            "CONTROL OPTIONS",
+            "CONTROLLER OPTIONS",
+        ] : PageButton {
+            width: parent.width;
+            label: label;
+            motion-leaving: root.leaving;
+            interactive: !root.leaving;
+            highlighted: (root.leaving || !BattleModel.pause-back-focused) && BattleModel.pause-option-focused == idx;
+            selected => { if (!root.leaving) { BattleModel.pause-option-hovered(idx); } }
+            activated => { if (!root.leaving) { BattleModel.pause-option-activated(idx); } }
+        }
+    }
+}
+
+component PausePlayerListBody inherits Rectangle {
+    in property <bool> leaving: false;
+    property <length> pad-top: 7 * Theme.vh;
+    property <length> pad-bottom: 6 * Theme.vh + max(34px, min(46px, 4.6 * Theme.vh));
+    clock := MotionClock {}
+    property <bool> body-moves: root.leaving || clock.entering || clock.leaving;
+    property <float> body-p: (root.leaving || clock.leaving) ? Motion.body-out : Motion.body-in;
+
+    heading := PageTitle {
+        x: (root.width - self.width) / 2;
+        y: root.pad-top;
+        title: "PLAYER LIST";
+        motion-leaving: root.leaving;
+    }
+
+    Rectangle {
+        x: (root.width - Theme.bfe-page-frame) / 2;
+        y: heading.y + heading.height + Theme.head-gap;
+        width: Theme.bfe-page-frame;
+        height: root.height - self.y - root.pad-bottom;
+        opacity: !root.body-moves ? 1 : (root.leaving || clock.leaving) ? 1 - root.body-p : root.body-p;
+        transform-scale-x: !root.body-moves ? 1 : (root.leaving || clock.leaving) ? 1 - 0.03 * root.body-p : 0.97 + 0.03 * root.body-p;
+        transform-scale-y: self.transform-scale-x;
+
+        PageList {
+            x: 0px;
+            y: !root.body-moves || root.leaving || clock.leaving ? 0px : (1 - root.body-p) * 2 * Theme.vh;
+            width: parent.width;
+            height: parent.height;
+            disabled: root.leaving;
+            columns: [1];
+            entries: BattleModel.pause-players;
+            selected-index: BattleModel.pause-selected-player;
+            chosen(idx) => { if (!root.leaving) { BattleModel.pause-player-selected(idx); } }
+        }
+    }
+}
+
+export component BattlePauseScreen inherits Rectangle {
+    property <bool> pause-main-active: !OptionsModel.battle-open
+        && (BattleModel.pause-subscreen == "main" || BattleModel.pause-subscreen == "confirm");
+    property <bool> pause-options-active: !OptionsModel.battle-open && BattleModel.pause-subscreen == "options";
+    property <bool> pause-players-active: !OptionsModel.battle-open && BattleModel.pause-subscreen == "playerlist";
+    property <bool> pause-optpage-leaving: !OptionsModel.battle-open
+        && (Motion.leaving-panel == "pause:game"
+            || Motion.leaving-panel == "pause:video"
+            || Motion.leaving-panel == "pause:audio"
+            || Motion.leaving-panel == "pause:controls"
+            || Motion.leaving-panel == "pause:page");
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    if !BattleModel.pause-open && BattleModel.waiting-prompt-visible : PageText {
+        x: 0px;
+        y: (parent.height - self.height) * 0.5;
+        width: parent.width;
+        role: TextRole.prompt;
+        text: "CLICK TO RESUME";
+        opacity: BattleModel.waiting-prompt-opacity;
+    }
+
+    // Kept while it leaves after closing (motion.slint), its parts going out as a screen's do.
+    if BattleModel.pause-open || Motion.leaving-drawing == "pause" : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        // The menus come up over the battle in a quarter second, and go in one (motion.slint).
+        pause-clock := MotionClock {}
+        opacity: pause-clock.leaving ? 1 - Motion.page-out : pause-clock.entering ? Motion.page-in : 1;
+
+        PagePattern { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+        PageScrim { x: 0px; y: 0px; width: parent.width; height: parent.height; overlay: true; }
+        // Single persistent dim layer over the pause overlay so playerlist and option pages glide
+        // smoothly in and out over 0.45s without 1-frame snap flashes.
+        PageDim {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            dimmed: BattleModel.pause-subscreen == "playerlist" || OptionsModel.battle-open;
+        }
+        PageBrand { x: Theme.bfe-edge; y: 2.6 * Theme.vh + 9px; }
+
+        if root.pause-main-active || Motion.leaving-panel == "pause:main" : PauseMainBody {
+            z: root.pause-main-active ? 0 : -1;
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            leaving: !root.pause-main-active;
+        }
+
+        if root.pause-options-active || Motion.leaving-panel == "pause:options" : PauseOptionsBody {
+            z: root.pause-options-active ? 0 : -1;
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            leaving: !root.pause-options-active;
+        }
+
+        if root.pause-players-active || Motion.leaving-panel == "pause:playerlist" : PausePlayerListBody {
+            z: root.pause-players-active ? 0 : -1;
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            leaving: !root.pause-players-active;
+        }
+
+        if OptionsModel.battle-open || root.pause-optpage-leaving : OptionsScreenHost {
+            z: OptionsModel.battle-open ? 0 : -1;
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            backdrop: false;
+            panel-leaving: !OptionsModel.battle-open;
+        }
+
+        if !OptionsModel.battle-open : PageButton {
+            x: (parent.width - Theme.bfe-page-frame) / 2;
+            y: parent.height - Theme.footer-bottom - self.height;
+            label: "BACK";
+            variant: ButtonVariant.small;
+            motion-role: MotionRole.foot;
+            motion-steady: Motion.leaving-panel != "";
+            focus-on-hover: false;
+            highlighted: BattleModel.pause-back-focused;
+            accept-sound: MenuSound.exit;
+            selected => { BattleModel.pause-back-hovered(); }
+            activated => { BattleModel.pause-back-activated(); }
+        }
+
+        if BattleModel.theme-picker-open : TouchArea {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            clicked => { BattleModel.theme-picker-open = false; }
+        }
+
+        // Under the confirmation popup the picker is drawn sharp on the modal layer instead (BattleModalScreen),
+        // it above the blurred page.
+        if BattleModel.pause-subscreen != "confirm" && !Motion.popup-closing : ThemePicker {
+            x: parent.width - Theme.bfe-edge - self.width;
+            y: 18px;
+            current-index <=> BattleModel.theme-index;
+            open <=> BattleModel.theme-picker-open;
+            theme-selected(idx) => { BattleModel.pause-theme-changed(idx); }
+        }
+    }
+}
+
+export component BattleModalScreen inherits Rectangle {
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    // Dialogs of an option page opened over the paused battle (key capture, credits-style notices).
+    if BattleModel.pause-open && OptionsModel.battle-open && (OptionsModel.modal-open || Motion.popup-closing) : OptionsModalOverlay {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: Theme.popup-backdrop.transparentize(OptionsModel.modal-open ? 1 - Motion.popup-fade : Motion.popup-out);
+    }
+
+    // The question fades in with its box and out again when answered (motion.slint).
+    if BattleModel.pause-open && (BattleModel.pause-subscreen == "confirm" || Motion.popup-closing) : Rectangle {
+        property <bool> asking: BattleModel.pause-subscreen == "confirm";
+        width: 100%;
+        height: 100%;
+        background: Theme.popup-backdrop.transparentize(self.asking ? 1 - Motion.popup-fade : Motion.popup-out);
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+
+        ThemePicker {
+            x: parent.width - Theme.bfe-edge - self.width;
+            y: 18px;
+            current-index <=> BattleModel.theme-index;
+            open <=> BattleModel.theme-picker-open;
+            theme-selected(idx) => { BattleModel.pause-theme-changed(idx); }
+        }
+
+        PopupBox {
+            x: (parent.width - self.width) * 0.5;
+            y: (parent.height - self.height) * 0.5;
+            message: BattleModel.pause-confirm-message;
+            accept-label: "YES";
+            cancel-label: "NO";
+            selected-button: BattleModel.pause-confirm-focused-button;
+            button-hovered(i) => { if (parent.asking) { BattleModel.pause-confirm-hovered(i); } }
+            accepted => { if (parent.asking) { BattleModel.pause-confirm-accepted(); } }
+            cancelled => { if (parent.asking) { BattleModel.pause-confirm-cancelled(); } }
+        }
+    }
+}
+
+component BattleChat inherits Rectangle {
+    property <length> size: clamp(1.5 * Theme.vw, 14px, 22px);
+    width: min(650px, 85 * Theme.vw);
+    height: content.preferred-height;
+    background: transparent;
+    content := VerticalLayout {
+        spacing: 0px;
+        padding: 0px;
+        for line in BattleModel.chat-lines: Text {
+            text: line.text;
+            color: line.color;
+            font-family: Theme.font-family;
+            font-weight: 400;
+            font-size: root.size;
+            letter-spacing: root.size * 0.02;
+            wrap: word-wrap;
+            min-height: root.size * 1.6;
+            vertical-alignment: center;
+        }
+        if BattleModel.chat-open: Surface {
+            chamfer: 0px;
+            height: root.size * 1.6 + 18px + 2 * Theme.bfe-panel-border.width;
+            prompt := Text {
+                x: 12px + Theme.bfe-panel-border.width;
+                height: parent.height;
+                text: BattleModel.chat-prompt;
+                color: BattleModel.chat-color;
+                font-family: Theme.font-family;
+                font-weight: 400;
+                font-size: root.size;
+                letter-spacing: root.size * 0.02;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                x: prompt.x + prompt.preferred-width + 2px;
+                width: (parent.width - 24px - 2 * Theme.bfe-panel-border.width) * 0.75;
+                height: parent.height;
+                clip: true;
+                background: transparent;
+                draft := Text {
+                    x: min(0px, parent.width - self.preferred-width - 2px);
+                    height: parent.height;
+                    text: BattleModel.chat-draft;
+                    color: BattleModel.chat-color;
+                    font-family: Theme.font-family;
+                    font-weight: 400;
+                    font-size: root.size;
+                    letter-spacing: 0px;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    x: draft.x + draft.preferred-width;
+                    y: (parent.height - root.size * 1.6) / 2;
+                    width: 1px;
+                    height: root.size * 1.6;
+                    background: BattleModel.chat-color;
+                    visible: BattleModel.chat-caret-visible;
+                }
+            }
+        }
+    }
+}
+
+export component BattleScreen inherits Rectangle {
+    public pure function controls-at(px: length, py: length) -> bool {
+        if (BattleModel.spectate-available && px >= self.width - 170px && py >= self.height - 46px) {
+            return true;
+        }
+        if (BattleModel.pause-open) {
+            return true;
+        }
+        if (BattleModel.scoreboard-visible && BattleModel.page-score-look) {
+            return true;
+        }
+        if (BattleModel.spawn-visible && BattleModel.page-spawn-look) {
+            return true;
+        }
+        return false;
+    }
+
+    background: transparent;
+
+    if BattleModel.chat-open || BattleModel.chat-lines.length > 0: BattleChat {
+        x: parent.width * 0.03;
+        y: parent.height * 0.2;
+    }
+
+    if BattleModel.spawn-visible
+        && BattleModel.page-spawn-look
+        && !BattleModel.scoreboard-visible
+        && !BattleModel.pause-open : BattleSpawnScreen {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    if BattleModel.scoreboard-visible
+        && BattleModel.page-score-look
+        && !BattleModel.pause-open : BattleScoreboardScreen {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    if BattleModel.spectate-available : PageButton {
+        x: parent.width - self.width - 12px;
+        y: parent.height - self.height - 10px;
+        width: 150px;
+        height: 32px;
+        variant: ButtonVariant.small;
+        label: "Spectate [F6]";
+        activated => { BattleModel.spectate(); }
+    }
+
+    if BattleModel.spectator-mode != "" : Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 10px;
+        width: min(parent.width, 760px);
+        height: BattleModel.replay-status == "" ? 42px : 62px;
+        background: #10131bd9;
+        Text {
+            color: white;
+            font-family: Theme.font-family;
+            font-size: 14px;
+            text: (BattleModel.replay-status == "" ? "" : BattleModel.replay-status + "\n")
+                + BattleModel.spectator-mode + "    |    Left / Right: follow    F: free    M: map"
+                + (BattleModel.replay-status == "" ? "    F6: deploy" : "\nP: pause    [ / ]: speed    Page Up / Down: seek    F6: leave")
+                + (BattleModel.spectator-mode == "Free camera" ? "\nWASD: move    Mouse: look    Space / C: rise / descend    Shift: fast" : "");
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    if BattleModel.battle-notice != "" && !BattleModel.pause-open : PageText {
+        x: 0px;
+        y: (parent.height - self.height) * 0.5;
+        width: parent.width;
+        role: TextRole.prompt;
+        text: BattleModel.battle-notice;
+    }
+
+    if BattleModel.pause-open || BattleModel.waiting-prompt-visible || Motion.leaving-drawing == "pause" : BattlePauseScreen {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+    }
+
+}

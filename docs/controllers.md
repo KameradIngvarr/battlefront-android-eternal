@@ -1,0 +1,105 @@
+# Controller layouts (default)
+
+Battlefront Eternal reads Xbox, PlayStation (DualShock 4, DualSense), Switch Pro and most other USB and
+Bluetooth pads, and the Steam Deck's own controls. Buttons are named by their position, so the same
+place does the same thing on every pad: the bottom face button is A on Xbox, × on PlayStation and B on
+Switch. The defaults follow each game's own console controls. Every button can be changed in
+**Options > Controller Options > Button Layout**, per game and per seat; the stick dead zone, look
+sensitivity, response curve and acceleration, invert look, vibration and aim assist are on the same page.
+
+Glyph key: Xbox / PlayStation / Switch. LB/L1/L, RB/R1/R are the shoulder buttons; LT/L2/ZL, RT/R2/ZR the
+triggers; LS and RS a click of the left and right stick.
+
+## Both games, everywhere
+
+| Button | Action |
+| --- | --- |
+| Left stick | Move (on foot and driving); pitch and turn (flying) |
+| Right stick | Look and aim (on foot and driving); throttle (flying) |
+| RT / R2 / ZR | Primary fire |
+| LT / L2 / ZL | Secondary fire (2005 heroes: Force power) |
+| Y / △ / X | Use, enter and leave vehicles |
+| Back / Share / − | Tap: map. Hold: scoreboard |
+| Start / Options / + | Pause |
+
+## Star Wars: Battlefront (2004)
+
+```
+                 LT  secondary fire              RT  primary fire
+                 LB  switch secondary            RB  switch primary / position
+
+        Back  map (hold: scoreboard)       Start  pause
+                                                       Y  use / enter vehicle
+   Left stick  move                              X  reload        B  crouch (tap twice: prone)
+                                                       A  jump (jet pack)
+        D-pad  squad: up move out, down hold,     Right stick  look, click to zoom
+               left at ease, right follow me
+```
+
+| Button | On foot | Vehicle | Starfighter |
+| --- | --- | --- | --- |
+| A / × / B | Jump (again in the air: jet pack) | | Take off / land |
+| B / ○ / A | Crouch; tap twice quickly: prone | | |
+| X / □ / Y | Reload | | |
+| Y / △ / X | Use / enter vehicle | Leave vehicle | Leave vehicle |
+| LB / L1 / L | Switch secondary weapon | | |
+| RB / R1 / R | Switch primary weapon | Switch position | Switch position |
+| RS (click) | Zoom | Zoom | Zoom |
+| D-pad | Squad: move out, hold, at ease, follow me | same | same |
+
+## Star Wars: Battlefront II (2005)
+
+```
+                 LT  secondary fire / Force power      RT  primary fire
+                 LB  next secondary / saber block      RB  next primary / switch position
+
+        Back  map (hold: scoreboard)            Start  pause
+                                                        Y  use / enter vehicle
+   Left stick  move, click to sprint              X  reload         B  crouch (running: roll)
+                                                        A  jump
+        D-pad  up squad order, down target,       Right stick  look, click to zoom
+               left accept hero, right decline
+```
+
+| Button | On foot | Hero | Vehicle | Starfighter | Turret |
+| --- | --- | --- | --- | --- | --- |
+| A / × / B | Jump (jet pack: twice) | Jump (Force jump: twice) | Brake | Take off / land | |
+| B / ○ / A | Crouch; while running: roll | Crouch; while running: roll | | Evasive manoeuvre | |
+| X / □ / Y | Reload | Target | Target | Lock on / switch targets | Target |
+| Y / △ / X | Use / enter | Use / enter | Leave | Leave | Leave |
+| LB / L1 / L | Next secondary weapon | Saber block | | Loop | |
+| RB / R1 / R | Next primary weapon | Next Force power | Switch position | Switch position | Switch position |
+| LS (click) | Sprint | Sprint | Boost | Zoom | Zoom |
+| RS (click) | Zoom | Zoom | Zoom | Thrusters (boost) | Zoom |
+| D-pad up | Squad order | | Squad order | Squad order | |
+| D-pad down | Target an enemy | | | | |
+| D-pad left / right | Accept / decline a hero offer | same | same | same | same |
+
+## Feel
+
+| Setting | Default | Range |
+| --- | --- | --- |
+| Stick dead zone | 18% | 0 to 50% |
+| Look sensitivity | 100% | 20 to 220% |
+| Look response curve | 2.0 (small pushes aim finely, a full push turns at full speed) | 1.0 (linear) to 3.0 |
+| Look acceleration | 40% faster after holding the stick fully over for 0.4 s | 0 to 100% |
+| Invert look | Off | |
+| Vibration | Medium (Linux and Windows) | Off, Low, Medium, High. Dual-motor pulses scale by weapon class, incoming damage, explosion distance, vehicle crashes, hard landings, saber clashes, Force powers, and one firm pulse on death, and cut to zero on pause, battle exit, focus loss, or disconnect |
+| Aim assist | On: in Instant Action the reticle slows over a visible enemy, gently follows it while you move and bends a shot slightly toward it; online only the slowdown, and only on servers that allow it | |
+| Menu confirm | Bottom face button (A / × / B) | Bottom or Right (B / ○ / A), useful for Nintendo-style A-to-confirm menus without changing battle bindings |
+
+The menus work with the pad too: the D-pad moves, the confirm button selects, the opposite face button goes back, the right stick moves a pointer for anything else, and text boxes take letters from the D-pad.
+
+## Nintendo Switch Pro Controller and platform notes
+
+Buttons follow physical position on every platform, and the interface shows Nintendo glyphs (`B`, `A`, `Y`, `X`, `L`, `R`, `ZL`, `ZR`, `−`, `+`):
+
+- **Linux (`hid-nintendo` USB and Bluetooth):** positional mapping with digital `ZL`/`ZR` triggers and kernel `evdev` force-feedback rumble. When Steam Input manages the controller, Battlefront Eternal honours `SDL_GAMECONTROLLER_IGNORE_DEVICES` and reads Steam's virtual pad instead so inputs are never doubled.
+- **Windows (`Windows.Gaming.Input` / `RawGameController`):** positional mapping with Nintendo glyphs; direct `RawGameController` force feedback is not exposed by `gilrs`, so rumble on Windows Switch Pro uses Steam Input's virtual Xbox pad.
+- **macOS (`IOKit`):** positional mapping with Nintendo glyphs; `gilrs` does not expose macOS force feedback.
+
+Players with existing custom button rebinds in `controller-settings.json` keep their saved physical-button-to-action assignments automatically on upgrade; untouched defaults adopt the updated 2005 on-foot layout (`X / □ / Y` Reload, `RB / R1 / R` Next primary, `LB / L1 / L` Next secondary).
+
+## Tried so far
+
+The controller support has been played with virtual Xbox and Nintendo Switch Pro controllers on Linux (`uinput`, including kernel `EV_FF` rumble verification): the menus in both themes, both games' spawn screens and battles on foot, in vehicles and in starfighters, and the controller options and button layout pages. Real physical controllers on Linux, Windows, macOS and the Steam Deck have not been tried yet; reports of how yours behaves are welcome ([how to report](../CONTRIBUTING.md)). The settings are saved in `controller-settings.json` beside the player's other settings, only once one changes ([desktop app](desktop.md#controllers)).

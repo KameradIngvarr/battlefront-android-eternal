@@ -1,0 +1,7 @@
+# The Rust release that builds the game, the server and the tools here.
+# rustup reads this file for every cargo command run under rust/ and
+# installs this release on first use; CI and the release builds use it too
+# (build/ci/install-rust.sh), so every build uses the same compiler.
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"

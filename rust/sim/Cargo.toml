@@ -1,0 +1,33 @@
+[package]
+name = "sim"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+# The world simulation library (`bfe_sim`): collision queries, soldier movement,
+# pose sampling, and the entity store (`docs/sim-store.md`).
+[lib]
+name = "bfe_sim"
+
+[build-dependencies]
+sim-gen = { path = "../sim-gen" }
+
+[dependencies]
+sha2 = "0.10"
+bfe-family = { path = "../bfe-family" }
+bfe-presentation = { path = "../bfe-presentation" }
+bfe-script = { path = "../bfe-script" }
+bfe-wide = { path = "../bfe-wide" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+bfe-pose = { path = "../bfe-pose" }
+audio-control = { path = "../audio-control" }
+content = { path = "../content" }
+flate2 = "1"
+v8math = { path = "../v8math" }
+three = { path = "../three" }
+jsrt = { path = "../jsrt" }
+
+[dev-dependencies]
+bfe-test-alloc = { path = "../bfe-test-alloc" }

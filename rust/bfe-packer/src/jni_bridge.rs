@@ -1,6 +1,7 @@
 //! JNI entrypoints for the standalone Android Packer APK (`com.battlefront.eternal.packer.NativePacker`).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use bfe_family::GameFamily;
 use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
@@ -169,24 +170,31 @@ pub extern "system" fn Java_com_battlefront_eternal_packer_NativePacker_nativeEx
         None
     };
 
-    let mut last_emit = 0u64;
+    let mut last_emit: Option<Instant> = None;
     let res = export_pack(&inputs, &out, tools.as_deref(), |phase, file, done, total| {
-        if !listener.is_null() && (done == total || done.saturating_sub(last_emit) >= 512 * 1024) {
-            last_emit = done;
-            if let (Ok(jp), Ok(jf)) = (env.new_string(phase), env.new_string(file)) {
-                let _ = env.call_method(
-                    &listener,
-                    "onProgress",
-                    "(Ljava/lang/String;Ljava/lang/String;JJ)V",
-                    &[
-                        JValue::Object(&jp),
-                        JValue::Object(&jf),
-                        JValue::Long(done as i64),
-                        JValue::Long(total as i64),
-                    ],
-                );
-            }
+        // A fast export can otherwise enqueue updates for every chunk of data.
+        if listener.is_null()
+            || last_emit.is_some_and(|last| last.elapsed() < Duration::from_millis(350))
+        {
+            return Ok(());
         }
+        last_emit = Some(Instant::now());
+        let _ = env.with_local_frame(2, |env| -> jni::errors::Result<()> {
+            let phase = env.new_string(phase)?;
+            let file = env.new_string(file)?;
+            env.call_method(
+                &listener,
+                "onProgress",
+                "(Ljava/lang/String;Ljava/lang/String;JJ)V",
+                &[
+                    JValue::Object(&phase),
+                    JValue::Object(&file),
+                    JValue::Long(done as i64),
+                    JValue::Long(total as i64),
+                ],
+            )?;
+            Ok(())
+        });
         Ok(())
     });
 

@@ -7,6 +7,7 @@ def repoToolsDir = file("${projectDir}/../../tools")
 def syncedToolsDir = file("${projectDir}/src/main/python/bfe_tools")
 
 def syncBfeTools = tasks.register('syncBfeTools', Sync) {
+    from('src/main/python-tool-package')
     from(repoToolsDir) {
         include '*.py'
         include 'content-version.json'
@@ -70,6 +71,7 @@ android {
 chaquopy {
     defaultConfig {
         version = '3.12'
+        extractPackages('bfe_tools')
     }
 }
 

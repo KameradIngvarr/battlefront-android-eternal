@@ -9,7 +9,10 @@ from pathlib import Path
 
 from java import jclass
 
-_TOOLS_DIR = Path(__file__).resolve().parent / "bfe_tools"
+# Importing the package extracts the tools for filesystem access by the pipeline.
+import bfe_tools
+
+_TOOLS_DIR = Path(bfe_tools.__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
@@ -123,7 +126,8 @@ def _run_tool_in_process(tools_dir, script_name, args, env_overrides, handle_lin
                 count = int(_native().nativeUpscaleHud(str(common), scale))
                 handle_line(f"  raster HUD: {count} lossless WebP atlases at {scale}x")
             else:
-                runpy.run_path(str(tools_dir / script_name), run_name="__main__")
+                # Chaquopy's path hook treats even individual script paths as import locations.
+                runpy.run_module(Path(script_name).stem, run_name="__main__", alter_sys=True)
         except SystemExit as exc:
             code = exc.code
             if code is None:

@@ -90,16 +90,9 @@ fn main() {
 
     let embed_py = env::var_os("CARGO_FEATURE_EMBED_PYTHON").is_some();
     let py_rs = if embed_py {
-        let zip_path = env::var("BFE_EMBED_PYTHON_ZIP")
+        let zip_path = env::var_os("BFE_EMBED_PYTHON_ZIP")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                manifest_dir
-                    .join("..")
-                    .join("..")
-                    .join("..")
-                    .join(".tmp")
-                    .join("python-3.12.9-embed-amd64.zip")
-            });
+            .expect("set BFE_EMBED_PYTHON_ZIP to the Python ZIP for the Cargo target");
         let abs_zip = fs::canonicalize(&zip_path).unwrap_or_else(|e| {
             panic!(
                 "embed-python feature requires embedded python zip at {}: {e}",
@@ -107,8 +100,8 @@ fn main() {
             )
         });
         println!("cargo:rerun-if-changed={}", abs_zip.display());
-        let py_meta = fs::metadata(&abs_zip).unwrap();
-        fnv1a_update(&mut h2, &py_meta.len().to_le_bytes());
+        let python_zip = fs::read(&abs_zip).expect("read embedded Python ZIP");
+        fnv1a_update(&mut h2, &python_zip);
         format!(
             "pub const EMBED_PYTHON_ZIP: &[u8] = include_bytes!({:?});\n",
             abs_zip.to_string_lossy()

@@ -1,9 +1,6 @@
-//! Extraction of bundled `tools/` scripts (and, on Windows `embed-python` builds,
-//! the self-contained CPython 3.12 embeddable runtime).
+//! Extraction of bundled `tools/` scripts and the optional bundled CPython runtime.
 
 use std::fs;
-#[cfg(feature = "embed-python")]
-use std::fs::File;
 #[cfg(feature = "embed-python")]
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -86,25 +83,42 @@ fn extract_tools_bundle(tools_dir: &Path) -> Result<(), String> {
 
 #[cfg(feature = "embed-python")]
 fn extract_embedded_python(py_dir: &Path) -> Result<PathBuf, String> {
-    let marker = py_dir.join(".extracted-ok");
-    let exe = py_dir.join("python.exe");
-    if marker.is_file() && exe.is_file() {
+    let executable = if cfg!(windows) { "python.exe" } else { "bin/python3" };
+    let exe = py_dir.join(executable);
+    let ready = || py_dir.join(".extracted-ok").is_file() && exe.is_file();
+    if ready() {
         return Ok(exe);
     }
-    fs::create_dir_all(py_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", py_dir.display()))?;
-    extract_zip_entries(EMBED_PYTHON_ZIP, py_dir)?;
 
-    // Ensure embeddable Python discovers `tools/` modules cleanly and enables stdlib site paths.
-    let pth_path = py_dir.join("python312._pth");
-    fs::write(&pth_path, "python312.zip\n.\n../tools\nimport site\n")
-        .map_err(|e| format!("Failed writing {}: {e}", pth_path.display()))?;
-
-    if !exe.is_file() {
-        return Err("Embedded python.exe missing after extraction.".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let staged = py_dir.with_extension(format!("tmp-{}-{stamp}", std::process::id()));
+    fs::create_dir(&staged).map_err(|e| format!("Failed creating {}: {e}", staged.display()))?;
+    let result = (|| -> Result<(), String> {
+        extract_zip_entries(EMBED_PYTHON_ZIP, &staged)?;
+        if !staged.join(executable).is_file() {
+            return Err(format!("Embedded Python is missing {executable}"));
+        }
+        // Support the older official Windows embeddable ZIP as well.
+        let pth = staged.join("python312._pth");
+        if pth.is_file() {
+            fs::write(&pth, "python312.zip\n.\n../tools\nimport site\n")
+                .map_err(|e| format!("Failed writing {}: {e}", pth.display()))?;
+        }
+        fs::write(staged.join(".extracted-ok"), TOOLS_HASH)
+            .map_err(|e| format!("Failed writing Python marker: {e}"))?;
+        match fs::rename(&staged, py_dir) {
+            Ok(()) => Ok(()),
+            Err(_) if ready() => Ok(()),
+            Err(e) => Err(format!("Failed installing {}: {e}", py_dir.display())),
+        }
+    })();
+    if staged.exists() {
+        let _ = fs::remove_dir_all(&staged);
     }
-    fs::write(&marker, TOOLS_HASH)
-        .map_err(|e| format!("Failed writing python marker: {e}"))?;
+    result?;
     Ok(exe)
 }
 
@@ -159,6 +173,8 @@ fn extract_zip_entries(zip: &[u8], dest_dir: &Path) -> Result<(), String> {
         let name_len = u16_at(zip, pos + 28)? as usize;
         let extra_len = u16_at(zip, pos + 30)? as usize;
         let comment_len = u16_at(zip, pos + 32)? as usize;
+        #[cfg(unix)]
+        let executable = (u32_at(zip, pos + 38)? >> 16) & 0o111 != 0;
         let local_off = u32_at(zip, pos + 42)? as usize;
 
         let name = std::str::from_utf8(
@@ -173,7 +189,7 @@ fn extract_zip_entries(zip: &[u8], dest_dir: &Path) -> Result<(), String> {
         }
         let mut target = dest_dir.to_path_buf();
         for seg in name.split('/') {
-            if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.contains(['\\', ':']) {
                 return Err(format!("Unsafe zip entry path: {name}"));
             }
             target.push(seg);
@@ -202,9 +218,16 @@ fn extract_zip_entries(zip: &[u8], dest_dir: &Path) -> Result<(), String> {
             }
             _ => return Err(format!("Unsupported compression method {method} for {name}")),
         };
-        if let Ok(mut out_file) = File::create(&target) {
-            std::io::Write::write_all(&mut out_file, &decoded)
-                .map_err(|e| format!("Failed writing {}: {e}", target.display()))?;
+        if decoded.len() != uncomp_size {
+            return Err(format!("Wrong uncompressed size for {name}"));
+        }
+        fs::write(&target, decoded)
+            .map_err(|e| format!("Failed writing {}: {e}", target.display()))?;
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("Failed making {} executable: {e}", target.display()))?;
         }
     }
     Ok(())

@@ -85,6 +85,30 @@ cargo build --release -p bfe-packer
 
 Output binary: `rust/target/release/bfe-packer` (or `bfe-packer.exe` on Windows).
 
+To bundle CPython in the x86-64 packer, build a runtime ZIP for the target OS and
+pass its absolute path as `BFE_EMBED_PYTHON_ZIP` to Cargo. The helper uses the
+same pinned CPython release and SHA-256 checksums as the desktop toolchain.
+
+On Windows (PowerShell):
+
+```powershell
+python build/native/bundle-packer-python.py x86_64-pc-windows-msvc release/packer-python-win-x64.zip
+$env:BFE_EMBED_PYTHON_ZIP = (Resolve-Path release/packer-python-win-x64.zip).Path
+cargo build --manifest-path rust/Cargo.toml --release --locked -p bfe-packer --bin bfe-packer --features embed-python
+```
+
+On Linux:
+
+```sh
+python3 build/native/bundle-packer-python.py x86_64-unknown-linux-gnu release/packer-python-linux-x64.zip
+BFE_EMBED_PYTHON_ZIP="$PWD/release/packer-python-linux-x64.zip" \
+  cargo build --manifest-path rust/Cargo.toml --release --locked -p bfe-packer --bin bfe-packer --features embed-python
+```
+
+The resulting packer selects its bundled Python automatically. `--python`
+still allows an explicit override.
+Enhanced Sound has its own optional Python and FFmpeg dependencies.
+
 ### 3. Build the On-Device Android Packer APK (`android-packer`)
 
 ```sh

@@ -16,7 +16,7 @@ A native Android port of **[Battlefront Eternal](https://github.com/centrevillet
   - Multi-touch gameplay overlay (`TouchOverlayView`): virtual movement thumbstick, right-side look zone, floating drag-to-aim and fixed fire buttons, weapon/secondary/stance/zoom/block controls, and compact Hero Offer bar (`ACCEPT` / `DECLINE` with countdown).
   - In-app `.bfepack` importer supporting SWBF1, SWBF2, or dual-game packs stored privately in app storage.
 - **Portable `.bfepack` Content Builders**
-  - **Desktop CLI / interactive builder (`rust/bfe-packer`)**: standalone Windows and Linux executable that extracts and converts your local SWBF1/SWBF2 installation into a portable `.bfepack` archive for Android.
+  - **Desktop CLI / interactive builder (`rust/bfe-packer`)** extracts and converts your local SWBF1/SWBF2 installation into a portable `.bfepack` archive. The Windows and Linux x86-64 bundles include Python for standard packing.
   - **On-device Android Packer (`android-packer/`)**: standalone Android app (`com.battlefront.eternal.packer`) combining Chaquopy Python 3.12 with `libbfe_packer.so` (`arm64-v8a`, `x86_64`) to build `.bfepack` archives directly on a phone or tablet.
 
 ---
@@ -24,14 +24,13 @@ A native Android port of **[Battlefront Eternal](https://github.com/centrevillet
 ## Quick Start (Players)
 
 1. **Obtain a `.bfepack` archive from your own game copy** *(one-time setup)*:
-   - On **Windows / Linux**, run `bfe-packer`:
+   - On **Windows / Linux**, use `BattlefrontEternal-Packer-win-x64.exe` or `BattlefrontEternal-Packer-linux-x64`, respectively. Open the packer without arguments for interactive setup, or pass the root of the full game installation on the command line. The following examples use the source build's executable name, `bfe-packer`:
      ```sh
      bfe-packer --swbf2 /path/to/SWBF2 --out Battlefront-Eternal-SWBF2.bfepack
      # or combine both games into one archive:
      bfe-packer --swbf1 /path/to/SWBF1 --swbf2 /path/to/SWBF2 --out Battlefront-Eternal-content.bfepack
      ```
-     Running `bfe-packer` with no arguments opens interactive folder selection on Windows or prompts in the terminal.
-   - Or install **BFE Packer** (`android-packer`) on Android, point it to your copied game directory, and let it package the `.bfepack`.
+   - On **Android**, install the current **BFE Packer** APK (`BattlefrontEternal-Packer-v0.1.0-fixed.apk`) and select the copied game folder. Copy the complete `GameData` directory, including the original game executable.
 2. **Install the Android game APK** (`BattlefrontEternal-Rust-v0.1.0-arm64.apk`, Android 9.0 / API 28+, `arm64-v8a`, OpenGL ES 3.0+).
 3. **Import your `.bfepack`** when prompted (or from the setup/content screen). Once extracted into the app's private storage, menus and Instant Action / Multiplayer launch directly.
 
@@ -59,7 +58,7 @@ A native Android port of **[Battlefront Eternal](https://github.com/centrevillet
 - **`cargo-ndk`**: `cargo install cargo-ndk`
 - **Android SDK & NDK r27** (platform API 28–35; verified with NDK `27.2.12479018`)
 - **JDK 21** (required by Android Gradle Plugin `9.1.1` / Gradle `9.3.1`)
-- **Python 3** (used at `.bfepack` build time by `bfe-packer`; embedded via Chaquopy in `android-packer/`)
+- **Python 3.12+** for preparing desktop runtime bundles or running a desktop packer built without `embed-python`. The bundled desktop packers and Android packer provide their own Python.
 
 ### 1. Build the Android Game APK (`arm64-v8a`)
 

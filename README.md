@@ -31,7 +31,7 @@ A native Android port of **[Battlefront Eternal](https://github.com/centrevillet
      bfe-packer --swbf1 /path/to/SWBF1 --swbf2 /path/to/SWBF2 --out Battlefront-Eternal-content.bfepack
      ```
    - On **Android**, install the current **BFE Packer** APK (`BattlefrontEternal-Packer-v0.1.0-fixed.apk`) and select the copied game folder. Copy the complete `GameData` directory, including the original game executable.
-2. **Install the Android game APK** (`BattlefrontEternal-Rust-v0.1.0-arm64.apk`, Android 9.0 / API 28+, `arm64-v8a`, OpenGL ES 3.0+).
+2. **Install the Android game APK** (`BattlefrontEternal-Rust-v0.1.1-arm64.apk`, Android 9.0 / API 28+, `arm64-v8a`, OpenGL ES 3.0+).
 3. **Import your `.bfepack`** when prompted (or from the setup/content screen). Once extracted into the app's private storage, menus and Instant Action / Multiplayer launch directly.
 
 ---

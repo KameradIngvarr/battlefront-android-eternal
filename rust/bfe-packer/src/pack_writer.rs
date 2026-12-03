@@ -2,7 +2,7 @@
 //! `bfe-desktop::archive` (`battlefront-eternal-content`, `battlefront-eternal-swbf2-content`,
 //! and v2 `battlefront-eternal-content-pack`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -763,12 +763,78 @@ fn plan_game(
 }
 
 fn manifest_bytes(manifest: &ArchiveManifest) -> Result<Vec<u8>, String> {
+    check_case_aliases(&manifest.files)?;
     let bytes = serde_json::to_vec(manifest)
         .map_err(|e| format!("Failed serializing manifest: {e}"))?;
     if bytes.len() as u64 > MAX_MANIFEST {
         return Err("Content manifest exceeds 64 MiB limit.".to_string());
     }
     Ok(bytes)
+}
+
+// Keep new exports readable by clients that require every case variant to
+// point directly to the first spelling, even when an older importer is used.
+fn check_case_aliases(files: &[ManifestFileEntry]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    let mut first_by_path = BTreeMap::new();
+    for file in files {
+        if !seen.insert(file.path.as_str()) {
+            return Err(format!("Cannot export duplicate path: {}", file.path));
+        }
+        let key = file.path.to_lowercase();
+        let Some(first) = first_by_path.get(&key).copied() else {
+            first_by_path.insert(key, file);
+            continue;
+        };
+        if first.link_to.is_some()
+            || file.link_to.as_deref() != Some(first.path.as_str())
+            || file.size != first.size
+            || file.sha256 != first.sha256
+        {
+            return Err(format!(
+                "Cannot export conflicting case variants: {} and {}",
+                first.path, file.path
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_writer_requires_case_aliases_to_target_the_stored_spelling() {
+        let stored_path = "maps/nab1/vehicles/nab1c/textures/IMP_blasterrifle_icon.png";
+        let alias_path = "maps/nab1/vehicles/nab1c/textures/imp_blasterrifle_icon.png";
+        let stored = ManifestFileEntry {
+            path: stored_path.to_owned(),
+            size: 1,
+            mtime: None,
+            link_to: None,
+            hardlink: None,
+            sha256: hex_encode(&Sha256::digest(b"a")),
+        };
+        let alias = ManifestFileEntry {
+            path: alias_path.to_owned(),
+            link_to: Some(stored_path.to_owned()),
+            ..stored.clone()
+        };
+        let mut manifest = ArchiveManifest {
+            format: ARCHIVE_FORMAT.to_owned(),
+            version: ARCHIVE_VERSION,
+            created: None,
+            source: None,
+            files: vec![stored, alias],
+        };
+        manifest_bytes(&manifest).unwrap();
+
+        manifest.files[0].link_to = Some("common/textures/weapon.png".to_owned());
+        manifest.files[1].link_to = manifest.files[0].link_to.clone();
+        let error = manifest_bytes(&manifest).unwrap_err();
+        assert!(error.contains(stored_path) && error.contains(alias_path), "{error}");
+    }
 }
 
 fn write_game_files(

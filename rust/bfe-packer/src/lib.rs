@@ -195,6 +195,42 @@ mod tests {
         assert_eq!(insp_both.games[1].family, GameFamily::Swbf2);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn case_variants_import_when_their_bytes_also_match_an_unrelated_path() {
+        let tmp = TempDir::new().unwrap();
+        let prepared_dir = tmp.path().join("prepared");
+        let bytes = b"shared texture";
+        populate_swbf1_tree(&prepared_dir, bytes);
+        let first = "maps/bes1/Texture.bin";
+        let variant = "maps/bes1/texture.bin";
+        fs::write(prepared_dir.join("common/textures/first.bin"), bytes).unwrap();
+        fs::write(prepared_dir.join(first), bytes).unwrap();
+        fs::write(prepared_dir.join(variant), bytes).unwrap();
+
+        let output = tmp.path().join("case-variants.bfepack");
+        export_pack(
+            &[ExportInput {
+                family: GameFamily::Swbf1,
+                prepared_dir,
+            }],
+            &output,
+            None,
+            |_, _, _, _| Ok(()),
+        )
+        .unwrap();
+        let imported = bfe_desktop::pack::import_pack_with_progress(
+            &output,
+            &tmp.path().join("imported"),
+            None,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(imported.content_dir.join(first)).unwrap(), bytes);
+        assert_eq!(fs::read(imported.content_dir.join(variant)).unwrap(), bytes);
+    }
+
     #[test]
     fn detect_game_install_distinguishes_swbf1_and_swbf2_from_any_depth() {
         let tmp = TempDir::new().unwrap();

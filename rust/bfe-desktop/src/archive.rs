@@ -1684,63 +1684,8 @@ pub(crate) fn plan_game_export(
         return Err("No prepared content files were found to export.".to_string());
     }
     let total: u64 = files.iter().map(|f| f.2).sum();
-
-    // Pass 1: size, mtime and hashes of every file, aliasing hardlinks and case variants.
-    let mut records: Vec<ManifestFileEntry> = Vec::new();
-    let mut crcs: BTreeMap<String, u32> = BTreeMap::new();
-    let mut inodes: BTreeMap<(u64, u64), usize> = BTreeMap::new();
-    let mut cases: BTreeMap<String, usize> = BTreeMap::new();
-    let mut done = 0u64;
-    for (rel, full, size, hl_key) in &files {
-        let meta = fs::symlink_metadata(full)
-            .map_err(|e| format!("Content changed while exporting: {} ({})", rel, e))?;
-        if !meta.is_file() || meta.len() != *size {
-            return Err(format!("Content changed while exporting: {}", rel));
-        }
-        let linked = hl_key.and_then(|k| inodes.get(&k).copied());
-        let variant = cases.get(&rel.to_lowercase()).copied();
-        let original = linked.or(variant);
-        let (sha256, crc) = if let Some(index) = linked {
-            // A hardlink shares its first path's bytes, so its hash is copied, not re-read.
-            done += *size;
-            progress("Checking content", rel, done, total)?;
-            (records[index].sha256.clone(), 0)
-        } else {
-            let (sha, crc) = hash_and_crc_file(full, |n| {
-                done += n;
-                progress("Checking content", rel, done, total)
-            })?;
-            (sha, crc)
-        };
-        let mut record = ManifestFileEntry {
-            path: rel.clone(),
-            size: *size,
-            mtime: mtime_ms(&meta),
-            link_to: None,
-            hardlink: None,
-            sha256,
-        };
-        if let Some(index) = original {
-            // `file.linkTo = original.linkTo || original.path; file.hardlink = !!linked`
-            let target = &records[index];
-            record.link_to = Some(
-                target
-                    .link_to
-                    .clone()
-                    .unwrap_or_else(|| target.path.clone()),
-            );
-            record.hardlink = Some(linked.is_some());
-        } else {
-            if let Some(key) = hl_key {
-                inodes.insert(*key, records.len());
-            }
-            cases.insert(rel.to_lowercase(), records.len());
-            crcs.insert(rel.clone(), crc);
-        }
-        records.push(record);
-    }
-
-    progress("Recording original source hashes", "", done, total)?;
+    let (records, crcs) = plan_archive_files(&files, total, progress)?;
+    progress("Recording original source hashes", "", total, total)?;
     let state_game = state.as_ref().and_then(|s| s.game.as_deref());
     let manifest = ArchiveManifest {
         format: match family {
@@ -1769,6 +1714,72 @@ pub(crate) fn plan_game_export(
         stored,
         _lock: swbf2_lock,
     })
+}
+
+fn plan_archive_files(
+    files: &[ContentFileRecord],
+    total: u64,
+    progress: &mut ExportProgress<'_>,
+) -> Result<(Vec<ManifestFileEntry>, BTreeMap<String, u32>), String> {
+    let mut records: Vec<ManifestFileEntry> = Vec::new();
+    let mut crcs: BTreeMap<String, u32> = BTreeMap::new();
+    let mut inodes: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+    let mut cases: BTreeMap<String, usize> = BTreeMap::new();
+    let mut case_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (rel, _, _, _) in files {
+        *case_counts.entry(rel.to_lowercase()).or_default() += 1;
+    }
+    let mut done = 0u64;
+    for (rel, full, size, hl_key) in files {
+        let meta = fs::symlink_metadata(full)
+            .map_err(|e| format!("Content changed while exporting: {} ({})", rel, e))?;
+        if !meta.is_file() || meta.len() != *size {
+            return Err(format!("Content changed while exporting: {}", rel));
+        }
+        let case_key = rel.to_lowercase();
+        let variant = cases.get(&case_key).copied();
+        // Case aliases must target the group's stored first spelling, even if
+        // that file already shares its inode with a path outside the group.
+        let store_case_original = variant.is_none() && case_counts[&case_key] > 1;
+        let linked = hl_key
+            .and_then(|k| inodes.get(&k).copied())
+            .filter(|_| !store_case_original);
+        let original = variant.or(linked);
+        let (sha256, crc) = if let Some(index) = linked {
+            // A hardlink shares its first path's bytes, so its hash is copied, not re-read.
+            done += *size;
+            progress("Checking content", rel, done, total)?;
+            (records[index].sha256.clone(), 0)
+        } else {
+            let (sha, crc) = hash_and_crc_file(full, |n| {
+                done += n;
+                progress("Checking content", rel, done, total)
+            })?;
+            (sha, crc)
+        };
+        let mut record = ManifestFileEntry {
+            path: rel.clone(),
+            size: *size,
+            mtime: mtime_ms(&meta),
+            link_to: None,
+            hardlink: None,
+            sha256,
+        };
+        if let Some(index) = original {
+            let target = &records[index];
+            record.link_to = Some(target.path.clone());
+            record.hardlink = Some(variant.is_none());
+        } else {
+            if let Some(key) = hl_key {
+                inodes.entry(*key).or_insert(records.len());
+            }
+            cases.insert(case_key, records.len());
+            crcs.insert(rel.clone(), crc);
+        }
+        records.push(record);
+    }
+
+    Ok((records, crcs))
 }
 
 /// Computes `(sha256_hex, crc32)` of `path` in a single streaming read, reporting each chunk.
@@ -2254,8 +2265,41 @@ pub(crate) fn random_hex_suffix() -> String {
 }
 
 #[cfg(test)]
-mod path_tests {
-    use super::safe_path;
+mod tests {
+    use super::{
+        fs, plan_archive_files, safe_path, validate_manifest_for, ArchiveManifest, GameFamily,
+        ARCHIVE_FORMAT, ARCHIVE_VERSION,
+    };
+
+    #[test]
+    fn case_alias_points_to_stored_spelling_even_if_it_shares_an_inode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = tmp.path().join("payload");
+        fs::write(&payload, b"{}").unwrap();
+        let files = [
+            ("audio/0-original.json", Some((1, 7))),
+            ("audio/Case.json", Some((1, 7))),
+            ("audio/case.json", Some((1, 7))),
+            ("common/common.json", None),
+            ("maps/bes1/map.json", None),
+        ]
+        .map(|(rel, inode)| (rel.to_string(), payload.clone(), 2, inode));
+
+        let (records, crcs) = plan_archive_files(&files, 10, &mut |_, _, _, _| Ok(())).unwrap();
+        assert!(records[1].link_to.is_none());
+        assert!(crcs.contains_key("audio/Case.json"));
+        assert_eq!(records[2].link_to.as_deref(), Some("audio/Case.json"));
+        assert!(!crcs.contains_key("audio/case.json"));
+
+        let manifest = ArchiveManifest {
+            format: ARCHIVE_FORMAT.to_string(),
+            version: ARCHIVE_VERSION,
+            created: None,
+            source: None,
+            files: records,
+        };
+        assert_eq!(validate_manifest_for(&manifest, GameFamily::Swbf1), Ok(10));
+    }
 
     #[test]
     fn archive_paths_reject_traversal_and_device_names() {

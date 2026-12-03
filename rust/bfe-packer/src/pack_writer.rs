@@ -663,6 +663,10 @@ fn plan_game(
     let mut inodes: BTreeMap<(u64, u64), usize> = BTreeMap::new();
     let mut cases: BTreeMap<String, usize> = BTreeMap::new();
     let mut content_hashes: BTreeMap<(u64, String), usize> = BTreeMap::new();
+    let mut case_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for file in &files {
+        *case_counts.entry(file.rel.to_lowercase()).or_default() += 1;
+    }
     let mut done = 0u64;
 
     for rec in &files {
@@ -672,8 +676,13 @@ fn plan_game(
             return Err(format!("Content changed while exporting: {}", rec.rel));
         }
 
+        let case_key = rec.rel.to_lowercase();
+        let case_idx = cases.get(&case_key).copied();
         let linked_idx = rec.unix_inode.and_then(|k| inodes.get(&k).copied());
-        let (sha256, crc_opt) = if let Some(idx) = linked_idx {
+        // A case variant must point directly to the group's first path. Store
+        // that path even when its contents already exist under another name.
+        let store_case_original = case_idx.is_none() && case_counts[&case_key] > 1;
+        let (sha256, crc_opt) = if let Some(idx) = linked_idx.filter(|_| !store_case_original) {
             done += rec.size;
             progress("Checking content", &rec.rel, done, total)?;
             (records[idx].sha256.clone(), None)
@@ -685,13 +694,14 @@ fn plan_game(
             (sha, Some(crc))
         };
 
-        let case_idx = cases.get(&rec.rel.to_lowercase()).copied();
-        let dup_idx = content_hashes
-            .get(&(rec.size, sha256.clone()))
-            .copied();
-
-        let alias_target = linked_idx.or(case_idx).or(dup_idx);
-        let is_hardlink_alias = linked_idx.is_some() || (case_idx.is_none() && dup_idx.is_some());
+        let content_key = (rec.size, sha256.clone());
+        let alias_target = if store_case_original {
+            None
+        } else {
+            case_idx
+                .or(linked_idx)
+                .or_else(|| content_hashes.get(&content_key).copied())
+        };
 
         let mut entry = ManifestFileEntry {
             path: rec.rel.clone(),
@@ -704,20 +714,21 @@ fn plan_game(
 
         if let Some(target_idx) = alias_target {
             let target = &records[target_idx];
-            entry.link_to = Some(
-                target
-                    .link_to
-                    .clone()
-                    .unwrap_or_else(|| target.path.clone()),
-            );
-            entry.hardlink = Some(is_hardlink_alias);
+            if target.sha256 != sha256 || target.size != rec.size {
+                return Err(format!(
+                    "Conflicting case variants: {} and {}",
+                    target.path, rec.rel
+                ));
+            }
+            entry.link_to = Some(target.path.clone());
+            entry.hardlink = Some(case_idx.is_none());
         } else {
             let idx = records.len();
             if let Some(inode) = rec.unix_inode {
-                inodes.insert(inode, idx);
+                inodes.entry(inode).or_insert(idx);
             }
-            cases.insert(rec.rel.to_lowercase(), idx);
-            content_hashes.insert((rec.size, sha256), idx);
+            cases.insert(case_key, idx);
+            content_hashes.entry(content_key).or_insert(idx);
             if let Some(crc) = crc_opt {
                 crcs.insert(rec.rel.clone(), crc);
             }

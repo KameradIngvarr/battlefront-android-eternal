@@ -14,7 +14,7 @@ A native Android port of **[Battlefront Eternal](https://github.com/centrevillet
   - Runs the full Rust engine directly on `arm64-v8a` (`minSdk = 28`, `targetSdk = 35`) via `ANativeWindow`, OpenGL ES 3.0, Slint (`renderer-femtovg`), and low-latency 48 kHz AAudio (`HeadlessAudio` fallback if unavailable).
   - Uncompressed, 16 KB page-aligned native libraries (`-Wl,-z,max-page-size=16384`, `useLegacyPackaging = false`) compatible with Android 15+ 16 KB page-size devices.
   - Multi-touch gameplay overlay (`TouchOverlayView`): virtual movement thumbstick, right-side look zone, floating drag-to-aim and fixed fire buttons, weapon/secondary/stance/zoom/block controls, and compact Hero Offer bar (`ACCEPT` / `DECLINE` with countdown).
-  - In-app `.bfepack` importer supporting SWBF1, SWBF2, or dual-game packs stored privately in app storage.
+  - In-app `.bfepack` importer supporting SWBF1, SWBF2, or dual-game packs stored privately in app storage. If an import fails, **Save import log** exports the latest attempt's source file name, progress, and error as a text file.
 - **Portable `.bfepack` Content Builders**
   - **Desktop CLI / interactive builder (`rust/bfe-packer`)** extracts and converts your local SWBF1/SWBF2 installation into a portable `.bfepack` archive. The Windows and Linux x86-64 bundles include Python for standard packing.
   - **On-device Android Packer (`android-packer/`)**: standalone Android app (`com.battlefront.eternal.packer`) combining Chaquopy Python 3.12 with `libbfe_packer.so` (`arm64-v8a`, `x86_64`) to build `.bfepack` archives directly on a phone or tablet.

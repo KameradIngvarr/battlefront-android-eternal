@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -22,11 +23,13 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import java.io.File
 import java.io.FileOutputStream
+import java.time.Instant
 import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
@@ -35,6 +38,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var touchOverlay: TouchOverlayView
     private lateinit var statusView: TextView
     private lateinit var importButton: Button
+    private lateinit var importLogButton: Button
     private lateinit var heroCard: android.widget.LinearLayout
     private lateinit var heroText: TextView
     private lateinit var heroTimerView: TextView
@@ -45,6 +49,8 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var initSummary = ""
     private var lastImportResult = ""
     private var importing = false
+    private var importLogAvailable = false
+    private var importLogNeedsAttention = false
     private var tickerRunning = false
     private var heroDismissedUntilMs = 0L
 
@@ -52,6 +58,24 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
             if (uris.isNotEmpty()) {
                 startImport(uris)
+            }
+        }
+
+    private val importLogFile: File get() = File(filesDir, "import.log")
+
+    private val saveImportLog =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri: Uri? ->
+            if (uri != null) {
+                ioExecutor.execute {
+                    val saved = runCatching {
+                        val output = contentResolver.openOutputStream(uri, "wt")
+                            ?: error("Cannot open the selected log destination")
+                        output.use { destination -> importLogFile.inputStream().use { it.copyTo(destination) } }
+                    }.isSuccess
+                    runOnUiThread {
+                        Toast.makeText(this, if (saved) "Import log saved" else "Could not save import log", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         }
 
@@ -69,6 +93,10 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         configureEdgeToEdgeWindow()
 
         initSummary = BfeNative.nativeInit(filesDir.absolutePath)
+        importLogAvailable = importLogFile.isFile
+        importLogNeedsAttention = importLogAvailable && runCatching {
+            importLogFile.useLines { it.lastOrNull()?.endsWith(" Import finished") != true }
+        }.getOrDefault(false)
 
         val root = FrameLayout(this)
 
@@ -227,6 +255,19 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
         )
 
+        importLogButton = Button(this).apply {
+            text = "Save import log"
+            setOnClickListener { saveImportLog.launch("battlefront-import.log") }
+        }
+        root.addView(
+            importLogButton,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply { setMargins(dp(16), dp(16), dp(28), dp(28)) }
+        )
+
         setContentView(root)
         immersive()
 
@@ -273,6 +314,8 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         // Keep menus and battle overlays clean once content is loaded; show status during setup, import, or errors.
         val status = BfeNative.nativeGetStatus()
         val showStatus = !contentReady || importing || status.contains("ERR:") || lastImportResult.startsWith("ERR:")
+        val showImportLog = importLogAvailable && !importing && !inGameplay && (showStatus || importLogNeedsAttention)
+        importLogButton.visibility = if (showImportLog) View.VISIBLE else View.GONE
         statusView.visibility = if (showStatus) View.VISIBLE else View.GONE
         if (showStatus) {
             val extra = if (lastImportResult.isNotEmpty()) "\n$lastImportResult" else ""
@@ -299,10 +342,23 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         ioExecutor.execute {
             val destDir = File(filesDir, "content")
+            val importLog = importLogFile
+            runCatching {
+                importLog.writeText("${Instant.now()} Import started (${uris.size} file(s)), Android API ${Build.VERSION.SDK_INT}\n")
+            }
+            fun logImport(text: String) {
+                runCatching { importLog.appendText("${Instant.now()} $text\n") }
+            }
             val results = mutableListOf<String>()
             var errorResult: String? = null
             for ((index, uri) in uris.withIndex()) {
                 val prefix = if (uris.size > 1) "[${index + 1}/${uris.size}] " else ""
+                val sourceName = runCatching {
+                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    }
+                }.getOrNull()?.replace(Regex("[\\r\\n]"), " ") ?: "(name unavailable)"
+                logImport("${prefix}Copying $sourceName")
                 runOnUiThread {
                     lastImportResult = "${prefix}Copying .bfepack..."
                     updateHudAndPoll()
@@ -314,16 +370,19 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
                             input.copyTo(output, 1024 * 1024)
                         }
                     } ?: throw IllegalStateException("Cannot open selected .bfepack URI")
+                    logImport("${prefix}Copied ${tempFile.length()} bytes. Starting verification and extraction.")
                     runOnUiThread {
                         lastImportResult = "${prefix}Extracting .bfepack..."
                         updateHudAndPoll()
                     }
                     BfeNative.nativeImportPack(tempFile.absolutePath, destDir.absolutePath)
                 } catch (t: Throwable) {
+                    logImport("${prefix}${t.javaClass.simpleName}: ${t.message.orEmpty()}")
                     "ERR: ${t.message ?: t.javaClass.simpleName}"
                 } finally {
                     tempFile.delete()
                 }
+                logImport("$prefix$result")
                 if (result.startsWith("ERR:")) {
                     errorResult = "$prefix$result"
                     break
@@ -331,9 +390,12 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
                 results.add(result)
             }
             val finalMessage = errorResult ?: results.lastOrNull().orEmpty()
+            logImport(if (errorResult == null) "Import finished" else "Import failed")
 
             runOnUiThread {
                 importing = false
+                importLogAvailable = importLog.isFile
+                importLogNeedsAttention = errorResult != null
                 importButton.isEnabled = true
                 importButton.text = "Import .bfepack (1–2 games)"
                 lastImportResult = finalMessage

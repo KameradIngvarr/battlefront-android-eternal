@@ -43,6 +43,7 @@ use jni::{
 use std::{
     collections::VecDeque,
     ffi::CStr,
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -1942,10 +1943,33 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeImportP
         return make_jstring(&mut env, "ERR: invalid destDir");
     };
     let dest_path = PathBuf::from(&dest);
+    let started = Instant::now();
+    let mut import_log = dest_path.parent().and_then(|files_dir| {
+        match std::fs::OpenOptions::new().create(true).append(true).open(files_dir.join("import.log")) {
+            Ok(file) => Some(file),
+            Err(err) => {
+                log::warn!("Cannot open import log: {err}");
+                None
+            }
+        }
+    });
+    let mut record = |message: &str| {
+        if let Some(file) = &mut import_log {
+            if let Err(err) = writeln!(file, "+{:.3}s {message}", started.elapsed().as_secs_f64()) {
+                log::warn!("Cannot write import log: {err}");
+                import_log = None;
+            }
+        }
+    };
     if let Err(err) = std::fs::create_dir_all(&dest_path) {
-        return make_jstring(&mut env, &format!("ERR: create_dir_all: {err}"));
+        let message = format!("ERR: cannot create content directory: {err}");
+        record(&message);
+        return make_jstring(&mut env, &message);
     }
-    let _ = clean_interrupted_imports(&dest_path);
+    let removed = clean_interrupted_imports(&dest_path);
+    if removed > 0 {
+        record(&format!("Removed {removed} interrupted import(s)"));
+    }
     let current = host_state()
         .lock()
         .ok()
@@ -1970,7 +1994,9 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeImportP
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<none>".to_string())
     );
+    record("Checking .bfepack and existing content");
     let mut last_phase = String::new();
+    let mut last_game = None;
     let mut last_bytes = 0u64;
     match import_pack_with_progress(
         Path::new(&pack),
@@ -1978,16 +2004,18 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeImportP
         current.as_deref(),
         None,
         |report: &PackReport| {
-            let phase_changed = report.phase != last_phase;
+            let phase_changed = report.phase != last_phase || last_game != Some(report.game);
             if phase_changed
                 || (report.total > 0
+                    && report.done > last_bytes
                     && (report.done >= report.total
                         || report.done.saturating_sub(last_bytes) >= 16 * 1024 * 1024))
             {
                 last_phase.clear();
                 last_phase.push_str(report.phase);
+                last_game = Some(report.game);
                 last_bytes = report.done;
-                log::info!(
+                let message = format!(
                     "Import [{}][{}] {}: {}/{}",
                     report.game.as_str(),
                     report.phase,
@@ -1995,6 +2023,8 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeImportP
                     report.done,
                     report.total
                 );
+                log::info!("{message}");
+                record(&message);
             }
             Ok(())
         },
@@ -2021,6 +2051,7 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeImportP
                 summary.content_dir.display()
             );
             log::info!("{msg}");
+            record(&msg);
             set_active_content_dir(Some(summary.content_dir.clone()));
             if let Some(tx) = host_state().lock().ok().and_then(|h| h.render_tx.clone()) {
                 let _ = tx.send(RenderCommand::LoadContent(summary.content_dir));
@@ -2028,6 +2059,7 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeImportP
             make_jstring(&mut env, &msg)
         }
         Err(err) => {
+            record(&format!("ERR: {err}"));
             set_last_error(format!("Pack import failed: {err}"));
             make_jstring(&mut env, &format!("ERR: {err}"))
         }

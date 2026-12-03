@@ -185,13 +185,12 @@ impl Hull {
             .map(|k| &p.seats[seat].weapons[weapon].aimers[k])
             .filter(|a| a.bone.is_some())
         {
-            if a.on_target || (human && a.in_limits != Some(false)) {
+            // A gunner who owns the shared turret (the 2004 AT-AT's head)
+            // sets the real barrel direction, even while the pilot aims elsewhere.
+            if a.posed && (a.on_target || (human && a.in_limits != Some(false))) {
                 if let Some(out) = converge() {
                     return out;
                 }
-            }
-            if !a.posed {
-                return a.facing;
             }
             let node = keys.direction_nodes[aimer.unwrap()].or(a.bone).unwrap();
             let mut out = Vector3::new(0.0, 0.0, 1.0);

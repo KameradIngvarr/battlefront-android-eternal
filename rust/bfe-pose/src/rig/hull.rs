@@ -269,6 +269,49 @@ fn missile_side_name(name: &str) -> bool {
     n == "missile_left" || n == "missile_right"
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn at_at_head_belongs_to_the_authored_seat_in_each_game() {
+        let bones = [
+            ("bone_root", -1), ("aimer_head", 0),
+            ("aimer_Lgun", 1), ("hp_fire_Lgun", 2),
+        ].map(|(name, parent)| BoneDesc {
+            name: name.into(), parent, local: three::Matrix4::default().elements,
+        });
+        let gun = WeaponDesc {
+            aimers: vec![AimerDesc {
+                node: Some("aimer_Lgun".into()), fire_point_name: Some("hp_fire_Lgun".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let gun_seat = SeatDesc {
+            turret_node_name: Some("aimer_head".into()), weapons: vec![gun], ..Default::default()
+        };
+        let mut desc = HullDesc { model: "imp_walk_atat".into(), bones: bones.into(), ..Default::default() };
+        desc.seats.push(gun_seat.clone());
+        let single_seat = HullRig::new(&desc);
+        assert_eq!(single_seat.seats[0].turret, Some(single_seat.bones[1]));
+        let gun = &single_seat.seats[0].weapons[0];
+        assert_eq!(gun.aimers[0].bone, Some(single_seat.bones[2]));
+        assert_eq!(gun.muzzles[0].fire_node, single_seat.bones[3]);
+
+        desc.seats = vec![SeatDesc {
+            weapons: vec![WeaponDesc {
+                aimers: vec![AimerDesc { node: Some("aimer_head".into()), ..Default::default() }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }, gun_seat];
+        let two_seats = HullRig::new(&desc);
+        assert_eq!(two_seats.seats[1].turret, Some(two_seats.bones[1]));
+        assert_eq!(two_seats.seats[0].weapons[0].aimers[0].owner, 1);
+    }
+}
+
 impl HullRig {
     pub fn try_new(desc: &HullDesc) -> Result<HullRig, String> {
         bfe_content::derived::validate_bone_parents(desc.bones.len(), |i| f64::from(desc.bones[i].parent))?;
@@ -330,7 +373,7 @@ impl HullRig {
         // The wheels' pass: every world matrix at rest.
         rig.tree.update_matrix_world(rig.root, true);
         for (index, seat) in desc.seats.iter().enumerate() {
-            rig.seat_view(index, seat, desc.creature);
+            rig.seat_view(index, seat, desc);
         }
         // A node one seat turns as its turret while another seat's aimer
         // turns it too (the AT-AT's head).
@@ -651,8 +694,10 @@ impl HullRig {
 
     /// seatView's rig: a turret seat's node, its pivot and up at rest, and
     /// the rider's node.
-    fn seat_view(&mut self, index: usize, seat: &SeatDesc, creature: bool) {
-        if index > 0 {
+    fn seat_view(&mut self, index: usize, seat: &SeatDesc, desc: &HullDesc) {
+        // The 2005 AT-AT's pilot turns the head. In 2004 the gunner turns
+        // the same joint from a separate seat and the pilot uses an aimer.
+        if index > 0 || (desc.model == "imp_walk_atat" && seat.turret_node_name.is_some()) {
             match self.named(seat.turret_node_name.as_deref()) {
                 Some(node) => {
                     let mut pivot = Vector3::default();
@@ -672,7 +717,7 @@ impl HullRig {
         if let Some(anim) = &seat.pilot_animation {
             let name = match &seat.pilot_position {
                 Some(p) => p.clone(),
-                None if creature && self.by_name.get("hp_active").is_some() => {
+                None if desc.creature && self.by_name.get("hp_active").is_some() => {
                     "hp_active".to_string()
                 }
                 None => seat.rider_node_hash.clone().unwrap_or_default(),

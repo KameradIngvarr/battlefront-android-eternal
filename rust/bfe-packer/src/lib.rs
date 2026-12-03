@@ -208,17 +208,12 @@ mod tests {
         fs::write(prepared_dir.join(first), bytes).unwrap();
         fs::write(prepared_dir.join(variant), bytes).unwrap();
 
+        let inputs = [ExportInput {
+            family: GameFamily::Swbf1,
+            prepared_dir,
+        }];
         let output = tmp.path().join("case-variants.bfepack");
-        export_pack(
-            &[ExportInput {
-                family: GameFamily::Swbf1,
-                prepared_dir,
-            }],
-            &output,
-            None,
-            |_, _, _, _| Ok(()),
-        )
-        .unwrap();
+        export_pack(&inputs, &output, None, |_, _, _, _| Ok(())).unwrap();
         let imported = bfe_desktop::pack::import_pack_with_progress(
             &output,
             &tmp.path().join("imported"),
@@ -229,6 +224,13 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read(imported.content_dir.join(first)).unwrap(), bytes);
         assert_eq!(fs::read(imported.content_dir.join(variant)).unwrap(), bytes);
+
+        fs::write(inputs[0].prepared_dir.join(variant), b"other texture!").unwrap();
+        assert_eq!(fs::read(inputs[0].prepared_dir.join(first)).unwrap(), bytes);
+        let error = export_pack(&inputs, &output, None, |_, _, _, _| Ok(())).unwrap_err();
+        assert!(error.contains("Conflicting case variants"), "{error}");
+        assert!(error.contains(first) && error.contains(variant), "{error}");
+        bfe_desktop::pack::inspect_pack(&output).unwrap();
     }
 
     #[test]

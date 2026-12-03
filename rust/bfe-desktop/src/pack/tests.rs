@@ -562,6 +562,41 @@ fn legacy_case_variants_can_share_a_payload_under_another_name() {
 }
 
 #[test]
+fn separately_stored_case_variants_are_both_verified() {
+    let tmp = tempfile::tempdir().unwrap();
+    let upper = "maps/qq7/Texture.bin";
+    let lower = "maps/qq7/texture.bin";
+    let texture = b"same";
+    let files = [
+        ("common/common.json", COMMON),
+        ("maps/qq7/map.json", MAP),
+        (upper, &texture[..]),
+        (lower, &texture[..]),
+    ];
+    let mut entries = vec![(MANIFEST_NAME, classic_manifest(&files, vec![]))];
+    entries.extend(files.map(|(name, bytes)| (name, bytes.to_vec())));
+
+    let path = tmp.path().join("stored-variants.bfepack");
+    write_zip(&path, &entries);
+    let imported =
+        import_pack_with_progress(&path, &tmp.path().join("in"), None, None, nothing).unwrap();
+    for spelling in [upper, lower] {
+        assert_eq!(fs::read(imported.content_dir.join(spelling)).unwrap(), texture);
+    }
+
+    entries.last_mut().unwrap().1 = b"diff".to_vec();
+    let error = refused(
+        tmp.path(),
+        "damaged-variant.bfepack",
+        entries
+            .into_iter()
+            .map(|(name, data)| (name.to_owned(), data))
+            .collect(),
+    );
+    assert!(error.contains("Checksum mismatch") && error.contains(lower), "{error}");
+}
+
+#[test]
 fn hostile_packs_are_refused_before_anything_is_written() {
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();

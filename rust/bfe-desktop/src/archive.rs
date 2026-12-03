@@ -1,7 +1,7 @@
 //! Portable prepared content archive export, verification, atomic import and
 //! game-install relocation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1082,17 +1082,39 @@ pub(crate) fn read_entry_bytes(
 
 /// Streams one ZIP entry (stored or deflated) to `dest`, verifying its CRC-32 and its
 /// manifest SHA-256 as the bytes pass, and calls `on_bytes` for every chunk.
-pub(crate) fn extract_entry_to_file(
+fn extract_entry_to_file(
     file: &mut File,
     entry: &ZipEntryInfo,
     dest: &Path,
     record: &ManifestFileEntry,
-    mut on_bytes: impl FnMut(u64) -> Result<(), String>,
+    on_bytes: impl FnMut(u64) -> Result<(), String>,
 ) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
     }
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| format!("Failed to create {}: {}", dest.display(), e))?;
+    read_verified_entry(file, entry, record, &mut out, on_bytes)?;
+    if let Some(mtime) = record.mtime.filter(|m| m.is_finite() && *m >= 0.0) {
+        let _ = out.set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(mtime / 1000.0),
+        );
+    }
+    out.flush()
+        .map_err(|e| format!("Flush error for {}: {}", dest.display(), e))
+}
+
+fn read_verified_entry(
+    file: &mut File,
+    entry: &ZipEntryInfo,
+    record: &ManifestFileEntry,
+    mut out: impl Write,
+    mut on_bytes: impl FnMut(u64) -> Result<(), String>,
+) -> Result<(), String> {
     let data_offset = entry_data_offset(file, entry)?;
     file.seek(SeekFrom::Start(data_offset))
         .map_err(|e| format!("Seek failed: {}", e))?;
@@ -1109,12 +1131,6 @@ pub(crate) fn extract_entry_to_file(
             ))
         }
     };
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .map_err(|e| format!("Failed to create {}: {}", dest.display(), e))?;
-
     let mut crc_hasher = Crc32Hasher::new();
     let mut sha_hasher = Sha256::new();
     let mut written = 0u64;
@@ -1134,7 +1150,7 @@ pub(crate) fn extract_entry_to_file(
         crc_hasher.update(&buf[..n]);
         sha_hasher.update(&buf[..n]);
         out.write_all(&buf[..n])
-            .map_err(|e| format!("Write error for {}: {}", dest.display(), e))?;
+            .map_err(|e| format!("Write error for {}: {}", record.path, e))?;
         on_bytes(n as u64)?;
     }
     if written != entry.size {
@@ -1146,13 +1162,6 @@ pub(crate) fn extract_entry_to_file(
             record.path
         ));
     }
-    if let Some(mtime) = record.mtime.filter(|m| m.is_finite() && *m >= 0.0) {
-        let _ = out.set_modified(
-            std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(mtime / 1000.0),
-        );
-    }
-    out.flush()
-        .map_err(|e| format!("Flush error for {}: {}", dest.display(), e))?;
     Ok(())
 }
 
@@ -1175,6 +1184,7 @@ pub(crate) fn restore_files(
     // Stored files first, in manifest order; aliases wait until their targets exist.
     let mut done = 0u64;
     let mut linked = Vec::new();
+    let mut stored_paths = BTreeSet::new();
     for item in &manifest.files {
         if item.link_to.is_some() {
             linked.push(item);
@@ -1186,10 +1196,20 @@ pub(crate) fn restore_files(
             .ok_or_else(|| format!("Unexpected archive entry: {}", item.path))?;
         let mut dest = dest_root.to_path_buf();
         dest.extend(safe_path_for(&item.path, true, family)?);
-        extract_entry_to_file(file, entry, &dest, item, |n| {
+        let on_bytes = |n| {
             done += n;
             progress("Importing and verifying", &item.path, done)
-        })?;
+        };
+        if !stored_paths.insert(item.path.to_lowercase()) && dest.exists() {
+            // A case-insensitive volume may already have this spelling. Verify
+            // both the existing file and this entry before skipping the write.
+            if hash_file(&dest)? != (item.size, item.sha256.clone()) {
+                return Err(format!("Conflicting content file: {}", item.path));
+            }
+            read_verified_entry(file, entry, item, std::io::sink(), on_bytes)?;
+        } else {
+            extract_entry_to_file(file, entry, &dest, item, on_bytes)?;
+        }
     }
 
     // Restore hardlinked and case-variant aliases from their stored targets.
@@ -1292,17 +1312,11 @@ pub fn validate_manifest_for(
         }
         seen.insert(&file.path, file);
         // Older packers could alias both spellings to a stored path elsewhere in
-        // the archive. Check that the spellings agree here and validate their
-        // actual targets below. Track the stored member when there is one.
-        if let Some(first) = folded.get_mut(&key) {
-            if first.sha256 != file.sha256
-                || first.size != file.size
-                || (first.link_to.is_none() && file.link_to.is_none())
-            {
+        // the archive or store both spellings. Require the same contents and
+        // validate actual alias targets below.
+        if let Some(first) = folded.get(&key) {
+            if first.sha256 != file.sha256 || first.size != file.size {
                 return Err(format!("Conflicting case variants: {} and {}", first.path, file.path));
-            }
-            if file.link_to.is_none() {
-                *first = file;
             }
         } else {
             folded.insert(key, file);

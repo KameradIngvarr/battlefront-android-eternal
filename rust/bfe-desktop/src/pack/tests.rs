@@ -518,6 +518,50 @@ fn a_hand_written_pack_of_one_game_imports() {
 }
 
 #[test]
+fn legacy_case_variants_can_share_a_payload_under_another_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let original = "common/textures/weapon.png";
+    let upper = "maps/nab1/vehicles/nab1c/textures/IMP_blasterrifle_icon.png";
+    let lower = "maps/nab1/vehicles/nab1c/textures/imp_blasterrifle_icon.png";
+    let texture = b"texture";
+    let files = [
+        ("common/common.json", COMMON),
+        ("maps/qq7/map.json", MAP),
+        (original, &texture[..]),
+    ];
+    let aliases = [upper, lower].map(|path| {
+        let mut alias = record(path, texture);
+        alias["linkTo"] = json!(original);
+        alias["hardlink"] = json!(true);
+        alias
+    });
+
+    let path = tmp.path().join("legacy.bfepack");
+    let mut entries = vec![(MANIFEST_NAME, classic_manifest(&files, aliases.to_vec()))];
+    entries.extend(files.map(|(name, bytes)| (name, bytes.to_vec())));
+    write_zip(&path, &entries);
+    let imported =
+        import_pack_with_progress(&path, &tmp.path().join("in"), None, None, nothing).unwrap();
+    for spelling in [upper, lower] {
+        assert_eq!(fs::read(imported.content_dir.join(spelling)).unwrap(), texture);
+    }
+
+    let mut conflicting = aliases;
+    conflicting[1]["sha256"] = json!(sha(b"another"));
+    entries[0].1 = classic_manifest(&files, conflicting.to_vec());
+    let error = refused(
+        tmp.path(),
+        "different-case-content.bfepack",
+        entries
+            .into_iter()
+            .map(|(name, data)| (name.to_owned(), data))
+            .collect(),
+    );
+    assert!(error.contains("Conflicting case variants"), "{error}");
+    assert!(error.contains(upper) && error.contains(lower), "{error}");
+}
+
+#[test]
 fn hostile_packs_are_refused_before_anything_is_written() {
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();

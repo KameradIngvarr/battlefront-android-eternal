@@ -1291,13 +1291,18 @@ pub fn validate_manifest_for(
             return Err(format!("Duplicate archive path: {}", file.path));
         }
         seen.insert(&file.path, file);
-        let previous = folded.get(&key).copied();
-        if let Some(prev) = previous {
-            let alias = file.link_to.as_deref() == Some(prev.path.as_str())
-                && file.sha256 == prev.sha256
-                && file.size == prev.size;
-            if !alias {
-                return Err(format!("Conflicting case variants: {}", file.path));
+        // Older packers could alias both spellings to a stored path elsewhere in
+        // the archive. Check that the spellings agree here and validate their
+        // actual targets below. Track the stored member when there is one.
+        if let Some(first) = folded.get_mut(&key) {
+            if first.sha256 != file.sha256
+                || first.size != file.size
+                || (first.link_to.is_none() && file.link_to.is_none())
+            {
+                return Err(format!("Conflicting case variants: {} and {}", first.path, file.path));
+            }
+            if file.link_to.is_none() {
+                *first = file;
             }
         } else {
             folded.insert(key, file);
@@ -1767,6 +1772,9 @@ fn plan_archive_files(
         };
         if let Some(index) = original {
             let target = &records[index];
+            if variant.is_some() && (target.sha256 != record.sha256 || target.size != record.size) {
+                return Err(format!("Conflicting case variants: {} and {}", target.path, rel));
+            }
             record.link_to = Some(target.path.clone());
             record.hardlink = Some(variant.is_none());
         } else {

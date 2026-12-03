@@ -41,6 +41,37 @@ pub struct VehicleTemplate {
     pub gear_foot: Option<f64>,
 }
 
+/// AT-AT banks key the head and its guns during locomotion in a frame that
+/// does not match the model's bind axes. Keep those joints in bind until the
+/// seat solver aims them. The destruction clip owns the whole skeleton.
+fn keep_at_at_turret_in_bind(bones: &[crate::derived::RigBone], clips: &mut Clips) {
+    let Some(head) = bones.iter().position(|bone| bone.name.eq_ignore_ascii_case("aimer_head")) else {
+        return;
+    };
+    // The template's rig has already been validated; parents can follow
+    // their children in the file.
+    let turret: Vec<bool> = (0..bones.len()).map(|mut index| {
+        while index != head {
+            let parent = bones[index].parent;
+            if parent.is_nan() || parent < 0.0 {
+                return false;
+            }
+            index = parent as usize;
+        }
+        true
+    }).collect();
+    for clip in &mut clips.list {
+        if clip.name == "death01" {
+            continue;
+        }
+        for track in &mut clip.tracks {
+            if *track >= 0.0 && turret.get(*track as usize) == Some(&true) {
+                *track = -1.0;
+            }
+        }
+    }
+}
+
 /// A prop instance's collision bodies (`body(range)`), by look.
 pub struct PropBodies {
     pub instance: usize,
@@ -627,9 +658,13 @@ impl Content {
                 let muzzle_tips = crate::derived::vehicle_muzzle_tips(rig, &parts)?;
                 let clips = match def.get("animations").and_then(|a| a.get(name)).filter(|m| m.truthy()) {
                     Some(meta) => {
-                        let names: Vec<String> = crate::derived::rig_bones(rig).into_iter().map(|b| b.name).collect();
+                        let bones = crate::derived::rig_bones(rig);
+                        let names: Vec<String> = bones.iter().map(|b| b.name.clone()).collect();
                         let mut clips = load_clips(meta, &animation_floats, Some(&names))?;
                         keep_last_tracks(&mut clips);
+                        if name.eq_ignore_ascii_case("imp_walk_atat") {
+                            keep_at_at_turret_in_bind(&bones, &mut clips);
+                        }
                         Some(clips)
                     }
                     None => None,
@@ -892,6 +927,30 @@ mod craft_rig_tests {
             sphere_radius: 0.0,
             record: crate::json::parse_bytes(format!(r#"{{"texture":"{texture}"}}"#).as_bytes()).unwrap(),
         }
+    }
+
+    #[test]
+    fn at_at_locomotion_leaves_head_and_guns_to_the_bind_pose_and_aimers() {
+        let bones = [
+            ("bone_root", f64::NAN), ("barrel_Rcannon", 3.0), ("bone_fl_thigh", 0.0),
+            ("aimer_head", 0.0), ("hp_fire_Rgun", 5.0), ("aimer_Rgun", 3.0),
+        ].map(|(name, parent)| crate::derived::RigBone {
+            name: name.into(), parent, local: crate::three::Matrix4::identity(),
+        });
+        let meta = crate::json::parse(r#"{"fps":30,"clips":{
+            "idle":{"frames":1,"tracks":[0,1,2,3,4,5],"offset":0,"travel":[0,0,0]},
+            "walk_leftfoot_rightfoot":{"frames":1,"tracks":[0,1,2,3,4,5],"offset":0,"travel":[0,0,0]},
+            "death01":{"frames":1,"tracks":[0,1,2,3,4,5],"offset":0,"travel":[0,0,0]}
+        }}"#).unwrap();
+        let sample = [-0.707, 0.0, -0.707, 0.0, 3.09, 0.135, 1.526];
+        let samples: Rc<[f32]> = sample.repeat(bones.len()).into();
+        let mut clips = load_clips(&meta, &samples, None).unwrap();
+        keep_at_at_turret_in_bind(&bones, &mut clips);
+        let live_tracks = [0., -1., 2., -1., -1., -1.];
+        assert_eq!(clips.get("idle").unwrap().tracks, live_tracks);
+        assert_eq!(clips.get("walk_leftfoot_rightfoot").unwrap().tracks, live_tracks);
+        assert_eq!(clips.get("death01").unwrap().tracks, [0., 1., 2., 3., 4., 5.]);
+        assert_eq!(clips.get("idle").unwrap().data(), samples.as_ref());
     }
 
     #[test]

@@ -45,6 +45,8 @@ pub(super) struct SetupHostState {
     other_copies: Rc<VecModel<SetupCopyItem>>,
     phases: Rc<VecModel<SetupPhaseItem>>,
     left_out_items: Rc<VecModel<SharedString>>,
+    release_notes_new: Rc<VecModel<SharedString>>,
+    release_notes_fixes: Rc<VecModel<SharedString>>,
     action_row_1: Rc<VecModel<SetupActionItem>>,
     action_row_2: Rc<VecModel<SetupActionItem>>,
     action_row_3: Rc<VecModel<SetupActionItem>>,
@@ -79,6 +81,8 @@ impl SlintHost {
         model.set_other_copies(self.setup.other_copies.clone().into());
         model.set_phases(self.setup.phases.clone().into());
         model.set_left_out_items(self.setup.left_out_items.clone().into());
+        model.set_release_notes_new(self.setup.release_notes_new.clone().into());
+        model.set_release_notes_fixes(self.setup.release_notes_fixes.clone().into());
         model.set_action_row_1(self.setup.action_row_1.clone().into());
         model.set_action_row_2(self.setup.action_row_2.clone().into());
         model.set_action_row_3(self.setup.action_row_3.clone().into());
@@ -173,8 +177,10 @@ impl SlintHost {
                 None,
             ),
             StartupContentState::Preparing { latest, queue, .. } => {
-                // Keep CANCEL unlit until hovered or focused, matching Transfer.
-                (first_run::preparing_view(latest, queue), NO_ACTION, None)
+                // Keep CANCEL unlit until hovered or focused, matching Transfer; PLAY NOW, once the
+                // core is done, is lit: it is the way on.
+                let lit = if (first_run::core_ready(latest) || first_run::earlier_game_ready(queue)) && !queue.play_now && !queue.deferring { 0 } else { NO_ACTION };
+                (first_run::preparing_view(latest, queue), lit, None)
             }
             StartupContentState::UpdatingSound { latest, started_at, .. } => {
                 (first_run::sound_update_view(latest, started_at.elapsed().as_secs_f64()), NO_ACTION, None)
@@ -282,7 +288,7 @@ impl StandaloneWindowApp {
                         work.cancel();
                     }
                     AppState::StartupLoader(StartupContentState::Preparing { .. }) => {
-                        self.cancel_preparing();
+                        self.preparing_action(index);
                     }
                     AppState::StartupLoader(StartupContentState::FirstRun(_)) => {
                         self.first_run_action(index);
@@ -549,6 +555,19 @@ fn sync_view_to_model(
         .collect();
     sync_rows(&cache.left_out_items, &left_out_items);
     model.set_left_out_help(view.left_out_help.as_str().into());
+    model.set_release_notes_title(view.release_notes_title.as_str().into());
+    let release_notes_new: Vec<SharedString> = view
+        .release_notes_new
+        .iter()
+        .map(|s| SharedString::from(s.as_str()))
+        .collect();
+    sync_rows(&cache.release_notes_new, &release_notes_new);
+    let release_notes_fixes: Vec<SharedString> = view
+        .release_notes_fixes
+        .iter()
+        .map(|s| SharedString::from(s.as_str()))
+        .collect();
+    sync_rows(&cache.release_notes_fixes, &release_notes_fixes);
 
     // The width of each action button as PageButton sizes it: the label in the look's
     // casing, its tracking, 1.4em of padding each side, and the small button's minimum.

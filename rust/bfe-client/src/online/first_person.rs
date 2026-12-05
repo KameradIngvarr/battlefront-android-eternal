@@ -271,7 +271,7 @@ impl Views {
                 // that fired it, a throw for the grenade bank (a grenade or
                 // a dispenser letting go), not the gun in the other hand.
                 ("shot", Some(thrown)) => (thrown as f64, 1.),
-                ("shot", _) if prediction.ahead() && !event.repair && !event.melee && ahead(event.weapon_id) => continue,
+                ("shot", _) if prediction.shots_ahead() && !event.repair && !event.melee && ahead(event.weapon_id) => continue,
                 ("shot", _) => (units.input[f::FIRST_PERSON_SHOWN], 0.),
                 ("weaponAction", _) if event.prepare => {
                     let held = prediction
@@ -320,8 +320,10 @@ impl Views {
             let matrix: [f64; 16] = units.nodes[at..at + 16].try_into().unwrap();
             (records, bones) = model.append_look(bridge, &matrix, records, bones, Some(self.look));
         }
-        let model = units.header[h::FIRST_PERSON_MODEL] as usize;
-        if let Some(model) = self.weapons.get(model).and_then(Option::as_ref) {
+        // A hand with nothing in it is -1, which `as usize` would turn into
+        // weapon 0 (the rifle drawn in an empty throwing hand).
+        let model = units.header[h::FIRST_PERSON_MODEL];
+        if let Some(model) = (model >= 0.).then(|| self.weapons.get(model as usize)).flatten().and_then(Option::as_ref) {
             let at = (start + view.hand) * n::STRIDE + n::WORLD;
             let matrix: [f64; 16] = units.nodes[at..at + 16].try_into().unwrap();
             (records, bones) = model.append_look(bridge, &matrix, records, bones, Some(self.look));

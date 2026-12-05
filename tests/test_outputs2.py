@@ -198,14 +198,33 @@ class InventoryTests(unittest.TestCase):
             self.assertFalse(products.first_person_complete(root, products.inventory(root)["common"]))
 
     def test_an_older_generation_prepares_again_only_what_each_later_generation_changed(self):
-        from zero_mission2 import HULL_RIGS_VERSION, MAPS_CURRENT_VERSION, OWN_SOUND_VERSION, still_done
+        from zero_mission2 import (COLLISION_LISTS_VERSION, CYLINDERS_VERSION, HULL_RIGS_VERSION, MAPS_CURRENT_VERSION,
+                                   OWN_SOUND_VERSION, PREPARED_VERSION, still_done)
         done = ["map:alpha", "map:spa6", "map:spa60", "side:north", "effects:alpha", "common", "audio:alphabank"]
         kept = ["effects:alpha", "common", "audio:alphabank"]
         self.assertEqual(still_done(done, MAPS_CURRENT_VERSION - 1), kept)
-        self.assertEqual(still_done(done, MAPS_CURRENT_VERSION), ["map:alpha", "map:spa60"] + kept)
-        # Maps and armies stay; only the maps whose missions share a sound sub-level are prepared again.
-        self.assertEqual(still_done(done, HULL_RIGS_VERSION), ["map:alpha", "map:spa60", "side:north"] + kept)
-        self.assertEqual(still_done(done, OWN_SOUND_VERSION), done)
+        # From generation 13 to 15 every map is prepared again for the collision lists of 16 as well.
+        self.assertEqual(still_done(done, MAPS_CURRENT_VERSION), kept)
+        self.assertEqual(still_done(done, HULL_RIGS_VERSION), ["side:north"] + kept)
+        # 15 -> 16: every map again (its collision masks), and only the maps: armies, effect packs, the shared step
+        # and the sound are kept.
+        self.assertEqual(still_done(done, OWN_SOUND_VERSION), ["side:north"] + kept)
+        self.assertEqual(COLLISION_LISTS_VERSION, OWN_SOUND_VERSION + 1)
+        # 16 -> 17: every map again (large cylinders in its and its props' collision), and only the maps.
+        self.assertEqual(still_done(done, COLLISION_LISTS_VERSION), ["side:north"] + kept)
+        self.assertEqual(CYLINDERS_VERSION, COLLISION_LISTS_VERSION + 1)
+        if PREPARED_VERSION == CYLINDERS_VERSION:
+            self.assertEqual(still_done(done, CYLINDERS_VERSION), done)
+
+    def test_every_generation_the_tools_step_to_names_its_rule(self):
+        import zero_mission2
+        self.assertEqual(zero_mission2.unruled_generations(), [], "a generation step needs a rule in GENERATION_RULES")
+        # A step with no rule stops the preparation instead of keeping an older tree whole under the new number.
+        top = zero_mission2.PREPARED_VERSION + 1
+        self.assertEqual(zero_mission2.unruled_generations(top), [top])
+        with mock.patch.object(zero_mission2, "PREPARED_VERSION", top):
+            with self.assertRaises(RuntimeError):
+                zero_mission2.still_done(["map:alpha", "common"], top - 1)
 
     def test_a_mission_sound_record_needs_a_plain_mission_name(self):
         import zero_sound
@@ -278,6 +297,133 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual({p.relative_to(root).as_posix() for p in remove if p.is_file()}, set(temps))
             self.assertEqual(actual["*"], [["audio/notes.part", 0], ["audio/weave/tmpextra123/notes", 0]])
 
+    def test_the_list_of_suns_is_outside_the_record(self):
+        """The menu's content additions write the suns into a library prepared before they existed. Listed
+        with the shared step they made that step differ from its receipt, so the next run took a complete
+        library for unfinished and ran the step again. They are in no step's list, on disk or in a receipt."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = {"common/common.json": b"{}", "common/hud/presentation.json": b"{}", "audio/index.json": b"{}"}
+            for name, data in rows.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(data)
+            before = products.inventory(root)
+            part = root / "common/sky/.bfe-suns-0123456789abcdef0123456789abcdef.part"
+            part.parent.mkdir()
+            (root / "common/sky/suns.json").write_bytes(b'{"maps": {}}')
+            part.write_bytes(b"{")
+            leftovers = []
+            self.assertEqual(products.inventory(root, leftovers=leftovers), before)
+            self.assertEqual(leftovers, [part])
+            self.assertEqual(products.inventory(root, verify_links=False), before)
+            for rel, outside in (("common/sky", True), ("common/sky/suns.json", True), ("common/skyline/a.json", False),
+                                 ("common/common.json", False), ("maps/sky/map.json", False)):
+                self.assertEqual(products.unlisted(rel), outside, rel)
+                self.assertEqual(products.group(rel) is None, outside, rel)
+            # A receipt written when the shared step listed the suns compares as one that never did.
+            recorded = [*before["common"], ["common/sky/suns.json", 12]]
+            self.assertFalse(products.matches(recorded, before["common"]))
+            self.assertTrue(products.matches(products.listed(recorded), before["common"]))
+            self.assertIsNone(products.listed(None))
+            # Still part of the shared step by name only: a folder that merely starts the same is listed.
+            (root / "common/skyline").mkdir()
+            (root / "common/skyline/a.json").write_bytes(b"{}")
+            self.assertIn(["common/skyline/a.json", 2], products.inventory(root)["common"])
+
+    def test_a_step_installs_the_unlisted_files_it_wrote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, work = Path(tmp) / "library", Path(tmp) / "library/.locks/products-abcdefgh"
+            (work / "common/sky").mkdir(parents=True)
+            (work / "common/sky/suns.json").write_bytes(b'{"maps": {"a": 1}}')
+            (work / "common/sky/.bfe-suns-0123456789abcdef0123456789abcdef.part").write_bytes(b"{")
+            (root / "common/sky").mkdir(parents=True)
+            (root / "common/sky/suns.json").write_bytes(b"old")
+            products.install_unlisted(root, work)
+            self.assertEqual((root / "common/sky/suns.json").read_bytes(), b'{"maps": {"a": 1}}')
+            self.assertEqual([p.name for p in (root / "common/sky").iterdir()], ["suns.json"])
+            products.install_unlisted(root, Path(tmp) / "nothing-written")
+
+    def test_files_a_file_browser_drops_are_never_products(self):
+        """Explorer's thumbnails and folder settings, the Finder's: a library a player looked inside is still
+        theirs, its inventory unchanged (the client's check reads the same list: swbf2_tree's test runs both)."""
+        from zero_mission2 import PREPARED_VERSION
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".prepare-swbf2.json").write_text(json.dumps({"family": "swbf2", "swbf2Version": PREPARED_VERSION}))
+            products_ = {"common/common.json": b"{}", "common/shell/load2.json": b"{}",
+                         "common/shell/load/dea1/dea_1.png": b"png", "maps/zz1/map.json": b"{}"}
+            for rel, data in products_.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_bytes(data)
+            before = products.inventory(root)
+            for folder in ("", "common", "common/shell", "common/shell/load/dea1", "maps", "maps/zz1"):
+                for name in ("Thumbs.db", "DESKTOP.INI", ".DS_Store", "._dea_1.png"):
+                    (root / folder / name).write_bytes(b"made up")
+            self.assertEqual(products.destination_origin(root), "dedicated")
+            self.assertEqual(products.inventory(root), before)
+            self.assertTrue(products.system_file("thumbs.DB") and not products.system_file("Thumbs.db.json"))
+            # A folder of such a name is not a system file.
+            (root / "maps" / "Thumbs.db").unlink()
+            (root / "maps" / "Thumbs.db").mkdir()
+            (root / "maps" / "Thumbs.db" / "map.json").write_bytes(b"{}")
+            self.assertIn("map:Thumbs.db", products.inventory(root))
+        with tempfile.TemporaryDirectory() as tmp:
+            # A new library folder a file browser has shown is still a new one.
+            (Path(tmp) / "desktop.ini").write_bytes(b"made up")
+            self.assertEqual(products.destination_origin(Path(tmp)), "empty")
+
+    def test_files_normalized_in_place_are_recorded_at_their_new_size(self):
+        """An update from generation 14 rewrites legacy gameplay records in place. The steps it keeps must record
+        the rewritten files' sizes, or the next start finds them changed and prepares the library again."""
+        import zero_mission2
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            units = root / "sides" / "rep" / "units.json"
+            units.parent.mkdir(parents=True)
+            units.write_text(json.dumps({"units": {"rep_inf_ep3_rifleman": {"base": "soldier", "properties": [
+                ["acceleration", "6.0"], ["MaxSpeed", "7.0"]]}}}, indent=1), encoding="utf-8")
+            (root / "sides" / "rep" / "classes.json").write_text("{}", encoding="utf-8")
+            other = root / "sides" / "cis" / "units.json"
+            other.parent.mkdir(parents=True)
+            other.write_text('{"units": {}}', encoding="utf-8")
+            actual = products.inventory(root)
+            # The record matched the legacy file; the other army's record was already wrong.
+            prior = {"side:rep": [list(row) for row in actual["side:rep"]], "side:cis": [["sides/cis/units.json", 1]]}
+            size = units.stat().st_size
+            actual, prior = zero_mission2.normalized_in_place(root, actual, prior)
+            self.assertNotEqual(units.stat().st_size, size)
+            self.assertIn('"Acceleration"', units.read_text(encoding="utf-8"))
+            self.assertEqual(actual["side:rep"], products.inventory(root)["side:rep"])
+            self.assertTrue(products.matches(prior["side:rep"], actual["side:rep"]))
+            self.assertIn(["sides/rep/units.json", units.stat().st_size], prior["side:rep"])
+            self.assertFalse(products.matches(prior["side:cis"], actual["side:cis"]))
+            # Nothing legacy: nothing changes.
+            self.assertEqual(zero_mission2.normalized_in_place(root, actual, prior), (actual, prior))
+
+    def test_only_links_are_refused_among_windows_reparse_points(self):
+        """OneDrive keeps every file and folder it syncs as a reparse point, as do deduplication and compression:
+        those are the files themselves. Only a name surrogate (a symbolic link, a junction) leads elsewhere."""
+        import stat as st
+        from types import SimpleNamespace
+        import zero_paths
+        reparse = st.FILE_ATTRIBUTE_REPARSE_POINT
+        for name, mode, tag, link in (
+                ("plain file", st.S_IFREG, None, False), ("plain folder", st.S_IFDIR, None, False),
+                ("OneDrive file", st.S_IFREG, 0x9000601A, False), ("OneDrive folder", st.S_IFDIR, 0x9000701A, False),
+                ("deduplicated file", st.S_IFREG, 0x80000013, False), ("compressed file", st.S_IFREG, 0x80000017, False),
+                ("followed reparse point", st.S_IFREG, 0, False),
+                ("junction", st.S_IFDIR, 0xA0000003, True), ("symbolic link", st.S_IFLNK, 0xA000000C, True),
+                ("posix link", st.S_IFLNK, None, True)):
+            info = SimpleNamespace(st_mode=mode | 0o644, st_file_attributes=0 if tag is None else reparse,
+                                   st_reparse_tag=tag or 0)
+            with self.subTest(name):
+                self.assertEqual(zero_paths.is_link(info), link)
+                if link:
+                    with self.assertRaises(ValueError):
+                        products.check_kind(Path("x"), info)
+                else:
+                    products.check_kind(Path("x"), info)
+
     def test_links_are_rejected_before_reading_files_beyond_them(self):
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp)
@@ -341,19 +487,19 @@ class InventoryTests(unittest.TestCase):
             game.mkdir()
             other = Path(tmp) / "other"
             other.mkdir()
-            self.assertTrue(products._same_game(str(game), game))
-            self.assertTrue(products._same_game(os.path.join(str(game), "."), game))
-            self.assertTrue(products._same_game(str(game) + os.sep, game))
-            self.assertFalse(products._same_game(str(other), game))
-            self.assertFalse(products._same_game(".", game))
-            self.assertFalse(products._same_game("game", game))
-            self.assertFalse(products._same_game("", game))
-            self.assertFalse(products._same_game(None, game))
-            self.assertFalse(products._same_game("a\u0000b", game))
+            self.assertTrue(products.same_game(str(game), game))
+            self.assertTrue(products.same_game(os.path.join(str(game), "."), game))
+            self.assertTrue(products.same_game(str(game) + os.sep, game))
+            self.assertFalse(products.same_game(str(other), game))
+            self.assertFalse(products.same_game(".", game))
+            self.assertFalse(products.same_game("game", game))
+            self.assertFalse(products.same_game("", game))
+            self.assertFalse(products.same_game(None, game))
+            self.assertFalse(products.same_game("a\u0000b", game))
             if os.name == "nt":
                 swapped = str(game).replace("\\", "/")
-                self.assertTrue(products._same_game(swapped, game))
-                self.assertTrue(products._same_game(str(game).upper(), game))
+                self.assertTrue(products.same_game(swapped, game))
+                self.assertTrue(products.same_game(str(game).upper(), game))
 
     def test_receipt_with_a_damaged_game_spelling_starts_an_empty_plan(self):
         import prepare
@@ -390,6 +536,64 @@ class InventoryTests(unittest.TestCase):
             other = root / "other"
             other.mkdir()
             self.assertEqual(products.Receipt(path, other).data["done"], [])
+
+    def test_an_update_stopped_half_way_keeps_the_trees_enhanced_sound_choice(self):
+        # A tree prepared without the Enhanced sound (its tools were not on that computer) is updated; the record is
+        # rewritten as soon as the core steps start, and the update stops there. The next start must still read the
+        # choice, or it asks for sound steps the computer cannot make and ends on "tools missing".
+        import prepare
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            game.mkdir()
+            path = root / ".prepare-swbf2.json"
+            path.write_text(json.dumps({
+                "family": "swbf2", "game": str(game), "version": prepare.STATE_VERSION,
+                "mapImportVersion": prepare.MAP_IMPORT_VERSION, "muzzleVersion": prepare.SIDE_EXPORT_VERSION,
+                "commonVersion": prepare.COMMON_VERSION, "swbf2Version": 15, "complete": True,
+                "done": ["common", "map:tat2"], "extras": {"enhancedSound": False, "soundSteps": 35},
+            }))
+            state = products.Receipt(path, game)
+            state.save(swbf2Version=16, complete=False)
+            state.mark("map:tat2")
+            again = json.loads(path.read_text())
+            self.assertEqual((again["complete"], again["extras"]), (False, {"enhancedSound": False, "soundSteps": 35}))
+            self.assertEqual(products.Receipt(path, game).data["extras"]["enhancedSound"], False)
+            # A record without the field keeps having none.
+            path.write_text(json.dumps({**again, "extras": None}))
+            self.assertNotIn("extras", products.Receipt(path, game).data)
+
+    def test_receipt_keeps_the_work_of_a_copy_that_moved_and_records_where_it_is_now(self):
+        import prepare
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "new-drive" / "GameData" / "data" / "_lvl_pc"
+            game.mkdir(parents=True)
+            path = root / ".prepare-swbf2.json"
+            base = {"family": "swbf2", "version": prepare.STATE_VERSION,
+                    "mapImportVersion": prepare.MAP_IMPORT_VERSION,
+                    "muzzleVersion": prepare.SIDE_EXPORT_VERSION,
+                    "commonVersion": prepare.COMMON_VERSION, "done": ["common"]}
+            # Reinstalled elsewhere, another drive letter, a library carried from another system.
+            for gone in (str(root / "old-drive" / "GameData" / "data" / "_lvl_pc"),
+                         "Q:\\Games\\Star Wars Battlefront II\\GameData\\data\\_lvl_pc",
+                         "/made/up/gone/GameData/data/_lvl_pc"):
+                with self.subTest(gone=gone):
+                    path.write_text(json.dumps(dict(base, game=gone)))
+                    state = products.Receipt(path, game)
+                    self.assertEqual(state.data["done"], ["common"])
+                    state.mark("map:loom")
+                    saved = json.loads(path.read_text())
+                    self.assertEqual(saved["done"], ["common", "map:loom"])
+                    self.assertEqual(saved["game"], str(game))
+            # A copy that is still there and is not this one is another copy.
+            other = root / "other" / "GameData" / "data" / "_lvl_pc"
+            other.mkdir(parents=True)
+            path.write_text(json.dumps(dict(base, game=str(other))))
+            self.assertEqual(products.Receipt(path, game).data["done"], [])
+            # A relative spelling names no place: never a move.
+            path.write_text(json.dumps(dict(base, game="GameData/data/_lvl_pc")))
+            self.assertEqual(products.Receipt(path, game).data["done"], [])
 
     def test_receipt_with_unusable_done_list_starts_an_empty_plan(self):
         with tempfile.TemporaryDirectory() as tmp:

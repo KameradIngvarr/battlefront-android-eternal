@@ -18,79 +18,6 @@ const LOOK_CLAMP: f64 = 16.0;
 const PRONE_PITCH: f64 = 0.4;
 const DOWN: Vector3 = Vector3 { x: 0.0, y: -1.0, z: 0.0 };
 
-const SPAWN_RINGS: [f64; 5] = [0.75, 1.5, 2.25, 3.0, 4.0];
-
-/// Resolves a floor point around `(x, y, z)` whose unit collision spheres do not
-/// overlap solid world geometry, preventing spawns inside walls, props, or under overhangs.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_clear_spawn_with<C: ?Sized>(
-    ctx: &mut C,
-    x: f64,
-    y: f64,
-    z: f64,
-    yaw: f64,
-    radius: f64,
-    forward_offset: f64,
-    mut cast: impl FnMut(&mut C, &Vector3, &Vector3, f64) -> Option<super::world::CastHit>,
-    mut overlaps: impl FnMut(&mut C, [f64; 3], f64) -> bool,
-) -> ([f64; 3], bool) {
-    let mut probe_floor = |c: &mut C, cx: f64, cy: f64, cz: f64| -> Option<f64> {
-        let high = cast(c, &Vector3 { x: cx, y: cy + 1.5, z: cz }, &DOWN, 50.0);
-        if let Some(hit) = &high {
-            if hit.normal.y >= 0.5 && hit.distance >= 0.25 {
-                return Some(hit.point.y);
-            }
-        }
-        let low = cast(c, &Vector3 { x: cx, y: cy + 0.65, z: cz }, &DOWN, 50.0);
-        if let Some(hit) = &low {
-            if hit.normal.y >= 0.5 {
-                return Some(hit.point.y);
-            }
-        }
-        None
-    };
-
-    let (sy, cy_ang) = v8math::sin_cos(yaw);
-    let fx = sy * forward_offset;
-    let fz = cy_ang * forward_offset;
-    let mut is_clear = |c: &mut C, cx: f64, fy: f64, cz: f64| -> bool {
-        !overlaps(c, [cx + fx, fy + 0.72, cz + fz], radius)
-            && !overlaps(c, [cx + fx, fy + 1.48, cz + fz], radius)
-            && (forward_offset <= 0.0
-                || !overlaps(c, [cx, fy + 0.72, cz], (radius - 0.05).max(0.35)))
-    };
-
-    let origin_fy = probe_floor(ctx, x, y, z);
-    if let Some(fy) = origin_fy {
-        if is_clear(ctx, x, fy, z) {
-            return ([x, fy, z], true);
-        }
-    }
-
-    for &dist in &SPAWN_RINGS {
-        for k in 0..8 {
-            let angle = yaw + (k as f64) * std::f64::consts::FRAC_PI_4;
-            let (sa, ca) = v8math::sin_cos(angle);
-            let cx = x + sa * dist;
-            let cz = z + ca * dist;
-            if let Some(fy) = probe_floor(ctx, cx, y, cz) {
-                if (fy - y).abs() <= 2.5 && is_clear(ctx, cx, fy, cz) {
-                    return ([cx, fy, cz], true);
-                }
-            }
-        }
-    }
-
-    if let Some(fy) = origin_fy {
-        return ([x, fy, z], true);
-    }
-    let raw = cast(ctx, &Vector3 { x, y: y + 1.5, z }, &DOWN, 50.0);
-    match raw {
-        Some(hit) => ([x, hit.point.y, z], true),
-        None => ([x, y, z], false),
-    }
-}
-
 impl Soldier {
     /// `mode.turn` (MODES): the posture's turn scale.
     pub fn mode_turn(&self) -> f64 {
@@ -154,47 +81,20 @@ impl Soldier {
         self.aim_pitch = clamp(self.aim_pitch + (if invert { dy } else { -dy }) * sensitivity * rate, low, high);
     }
 
-    /// spawn(x, y, z, yaw): fresh, on the ground near `(x, y, z)` clear of world geometry.
+    /// spawn(x, y, z, yaw): fresh, on the ground under the
+    /// point (a ray down from 1.5 m above it, 50 m long).
     pub fn spawn(&mut self, x: f64, y: f64, z: f64, yaw: f64, world: &mut dyn UnitsWorld) {
-        self.spawn_clear_with(
-            world,
-            x,
-            y,
-            z,
-            yaw,
-            |w, origin, direction, far| w.cast(origin, direction, far),
-            |w, center, radius| w.overlaps_sphere(center, radius),
-        );
+        if world.exact_spawn() {
+            self.spawn_exact(x, y, z, yaw);
+        } else {
+            self.spawn_with(x, y, z, yaw, |origin, direction, far| world.cast(origin, direction, far));
+        }
     }
 
-    // Cold page births use the same reset with the native collision owner.
-    // A supplied query also keeps synthetic fixtures independent of a world.
-    pub fn spawn_with(&mut self, x: f64, y: f64, z: f64, yaw: f64,
-        mut cast: impl FnMut(&Vector3, &Vector3, f64) -> Option<super::world::CastHit>) {
-        self.spawn_clear_with(
-            &mut cast,
-            x,
-            y,
-            z,
-            yaw,
-            |c, origin, direction, far| c(origin, direction, far),
-            |_, _, _| false,
-        );
-    }
-
-    pub(crate) fn spawn_clear_with<C: ?Sized>(
-        &mut self,
-        ctx: &mut C,
-        x: f64,
-        y: f64,
-        z: f64,
-        yaw: f64,
-        cast: impl FnMut(&mut C, &Vector3, &Vector3, f64) -> Option<super::world::CastHit>,
-        overlaps: impl FnMut(&mut C, [f64; 3], f64) -> bool,
-    ) {
+    /// Fresh, standing at the exact feet `(x, y, z)` with no downward raycast.
+    pub fn spawn_exact(&mut self, x: f64, y: f64, z: f64, yaw: f64) {
         self.pass_through = None;
-        let (pos, grounded) = resolve_clear_spawn_with(ctx, x, y, z, yaw, 0.50, 0.15, cast, overlaps);
-        self.position = pos;
+        self.position = [x, y, z];
         self.velocity = [0.0; 3];
         self.normal = [0.0, 1.0, 0.0];
         self.aim_yaw = yaw;
@@ -205,7 +105,34 @@ impl Soldier {
         self.state_time = 0.0;
         self.lock = 0.0;
         self.fuel = if self.jet.recharge > 0.0 { 0.5 } else { 0.0 };
-        self.grounded = grounded;
+        self.grounded = true;
+        self.ground_adjustment = 0.0;
+        self.previous = self.position;
+        self.settled = self.position;
+    }
+
+    // Cold page births use the same reset with the native collision owner.
+    // A supplied query also keeps synthetic fixtures independent of a world.
+    pub fn spawn_with(&mut self, x: f64, y: f64, z: f64, yaw: f64,
+        mut cast: impl FnMut(&Vector3, &Vector3, f64) -> Option<super::world::CastHit>) {
+        self.pass_through = None;
+        self.position = [x, y, z];
+        let origin = Vector3 { x, y: y + 1.5, z };
+        let hit = cast(&origin, &DOWN, 50.0);
+        if let Some(hit) = &hit {
+            self.position[1] = hit.point.y;
+        }
+        self.velocity = [0.0; 3];
+        self.normal = [0.0, 1.0, 0.0];
+        self.aim_yaw = yaw;
+        self.aim_pitch = -0.07;
+        self.posture = Posture::Stand;
+        self.air = None;
+        self.dive = 0.0;
+        self.state_time = 0.0;
+        self.lock = 0.0;
+        self.fuel = if self.jet.recharge > 0.0 { 0.5 } else { 0.0 };
+        self.grounded = hit.is_some();
         self.ground_adjustment = 0.0;
         self.previous = self.position;
         self.settled = self.position;
@@ -247,18 +174,29 @@ impl Droideka {
     /// JavaScript calls it (after the shield took its part, before it drops).
     pub fn absorb(&mut self, amount: f64, on_shield: f64, mut hit: impl FnMut(&Droideka, f64)) -> f64 {
         match &self.shield {
-            Some(shield) if shield.on && on_shield > 0.0 => {}
+            Some(shield) if shield.on && amount.is_finite() && on_shield.is_finite() && on_shield > 0.0 => {}
             _ => return amount,
         }
         let shield = self.shield.as_mut().unwrap();
+        if !shield.value.is_finite() {
+            shield.value = 0.0;
+            shield.on = false;
+            return amount;
+        }
         let taken = v8math::min(shield.value, on_shield);
         shield.value -= taken;
         if taken > 0.0 {
             hit(self, taken);
         }
         let shield = self.shield.as_mut().unwrap();
-        if shield.value <= 0.0 {
+        if shield.value.is_nan() || shield.value <= 0.0 {
             shield.on = false;
+        }
+        if !amount.is_finite() {
+            return if amount > 0.0 { amount } else { 0.0 };
+        }
+        if !on_shield.is_finite() {
+            return amount;
         }
         amount * (1.0 - taken / on_shield)
     }
@@ -288,45 +226,44 @@ impl Droideka {
     }
 
     /// spawn(x, y, z, yaw) up to its mode: on the ground
-    /// near the point clear of world geometry, still, its shield full and down.
-    /// The caller enters mode 0 and resets the rig's animator.
+    /// under the point, still, its shield full and down. The caller enters
+    /// mode 0 and resets the rig's animator.
     pub fn spawn_place(&mut self, x: f64, y: f64, z: f64, yaw: f64, world: &mut dyn UnitsWorld) {
-        self.spawn_clear_with(
-            world,
-            x,
-            y,
-            z,
-            yaw,
-            |w, p, d, far| w.cast(p, d, far),
-            |w, c, r| w.overlaps_sphere(c, r),
-        );
+        if world.exact_spawn() {
+            self.spawn_exact(x, y, z, yaw);
+        } else {
+            self.spawn_with(x, y, z, yaw, |p, d, far| world.cast(p, d, far));
+        }
+    }
+
+    /// Fresh, standing at the exact feet `(x, y, z)` with no downward raycast.
+    pub fn spawn_exact(&mut self, x: f64, y: f64, z: f64, yaw: f64) {
+        self.position = [x, y, z];
+        self.previous = [x, y, z];
+        self.settled = [x, y, z];
+        self.velocity = [0.0; 3];
+        self.aim_yaw = yaw;
+        self.aim_pitch = 0.0;
+        self.legs = 0.0;
+        self.spin = 0.0;
+        self.dead = false;
+        self.grounded = true;
+        self.gun_yaw = [0.0; 2];
+        self.gun_pitch = [0.0; 2];
+        if let Some(shield) = &mut self.shield {
+            shield.on = false;
+            shield.value = shield.max;
+        }
     }
     /// Droideka.spawn uses this same reset beside the client collision owner.
     /// The query is native; only its resource mirrors return to the host.
     pub fn spawn_with(&mut self,x:f64,y:f64,z:f64,yaw:f64,
         mut cast:impl FnMut(&Vector3,&Vector3,f64)->Option<super::world::CastHit>) {
-        self.spawn_clear_with(
-            &mut cast,
-            x,
-            y,
-            z,
-            yaw,
-            |c, p, d, far| c(p, d, far),
-            |_, _, _| false,
-        );
-    }
-    pub(crate) fn spawn_clear_with<C: ?Sized>(
-        &mut self,
-        ctx: &mut C,
-        x: f64,
-        y: f64,
-        z: f64,
-        yaw: f64,
-        cast: impl FnMut(&mut C, &Vector3, &Vector3, f64) -> Option<super::world::CastHit>,
-        overlaps: impl FnMut(&mut C, [f64; 3], f64) -> bool,
-    ) {
-        let (pos, _) = resolve_clear_spawn_with(ctx, x, y, z, yaw, 0.60, 0.0, cast, overlaps);
-        self.position = pos;
+        self.position = [x, y, z];
+        let from = Vector3 { x, y: y + 1.5, z };
+        if let Some(hit) = cast(&from, &DOWN, 50.0) {
+            self.position[1] = hit.point.y;
+        }
         self.velocity = [0.0; 3];
         self.aim_yaw = yaw;
         self.aim_pitch = 0.0;

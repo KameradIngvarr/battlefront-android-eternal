@@ -1162,9 +1162,15 @@ fn threaded_world_steps_at_60hz_without_blocking_or_allocating_on_render_thread(
         post_name: "cp1".to_string(),
     });
 
-    // Wait briefly for the 60 Hz world thread to publish a few ticks.
-    std::thread::sleep(std::time::Duration::from_millis(60));
-    let drained = world.poll_publications(&mut receiver, 100.0).unwrap();
+    // Wait for the 60 Hz world thread to publish its first ticks. A quiet computer needs about
+    // 60 ms; a busy two-core runner can take much longer to start the thread, so the wait ends
+    // when they are there (or after ten seconds), not after a fixed time.
+    let started = std::time::Instant::now();
+    let mut drained = world.poll_publications(&mut receiver, 100.0).unwrap();
+    while (drained == 0 || world.latest_tick() < 1.0 || world.tick_stats().count < 1) && started.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        drained += world.poll_publications(&mut receiver, 100.0).unwrap();
+    }
     assert!(drained > 0);
     assert!(world.latest_tick() >= 1.0);
     assert!(world.tick_stats().count >= 1);
@@ -1202,8 +1208,12 @@ fn threaded_world_steps_at_60hz_without_blocking_or_allocating_on_render_thread(
     assert_eq!(ALLOCATIONS.with(|count| count.get()), 0);
     assert_eq!(world.renderer_blocks(), 0);
 
-    // Allow the real world-thread handoff to consume the queued input.
-    std::thread::sleep(std::time::Duration::from_millis(80));
+    // Allow the real world-thread handoff to consume the queued input: until the world has taken
+    // the last command sent (or ten seconds), not a fixed 80 ms a busy runner can miss.
+    let started = std::time::Instant::now();
+    while observed.load(std::sync::atomic::Ordering::SeqCst) != 200 && started.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let shown = f64::from_bits(observed_view.load(std::sync::atomic::Ordering::SeqCst));
     println!("render view tick=42.5 authority fire view tick={shown}");
     assert_eq!(shown, 42.5, "fire rewind must use the renderer's displayed tick");
@@ -1453,4 +1463,50 @@ fn native_menu_team_switch_keeps_publication_and_spawns_the_other_roster() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// The 2004 addition of the 2005 change of unit: standing in his own post's capture region and facing the post, the
+/// Instant Action player picks another class and his soldier is replaced where he stands, with no death.
+#[test]
+fn a_2004_soldier_changes_unit_at_his_post() {
+    let Some(root) = std::env::var_os("BFE_CONTENT_DIR").map(std::path::PathBuf::from) else { return; };
+    std::thread::Builder::new().stack_size(8 << 20).spawn(move || {
+        let options = options::Options { root, battle: vec!["--map".into(), "nab2".into(), "--side".into(), "rep".into()], audio: false, duration: None, name: None, bots: Default::default() };
+        let prepared = local::launch::Prepared::with_spawn_screen(&options, true).unwrap();
+        let mut world = runtime::Runtime::new(*prepared.engine, *prepared.admission, 0.0, 0.0).unwrap();
+        world.spawn_human(world.receiver().own.team, "rep_inf_clone_trooper", "cp5").unwrap();
+        let mut device = bfe_client::input::Input::default();
+        let mut sequence = 0u32;
+        fn ticks<E: runtime::Engine>(world: &mut runtime::Runtime<E>, device: &mut bfe_client::input::Input, sequence: &mut u32, n: u32) {
+            for _ in 0..n {
+                *sequence += 1;
+                let generation = world.receiver().own.generation as u32;
+                let (command, look, flight, _) = device.sample(*sequence, generation, true, 16. / 9., 1., false);
+                world.step(&command, &look, &flight).unwrap();
+            }
+        }
+        ticks(&mut world, &mut device, &mut sequence, 30);
+        let before = world.receiver().own;
+        assert!(before.alive, "the player lives");
+        // Turn until he faces the post, asking for the change at each heading.
+        let mut changed = None;
+        for turn in 0..16 {
+            world.change_unit(before.team, "rep_inf_arc_trooper").unwrap();
+            ticks(&mut world, &mut device, &mut sequence, 6);
+            let now = world.receiver().own;
+            if now.class != before.class {
+                changed = Some((turn, now));
+                break;
+            }
+            device.motion(120., 0.);
+            ticks(&mut world, &mut device, &mut sequence, 4);
+        }
+        let (turn, after) = changed.expect("the change of unit applies at some heading");
+        eprintln!("changed after {turn} turns: class {} -> {}, generation {} -> {}, at {:?} -> {:?}", before.class, after.class,
+            before.generation, after.generation, before.position, after.position);
+        assert!(after.alive && after.generation != before.generation, "a new living soldier");
+        let moved = ((after.position[0] - before.position[0]).powi(2) + (after.position[2] - before.position[2]).powi(2)).sqrt();
+        assert!(moved < 1.0, "the new soldier stands where the old one stood ({moved} m)");
+        world.close();
+    }).unwrap().join().unwrap();
 }

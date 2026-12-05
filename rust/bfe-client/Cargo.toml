@@ -26,6 +26,7 @@ i-slint-core.workspace = true
 bfe-render = { path = "../bfe-render" }
 bfe-battle-ui = { path = "../bfe-battle-ui" }
 bfe-family = { path = "../bfe-family" }
+bfe-vectorize = { path = "../bfe-vectorize" }
 bfe-interface = { path = "../bfe-interface" }
 audio = { path = "../audio" }
 glow = "0.18"
@@ -80,6 +81,11 @@ bfe-test-gate = { path = "../bfe-test-gate" }
 [target.'cfg(unix)'.dependencies]
 # Free disk space before a preparation starts (statvfs through a safe wrapper).
 rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# PlayStation pads read from their own input reports (Windows has no gamepad mapping for
+# them); the crate's Windows backend in Rust, no C library.
+hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 i-slint-renderer-femtovg = { version = "=1.18.1", default-features = false, features = ["opengl"] }

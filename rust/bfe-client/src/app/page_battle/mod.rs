@@ -5,6 +5,8 @@ mod backdrop;
 pub(crate) use backdrop::Backdrop;
 mod director;
 mod gpu;
+mod labels;
+pub(crate) use labels::LiveLabel;
 mod rig;
 mod textures;
 use super::settings::AppSettingsStore;
@@ -65,15 +67,22 @@ pub(super) struct PageBattle {
     pin_waves: Vec<f64>,
     flare: f64,
     pins: Vec<gpu::Pin>,
+    labels: labels::Labels,
+    // The view the stage on screen was drawn in (a kept frame shows an older one).
+    drawn: Option<rig::Pose>,
     kept: backdrop::Kept,
     behind: Backdrop,
     // Seconds since the stage was last drawn (a kept frame skips its draw).
     undrawn: f64,
+    // The screen was opened: the next draw shows the unit from the start.
+    fresh: bool,
     director: director::Director,
     post: Option<String>,
     pub shot: Option<bfe_battle_ui::spawn::CameraShot>,
     /// The stage has the 2004 look's room (a 2005 battle's stage stands in the battle behind).
     room: bool,
+    /// Visibility multiplier for the stage as the spawn page fades out to the wave clock.
+    fade: f64,
 }
 /// An explicitly named view wins. Unknown names retain the Classic
 /// fallback; no override follows the front end that launched the battle.
@@ -114,7 +123,8 @@ impl PageBattle {
             Ok(Self {
             // The 2005 game always takes the launcher: the Classic view is the 2004 game's own screen.
             spawn: gpu.is_some() && (swbf2 || page_view(front, &settings.interface.get_string("spawnScreenView"))),
-            scoreboard: gpu.is_some() && !swbf2 && page_view(front, &settings.interface.get_string("scoreboardView")),
+            // The 2005 game's boards have only their page screens.
+            scoreboard: gpu.is_some() && (swbf2 || page_view(front, &settings.interface.get_string("scoreboardView"))),
             room: !swbf2,
             rig: rig::Rig::new(),
             gpu,
@@ -145,12 +155,16 @@ impl PageBattle {
             pin_waves: Vec::new(),
             flare: 0.,
             pins: Vec::new(),
+            labels: labels::Labels::default(),
+            drawn: None,
             kept: backdrop::Kept::default(),
             behind: Backdrop::Draw,
             undrawn: 0.,
+            fresh: false,
             director: director::Director::new(scene.spawn_shots.clone()),
             post: None,
             shot: if swbf2 { scene.spawn_shots.first().copied() } else { None },
+            fade: 1.,
         })
     }
     /// The look the stage's backdrop takes: the 2004 look's room hides the
@@ -196,10 +210,21 @@ impl PageBattle {
     pub fn drag_end(&mut self) {
         self.rig.release();
     }
+    /// A post's point on the disc as the stage on screen shows it.
     pub fn pin_point(&self, post: &SpawnPostEntry, projection: MapProjection) -> [f64; 2] {
-        let x = (post.position[0] - projection.map_x) / projection.map_half;
-        let y = -(post.position[2] - projection.map_z) / projection.map_half;
-        self.rig.map_point(x, y, self.layout)
+        let [x, y] = labels::on_disc(post.position, projection);
+        self.rig.point(self.shown_pose(), x, y, self.layout)
+    }
+    fn shown_pose(&self) -> rig::Pose {
+        self.drawn.unwrap_or_else(|| self.rig.now(self.strength))
+    }
+    /// The label of the post at `index` of the spawn port's posts, carried by the disc.
+    pub fn label(&self, index: usize) -> Option<LiveLabel> {
+        self.labels.live(&self.rig, self.shown_pose(), index)
+    }
+    /// How far the labels have come up with the disc, 0 to 1.
+    pub fn labels_up(&self) -> f64 {
+        ((self.strength - 0.35) / 0.5).clamp(0., 1.)
     }
     /// The map is drawn as the selected team sees it. These UI relations
     /// are refreshed from authority facts before the next ordinary HUD frame.
@@ -246,6 +271,19 @@ impl PageBattle {
         self.kept.forget();
         self.strength = 0.;
         self.rig.dragging = false;
+        self.labels.forget();
+        self.drawn = None;
+    }
+    /// The page put itself away while its player waits for a server battle's spawn wave (only the count shows):
+    /// as a close, so bringing it back plays its entry again.
+    pub fn put_away(&mut self) {
+        if self.was_open {
+            eprintln!("page spawn view put away for the wave");
+        }
+        self.was_open = false;
+        self.kept.forget();
+        self.strength = 0.;
+        self.rig.dragging = false;
     }
     pub fn update(
         &mut self,
@@ -256,6 +294,7 @@ impl PageBattle {
         theme: &str,
         countdown: bool,
         first_life: bool,
+        projection: MapProjection,
     ) {
         self.dt = dt;
         self.undrawn += dt;
@@ -300,6 +339,9 @@ impl PageBattle {
             self.pulse = 1.;
             self.director.open(!self.room && first_life);
             self.post = None;
+            self.fresh = true;
+            self.labels.forget();
+            self.drawn = None;
             self.was_open = true;
         }
         self.class_id = port.class_registry_ids[usize::from(model.team == 2)]
@@ -382,6 +424,16 @@ impl PageBattle {
         }
         self.flare = (self.flare - dt * 2.5).max(0.);
         self.rig.update(dt, size[0] as f64 / size[1] as f64);
+        self.labels.update(
+            &self.rig,
+            self.layout,
+            look,
+            self.map_metrics,
+            projection,
+            &port.posts,
+            model.post.as_deref(),
+            dt,
+        );
         self.behind = self.kept.choose(self.stage_look(look), dt);
     }
     pub fn pointer(&mut self, p: [f64; 2]) {
@@ -514,9 +566,7 @@ impl PageBattle {
             if post.owner != model.team {
                 continue;
             }
-            let x = (post.position[0] - projection.map_x) / projection.map_half;
-            let y = -(post.position[2] - projection.map_z) / projection.map_half;
-            let p = self.rig.map_point(x, y, self.layout);
+            let p = self.pin_point(post, projection);
             let reach = self.map_metrics.hit_diameter_logical * 0.5;
             regions.push((
                 self.layout
@@ -524,6 +574,9 @@ impl PageBattle {
                 SpawnHitTarget::PostIndex(index),
             ));
         }
+    }
+    pub fn set_fade(&mut self, fade: f64) {
+        self.fade = fade.clamp(0., 1.);
     }
     pub fn draw(
         &mut self,
@@ -535,14 +588,18 @@ impl PageBattle {
         port: &super::battle::LiveSpawnPort,
     ) -> Result<(), String> {
         let Some(gpu) = self.gpu.as_mut() else { return Ok(()) };
+        let pose = self.rig.now(self.strength);
+        self.drawn = Some(pose);
         let look = BattleLook::new(theme);
         let aspect = self.layout.width / self.layout.height;
+        let fade = self.fade;
+        let strength = self.strength * fade;
         gpu.before(
             &mut scene.bridge,
             &self.rig,
             aspect,
             look.index,
-            self.strength,
+            strength,
             self.dip,
         );
         unsafe {
@@ -554,7 +611,7 @@ impl PageBattle {
             &mut scene.bridge,
             &self.rig,
             look.index,
-            self.strength,
+            strength,
             self.pulse,
             dt,
         );
@@ -563,43 +620,54 @@ impl PageBattle {
             && !port.rosters[usize::from(model.team == 2)].get(model.class_index).is_some_and(|entry| entry.eligible);
         let walker = scene.online.as_ref().is_some_and(|units| units.has_walker_model(class));
         let saber_enhanced = scene.saber_enhanced;
-        if let Some(characters) = scene.characters.as_mut().filter(|_| !walker) {
-            // The 2005 soldier stage uses the same model and attachments as the battle.
-            characters.set_saber_enhanced(saber_enhanced);
-            let records = characters.preview(
-                &mut scene.bridge,
-                class,
-                &self.rig.parent(scale),
-                dt,
-                &self.rig.inverse,
-                &self.rig.projection,
-                look.index,
-                self.building,
-            );
-            scene.draw_deployment_figure(records, locked)?;
-        } else if let Some(online) = &mut scene.online {
-            let records = online.preview(
-                &mut scene.bridge,
-                class,
-                &self.rig.parent(scale),
-                dt,
-                &self.rig.inverse,
-                &self.rig.projection,
-                look.index,
-                self.building,
-            );
-            scene.draw_deployment_figure(records..records, locked)?;
+        // A unit shown again starts over: its reload plays at once. A 2005
+        // battle draws soldiers and droidekas by two stages; the one not
+        // drawn forgets what it last showed.
+        let fresh = std::mem::take(&mut self.fresh);
+        let soldier_stage = !walker && scene.characters.is_some();
+        if let Some(online) = scene.online.as_mut().filter(|_| fresh || soldier_stage) {
+            online.restart_preview();
+        }
+        if let Some(characters) = scene.characters.as_mut().filter(|_| fresh || !soldier_stage) {
+            characters.restart_preview();
+        }
+        // Opaque stage props (unit figure and emblems) leave as the fade away begins so they never sit opaque over
+        // the fading backdrop and count panel.
+        if fade >= 0.999 {
+            if let Some(characters) = scene.characters.as_mut().filter(|_| !walker) {
+                // The 2005 soldier stage uses the same model and attachments as the battle.
+                characters.set_saber_enhanced(saber_enhanced);
+                let records = characters.preview(
+                    &mut scene.bridge,
+                    class,
+                    &self.rig.parent(scale),
+                    dt,
+                    &self.rig.inverse,
+                    &self.rig.projection,
+                    look.index,
+                    self.building,
+                );
+                scene.draw_deployment_figure(records, locked)?;
+            } else if let Some(online) = &mut scene.online {
+                let records = online.preview(
+                    &mut scene.bridge,
+                    class,
+                    &self.rig.parent(scale),
+                    dt,
+                    &self.rig.inverse,
+                    &self.rig.projection,
+                    look.index,
+                    self.building,
+                );
+                scene.draw_deployment_figure(records..records, locked)?;
+            }
         }
         self.pins.clear();
         for (index, post) in port.posts.iter().enumerate() {
-            let x = (post.position[0] - projection.map_x) / projection.map_half;
-            let y = -(post.position[2] - projection.map_z) / projection.map_half;
-            if x.hypot(y) > 1. {
-                continue;
-            }
+            let [x, y] = labels::on_disc(post.position, projection);
             let picked = model.post.as_deref() == Some(post.name.as_str());
             let own = post.owner == model.team;
-            let point = self.rig.map_point(x, y, self.layout);
+            let point = self.rig.point(pose, x, y, self.layout);
             let hover_reach = self.map_metrics.hit_diameter_logical * 0.5;
             let hovered = (point[0] - self.cursor[0]).hypot(point[1] - self.cursor[1]) < hover_reach;
             let target = if picked {
@@ -635,42 +703,44 @@ impl PageBattle {
             &mut scene.bridge,
             &self.rig,
             look.index,
-            self.strength,
+            strength,
             self.flare,
             &self.pins,
         );
-        let sides = &port.teams;
-        // The other team's emblem wakes (larger, opaque, spinning the other way) while the pointer is over
-        // its plate or emblem and the player may switch to it (hoverTeam / woken).
-        let woken = if model.can_switch_teams(port) {
-            let l = self.layout;
-            let boxed = (l.height * 0.074).clamp(46., 80.) + l.width * 0.007;
-            (0..2).find(|&i| {
-                let plate = l.teams[i];
-                let (left, right) = if i == 0 {
-                    (plate[0] - boxed, plate[2])
-                } else {
-                    (plate[0], plate[2] + boxed)
-                };
-                i as u8 + 1 != model.team
-                    && self.cursor[0] >= left
-                    && self.cursor[0] <= right
-                    && self.cursor[1] >= plate[1]
-                    && self.cursor[1] <= plate[3]
-            })
-        } else {
-            None
-        };
-        gpu.logos(
-            &mut scene.bridge,
-            &self.rig,
-            self.layout,
-            model.team,
-            self.logo_spin,
-            self.logo_swap / 0.4,
-            woken,
-            [sides[0].side.as_str(), sides[1].side.as_str()],
-        );
+        if fade >= 0.999 {
+            let sides = &port.teams;
+            // The other team's emblem wakes (larger, opaque, spinning the other way) while the pointer is over
+            // its plate or emblem and the player may switch to it (hoverTeam / woken).
+            let woken = if model.can_switch_teams(port) {
+                let l = self.layout;
+                let boxed = (l.height * 0.074).clamp(46., 80.) + l.width * 0.007;
+                (0..2).find(|&i| {
+                    let plate = l.teams[i];
+                    let (left, right) = if i == 0 {
+                        (plate[0] - boxed, plate[2])
+                    } else {
+                        (plate[0], plate[2] + boxed)
+                    };
+                    i as u8 + 1 != model.team
+                        && self.cursor[0] >= left
+                        && self.cursor[0] <= right
+                        && self.cursor[1] >= plate[1]
+                        && self.cursor[1] <= plate[3]
+                })
+            } else {
+                None
+            };
+            gpu.logos(
+                &mut scene.bridge,
+                &self.rig,
+                self.layout,
+                model.team,
+                self.logo_spin,
+                self.logo_swap / 0.4,
+                woken,
+                [sides[0].side.as_str(), sides[1].side.as_str()],
+            );
+        }
         scene.bridge.r.core.state.reset();
         Ok(())
     }

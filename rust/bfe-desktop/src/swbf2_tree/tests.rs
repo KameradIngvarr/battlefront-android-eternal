@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+mod restore;
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
@@ -175,11 +177,14 @@ fn install(at: &Path) -> PathBuf {
     at.to_path_buf()
 }
 
-/// A made-up installation folder on no disk, spelled absolutely for this platform.
-#[cfg(windows)]
-const ANOTHER_COPY: &str = r"C:\another\copy\GameData\data\_lvl_pc";
-#[cfg(not(windows))]
-const ANOTHER_COPY: &str = "/another/copy/GameData/data/_lvl_pc";
+/// The folder of another copy of the game beside the content folder `root`: there, and not the
+/// copy a test prepares from (a folder that is gone is a copy that moved, not another one).
+fn another_copy(root: &Path) -> PathBuf {
+    let name = root.file_name().unwrap().to_string_lossy().into_owned();
+    let lvl = root.with_file_name(format!("{name}-another-copy")).join("GameData/data/_lvl_pc");
+    fs::create_dir_all(&lvl).unwrap();
+    lvl
+}
 
 fn game_path(install: &Path) -> String {
     fs::canonicalize(install.join("GameData/data/_lvl_pc"))
@@ -606,6 +611,324 @@ fn a_tree_whose_shared_step_left_out_the_loading_screen_or_the_battle_interface_
 }
 
 #[test]
+fn a_tree_with_the_additions_list_of_suns_still_plays() {
+    let s = Scratch::new("suns");
+    let game = install(&s.join("game"));
+    let dir = swbf2_dir(&s.join("tree"));
+    tree(&dir, &game, same);
+    assert_eq!(found(&dir, &game), Swbf2Record::Complete);
+    // The menu's content additions write the list of suns outside the record.
+    put(&dir, "common/sky/suns.json", br#"{"maps":{}}"#);
+    assert_eq!(found(&dir, &game), Swbf2Record::Complete);
+    // Any other unlisted file in the shared folder still asks for a preparation pass.
+    put(&dir, "common/stray.json", b"{}");
+    assert_eq!(found(&dir, &game), Swbf2Record::Resumable);
+}
+
+/// A Python that runs the preparation tools here (3.11 or newer), if there is one.
+fn python() -> Option<PathBuf> {
+    let named = std::env::var_os("BFE_CI_PYTHON").map(PathBuf::from);
+    named.into_iter().chain(["python3", "python"].map(PathBuf::from)).find(|program| {
+        std::process::Command::new(program)
+            .args(["-c", "import sys; raise SystemExit(sys.version_info < (3, 11))"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    })
+}
+
+/// The steps of the tree `dir` that the preparation tools would run again because their files
+/// are not the ones the record lists, as the tools' own inventory reads the tree
+/// (tools/zero_outputs2.py, the comparison of tools/zero_mission2.py).
+fn steps_the_tools_would_redo(python: &Path, dir: &Path) -> Vec<String> {
+    const SCRIPT: &str = r#"
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import zero_outputs2 as products
+root = Path(sys.argv[2])
+receipt = json.loads((root / ".prepare-swbf2.json").read_bytes())
+actual = products.inventory(root)
+prior = {key: products.listed(rows) for key, rows in receipt["outputs"].items()}
+print(json.dumps(sorted(key for key in set(prior) | set(actual)
+                        if not products.matches(prior.get(key), actual.get(key, [])))))
+"#;
+    let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools");
+    let output = std::process::Command::new(python)
+        .args(["-B", "-c", SCRIPT])
+        .arg(&tools)
+        .arg(dir)
+        .output()
+        .expect("start the preparation tools' Python");
+    assert!(output.status.success(), "the tools' inventory: {}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_slice(&output.stdout).expect("the tools' answer")
+}
+
+/// The client's check and the tools' inventory leave the same files out of a record. Where they
+/// disagree the client opens a library to the menu and the tools' next run in the menu's
+/// background takes its shared step for changed and records the library unfinished (or the
+/// other way round: the tools finish a library the client then sends back to preparation).
+#[test]
+fn the_client_and_the_tools_leave_the_same_files_out_of_a_record() {
+    let python = python();
+    // Where the tests run for every change there is a Python: the tools' side is never skipped.
+    assert!(
+        python.is_some() || !(cfg!(target_os = "linux") && std::env::var_os("CI").is_some()),
+        "no Python 3.11 to run the preparation tools' side of this test"
+    );
+    let s = Scratch::new("both-sides");
+    let game = install(&s.join("game"));
+    let suns = br#"{"maps":{},"version":1}"#;
+    let listed = |fields: &mut serde_json::Map<String, Value>| {
+        // As a preparation that wrote the suns with its shared step recorded them.
+        fields["outputs"]["common"].as_array_mut().unwrap().push(json!(["common/sky/suns.json", suns.len()]));
+    };
+    type Case<'a> = (&'a str, &'a dyn Fn(&Path), bool, bool);
+    let cases: [Case; 7] = [
+        ("as prepared before the suns existed", &|_| {}, false, true),
+        ("the menu added the suns, unlisted", &|dir| put(dir, "common/sky/suns.json", suns), false, true),
+        ("an addition stopped half way left its part file", &|dir| put(dir, "common/sky/.bfe-suns-0123456789abcdef0123456789abcdef.part", b"{"), false, true),
+        ("the record lists the suns and they are there", &|dir| put(dir, "common/sky/suns.json", suns), true, true),
+        ("the record lists the suns and they are gone", &|_| {}, true, true),
+        ("an unlisted file elsewhere in the shared folder", &|dir| put(dir, "common/stray.json", b"{}"), false, false),
+        ("a folder that only starts with the same letters", &|dir| put(dir, "common/skyline/suns.json", suns), false, false),
+    ];
+    for (number, (what, change, in_record, whole)) in cases.iter().enumerate() {
+        let dir = swbf2_dir(&s.join(&format!("tree-{number}")));
+        if *in_record { tree(&dir, &game, listed) } else { tree(&dir, &game, same) }
+        change(&dir);
+        let client = found(&dir, &game) == Swbf2Record::Complete;
+        assert_eq!(client, *whole, "{what}: the client's check");
+        if let Some(python) = &python {
+            let again = steps_the_tools_would_redo(python, &dir);
+            assert_eq!(again.is_empty(), *whole, "{what}: the tools would run {again:?} again");
+        }
+    }
+    if python.is_none() {
+        eprintln!("no Python 3.11 here: only the client's side of this test ran");
+    }
+}
+
+/// The tools' view of the optional packs of the tree `dir`: their list of pack folders and step
+/// prefixes, the core steps they would run again, and whether the haze of map `zz1` and the list
+/// of the menu's movies count as built (their steps' own check, tools/zero_mission2.py).
+fn tools_view_of_packs(python: &Path, dir: &Path) -> Value {
+    const SCRIPT: &str = r#"
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import zero_outputs2 as products
+import zero_mission2
+root = Path(sys.argv[2])
+receipt = json.loads((root / ".prepare-swbf2.json").read_bytes())
+actual = products.inventory(root)
+prior = {key: products.listed(rows) for key, rows in receipt["outputs"].items()}
+shared = prior.get("*")
+print(json.dumps({
+    "packs": list(products.OPTIONAL_PACKS),
+    "prefixes": list(zero_mission2.OPTIONAL_PREFIXES),
+    "core": sorted(key for key in set(prior) | set(actual)
+                   if key != "*" and not products.matches(prior.get(key), actual.get(key, []))),
+    "haze": zero_mission2.optional_listed(root, "haze/zz1/", "haze.json", shared),
+    "movies": zero_mission2.optional_listed(root, "movies/", "manifest.json", shared),
+    "reticles": zero_mission2.optional_listed(root, "reticles/", "shapes.json", shared),
+}))
+"#;
+    let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools");
+    let output = std::process::Command::new(python)
+        .args(["-B", "-c", SCRIPT])
+        .arg(&tools)
+        .arg(dir)
+        .env("BFE_FAMILY", "swbf2")
+        .env("PYTHONUTF8", "1")
+        .output()
+        .expect("start the preparation tools' Python");
+    assert!(output.status.success(), "the tools' view of the packs: {}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_slice(&output.stdout).expect("the tools' answer")
+}
+
+/// The optional packs (a map's haze, the list of the menu's movies, the water, pieces and
+/// attached props) never decide whether a library is complete, on either side, at any point of
+/// their life: before they exist, while their steps install files the record does not list yet,
+/// once listed, and when a step builds a pack again (files replaced or removed before the record
+/// says so) or the player removed it. The client opens the library; the tools run no core step
+/// again and build only the pack that is not listed as it is on disk, in the menu's background.
+#[test]
+fn optional_packs_never_decide_a_library_on_either_side() {
+    let python = python();
+    // Where the tests run for every change there is a Python: the tools' side is never skipped.
+    assert!(
+        python.is_some() || !(cfg!(target_os = "linux") && std::env::var_os("CI").is_some()),
+        "no Python 3.11 to run the preparation tools' side of this test"
+    );
+    let s = Scratch::new("packs");
+    let game = install(&s.join("game"));
+    const HAZE: &str = "haze/zz1/haze.json";
+    const FOG: &str = "haze/zz1/textures/fog.png";
+    const MOVIES: &str = "movies/manifest.json";
+    const RETICLES: &str = "reticles/shapes.json";
+    let haze = br#"{"atmosphere":null}"#;
+    let fog = b"made-up fog texture";
+    let movies = br#"{"version":1,"backdrop":[],"movies":{}}"#;
+    let reticles = br#"{"version":1,"shapes":{}}"#;
+    let all = |dir: &Path| {
+        put(dir, FOG, fog);
+        put(dir, HAZE, haze);
+        put(dir, MOVIES, movies);
+        put(dir, RETICLES, reticles);
+    };
+    let listed = |fields: &mut serde_json::Map<String, Value>| {
+        // As the steps' ends record them: with the shared files.
+        let shared = fields["outputs"]["*"].as_array_mut().unwrap();
+        for (rel, len) in [(FOG, fog.len()), (HAZE, haze.len()), (MOVIES, movies.len()), (RETICLES, reticles.len())] {
+            shared.push(json!([rel, len]));
+        }
+    };
+    // (what, the record lists the packs, the change on disk, the haze and the movies count as built)
+    type Case<'a> = (&'a str, bool, &'a dyn Fn(&Path), [bool; 2]);
+    let cases: [Case; 6] = [
+        ("before the packs exist", false, &|_| {}, [false, false]),
+        ("a step stopped before its marker", false, &|dir| put(dir, FOG, fog), [false, false]),
+        ("the steps installed their files, the record not yet written", false, &all, [false, false]),
+        ("the record lists the packs as they are on disk", true, &all, [true, true]),
+        ("a step building the haze again replaced a file and removed another", true, &|dir| {
+            put(dir, FOG, b"another made-up fog texture, longer");
+            put(dir, MOVIES, movies);
+            put(dir, RETICLES, reticles);
+        }, [false, true]),
+        ("the player removed the packs the record lists", true, &|_| {}, [false, false]),
+    ];
+    for (number, (what, in_record, change, [haze_built, movies_built])) in cases.iter().enumerate() {
+        let dir = swbf2_dir(&s.join(&format!("tree-{number}")));
+        if *in_record { tree(&dir, &game, listed) } else { tree(&dir, &game, same) }
+        change(&dir);
+        assert_eq!(found(&dir, &game), Swbf2Record::Complete, "{what}: the client's check");
+        if let Some(python) = &python {
+            let view = tools_view_of_packs(python, &dir);
+            assert_eq!(view["packs"], json!(OPTIONAL_PACKS), "one list of packs on both sides");
+            let prefixes: Vec<String> = OPTIONAL_PACKS.iter().map(|pack| format!("{pack}:")).collect();
+            assert_eq!(view["prefixes"], json!(prefixes), "each pack's steps are named after its folder");
+            assert_eq!(view["core"], json!([]), "{what}: the tools would run core steps again");
+            assert_eq!(view["haze"], json!(haze_built), "{what}: the haze built");
+            assert_eq!(view["movies"], json!(movies_built), "{what}: the movies built");
+            // The reticle shapes live and are rebuilt as the movies' list is.
+            assert_eq!(view["reticles"], json!(movies_built), "{what}: the reticle shapes built");
+        }
+    }
+    // A folder whose name only starts with a pack's is not one: an unlisted file there still asks
+    // for a preparation pass.
+    for rel in ["hazes/zz1/haze.json", "moviesx/manifest.json", "reticlesx/shapes.json"] {
+        let dir = swbf2_dir(&s.join(&rel.replace('/', "-")));
+        tree(&dir, &game, same);
+        put(&dir, rel, b"{}");
+        assert_eq!(found(&dir, &game), Swbf2Record::Resumable, "{rel}");
+    }
+    assert!(optional_pack(HAZE) && optional_pack(MOVIES) && !optional_pack("haze") && !optional_pack("hazes/a"));
+    if python.is_none() {
+        eprintln!("no Python 3.11 here: only the client's side of this test ran");
+    }
+}
+
+/// A file of every name [`SYSTEM_FILES`] lists (a name of its own for a prefix).
+fn system_file_names() -> Vec<String> {
+    SYSTEM_FILES
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|entry| entry.strip_suffix('*').map_or_else(|| entry.to_string(), |prefix| format!("{prefix}dea_1.png")))
+        .collect()
+}
+
+/// What the preparation tools make of the tree in `dir`: whose it is (`destination_origin`) and
+/// which steps' inventories differ from the record's (`inventory` against `outputs`).
+fn tools_view(python: &Path, dir: &Path) -> Value {
+    const SCRIPT: &str = "import json, sys\n\
+        from pathlib import Path\n\
+        sys.path.insert(0, sys.argv[1])\n\
+        import zero_outputs2 as p\n\
+        root = Path(sys.argv[2])\n\
+        origin = p.destination_origin(root)\n\
+        actual = p.inventory(root)\n\
+        record = root / '.prepare-swbf2.json'\n\
+        recorded = json.loads(record.read_bytes())['outputs'] if record.exists() else {}\n\
+        keys = set(actual) | {k for k, v in recorded.items() if v}\n\
+        print(json.dumps({'origin': origin, 'differ': sorted(k for k in keys if not p.matches(recorded.get(k), actual.get(k, [])))}))\n";
+    let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools");
+    let out = std::process::Command::new(python)
+        .args(["-c", SCRIPT])
+        .arg(&tools)
+        .arg(dir)
+        .env("BFE_FAMILY", "swbf2")
+        .env("PYTHONUTF8", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "the tools refused {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn files_a_file_browser_drops_into_a_library_change_neither_sides_view_of_it() {
+    let names = system_file_names();
+    assert!(names.iter().any(|n| n == "Thumbs.db") && names.iter().any(|n| n == "desktop.ini"));
+    assert!(names.iter().all(|n| is_system_file(n) && is_system_file(&n.to_ascii_uppercase())));
+    // Products and the tree's own files are never system files; a folder of such a name is no file.
+    for product in ["map.json", "load2.json", "Thumbs.db.json", "desktop", ".bfe-family.json", ".prepare.lock"] {
+        assert!(!is_system_file(product), "{product}");
+    }
+    let s = Scratch::new("system-files");
+    let game = install(&s.join("game"));
+    let dir = swbf2_dir(&s.join("tree"));
+    tree(&dir, &game, same);
+    mark(&dir);
+    assert_eq!(found(&dir, &game), Swbf2Record::Complete);
+    // Where a player browsing the library leaves them: its top, the folders the checks list by
+    // name (the loading screen's, the maps', the armies'), and folders of pictures.
+    for folder in ["", "common", "common/shell", "common/shell/load", "maps", "maps/zz1", "sides", "sides/qa",
+                   "audio", "firstperson", "scripts"] {
+        for (n, name) in names.iter().enumerate() {
+            let name = if n % 2 == 0 { name.clone() } else { name.to_ascii_uppercase() };
+            let rel = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+            put(&dir, &rel, b"made-up system file");
+        }
+    }
+    // The client's side: the library still plays, and an export carries none of them.
+    assert_eq!(found(&dir, &game), Swbf2Record::Complete);
+    let exported = content_files(&dir).unwrap();
+    assert!(exported.iter().all(|(rel, ..)| !rel.rsplit('/').next().is_some_and(is_system_file)), "{exported:?}");
+    // Only a file of such a name is one: a folder is not left out.
+    assert!(system_entry(OsStr::new("desktop.ini"), Kind::File) && !system_entry(OsStr::new("desktop.ini"), Kind::Dir));
+    // A new library folder a file browser has shown is still a new one.
+    let fresh = swbf2_dir(&s.join("fresh"));
+    put(&fresh, "desktop.ini", b"made-up folder settings");
+    put(&fresh, "Thumbs.db", b"made-up thumbnails");
+    assert_eq!(found(&fresh, &game), Swbf2Record::Empty);
+
+    // The preparation tools' side, on the same folders: the record's inventory still matches
+    // (nothing to prepare again, nothing "not produced by this preparation" to stop a run).
+    let Some(python) = python() else {
+        // Where the tests run for every change there is a Python: the tools' side is never skipped.
+        assert!(
+            !(cfg!(target_os = "linux") && std::env::var_os("CI").is_some()),
+            "no Python 3.11 to run the preparation tools' side of this test"
+        );
+        eprintln!("no Python 3.11 here: only the client's side of this test ran");
+        return;
+    };
+    assert_eq!(tools_view(&python, &dir), json!({"origin": "dedicated", "differ": []}));
+    assert_eq!(tools_view(&python, &fresh), json!({"origin": "empty", "differ": []}));
+}
+
+#[test]
+fn a_tree_with_the_menu_movies_list_still_plays() {
+    let s = Scratch::new("movies");
+    let game = install(&s.join("game"));
+    let dir = swbf2_dir(&s.join("tree"));
+    tree(&dir, &game, same);
+    // Written by the menu's background run (or a run stopped before its record listed it).
+    put(&dir, "movies/manifest.json", br#"{"version":1,"backdrop":[],"movies":{}}"#);
+    assert_eq!(found(&dir, &game), Swbf2Record::Complete);
+}
+
+#[test]
 fn the_record_and_its_inventory_decide_for_start_verify_export_and_import() {
     let s = Scratch::new("records");
     let game = install(&s.join("game"));
@@ -679,7 +1002,9 @@ fn the_record_and_its_inventory_decide_for_start_verify_export_and_import() {
         ("a malformed failure", edit(|r| { r.insert("failures".into(), json!([{"label": "no id"}])); }), "stale"),
         ("an add-on", edit(|r| { r.insert("addOns".into(), json!(["made-up-add-on"])); }), "stale"),
         ("no map planned", edit(|r| { r.insert("plan".into(), json!(["side:qa", "common"])); }), "stale"),
-        ("another copy that is gone", edit(|r| { r.insert("game".into(), json!("/made/up/gone/GameData/data/_lvl_pc")); }), "stale for the copy"),
+        // The copy moved (its folder is gone): the library stays complete, for the copy found now.
+        ("a copy that moved away", edit(|r| { r.insert("game".into(), json!("/made/up/gone/GameData/data/_lvl_pc")); }), "complete"),
+        ("a copy that moved away, in Windows' spelling", edit(|r| { r.insert("game".into(), json!(r"Q:\made\up\gone\GameData\data\_lvl_pc")); }), "complete"),
     ];
     let mut n = 0;
     for (label, change, want) in &record_cases {
@@ -996,8 +1321,9 @@ fn build_state(root: &Path, game: &Path, state: &str) {
             fs::remove_file(dir.join("maps/zz1/geom.bin")).unwrap();
         }
         "another copy" => {
+            let other = another_copy(root);
             tree(&dir, game, |r| {
-                r.insert("game".into(), json!(ANOTHER_COPY));
+                r.insert("game".into(), json!(other.to_string_lossy()));
             });
             mark(&dir);
         }
@@ -1218,7 +1544,7 @@ fn the_copy_is_identified_once_and_a_failed_lookup_changes_nothing() {
     let install_root = identify_install(&game).unwrap().root;
     for (label, op, target) in [
         ("the copy's folder listing", Op::List, install_root.clone()),
-        ("the record's folder lookup", Op::Stat, PathBuf::from(ANOTHER_COPY)),
+        ("the record's folder lookup", Op::Stat, another_copy(&root)),
     ] {
         let before = snapshot(&root);
         let hook = |o: Op, path: &Path| -> io::Result<()> {

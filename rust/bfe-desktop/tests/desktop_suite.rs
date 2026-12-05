@@ -52,8 +52,8 @@ use bfe_desktop::steam::client::{
     decide_steam_relaunch, find_overlay_library, launched_under_steam, prepare_steam_environment,
 };
 use bfe_desktop::steam::shortcut::{
-    ensure_steam_shortcut, inspect_steam_shortcut, upsert_shortcut_in_list, ResolveTargetOptions,
-    ShortcutTarget, SHORTCUT_NAME,
+    ensure_steam_shortcut, inspect_steam_shortcut, resolve_executable_target, upsert_shortcut_in_list,
+    ResolveTargetOptions, ShortcutTarget, SHORTCUT_NAME,
 };
 use bfe_desktop::steam::vdf::{
     compute_shortcut_app_id, compute_shortcut_game_id, parse_shortcuts_vdf,
@@ -791,6 +791,8 @@ fn prepare_builds_isolated_tool_environment_with_bundled_binaries() {
         assert_eq!(win_out["BFE_FAMILY"], "swbf1");
         assert_eq!(win_out["BFE_GAME_DIR"], r"C:\games\swbf1");
         assert_eq!(win_out["BFE_CONTENT_DIR"], r"C:\data\content");
+        // The tools read and write text as UTF-8 whatever the system's code page.
+        assert_eq!(win_out["PYTHONUTF8"], "1");
 
         let win_bf2 = tool_env(&ToolEnvOptions {
             family: GameFamily::Swbf2,
@@ -914,6 +916,7 @@ fn prepare_checks_whether_prepared_content_matches_current_importer_versions() {
         skipped: Some(vec![]),
         failures: None,
         extras: None,
+        family: None,
     };
 
     assert!(prepared_content_current(Some(&valid_state), &ver));
@@ -1223,6 +1226,27 @@ fn startup_content_resolves_menu_confirm_prepare_and_outdated_modes() {
     assert!(content_dir.join(".prepare.json").is_file());
     assert!(content_dir.join("maps").is_dir());
     assert!(!content_dir.join("swbf1").exists());
+
+    // The copy it was prepared from moved (its folder is gone) and the search finds one copy:
+    // the same game where it is now -> Prepare from it, without a question.
+    let gone_game = tmp.path().join("old-drive").join("Star Wars Battlefront");
+    let moved_record = |game: &Path| {
+        let mut recs = BTreeMap::new();
+        recs.insert(
+            content_dir.to_string_lossy().into_owned(),
+            PreparationRecord { game_dir: game.to_string_lossy().into_owned(), add_ons: vec![], updated_at: "2026-01-01".to_string() },
+        );
+        SettingsPatch { game_dir: Some(Some(game.to_string_lossy().into_owned())), preparations: Some(recs), ..Default::default() }
+    };
+    settings.save(&moved_record(&gone_game)).unwrap();
+    let res_moved = resolve_startup_content(&settings, std::slice::from_ref(&content_dir), Some(&home), "linux", &BTreeMap::new(), None).unwrap();
+    assert_eq!(res_moved.mode, StartupMode::Prepare, "a moved copy found again continues the library");
+    assert_eq!(res_moved.install.as_ref().map(|install| install.dir.as_path()), Some(steam_game.as_path()));
+    // A saved copy that is still there and is no game is not a move: the player is asked.
+    fs::create_dir_all(&gone_game).unwrap();
+    let res_there = resolve_startup_content(&settings, std::slice::from_ref(&content_dir), Some(&home), "linux", &BTreeMap::new(), None).unwrap();
+    assert_eq!(res_there.mode, StartupMode::Confirm);
+    fs::remove_dir_all(tmp.path().join("old-drive")).unwrap();
 
     // Previously prepared game install recorded in settings -> Prepare.
     let mut recs = BTreeMap::new();
@@ -1592,6 +1616,7 @@ fn unreadable_steam_shortcuts_survive_registration() {
         packaged: true,
         project_root: dir.path().into(),
         resources_path: None,
+        baked_icon: None,
     };
     let write = || {
         let result = ensure_steam_shortcut(&opts, Some(dir.path()), &[dir.path().to_path_buf()]);
@@ -1821,7 +1846,19 @@ fn steam_vdf_roundtrips_and_manages_non_steam_shortcuts_and_overlay() {
         packaged: true,
         project_root: tmp.path().to_path_buf(),
         resources_path: None,
+        baked_icon: None,
     };
+
+    // The icon made from the player's game files comes first: a PNG on Linux, the .ico on Windows.
+    let baked = tmp.path().join("baked");
+    fs::create_dir_all(&baked).unwrap();
+    let with_baked = ResolveTargetOptions { baked_icon: Some(baked.clone()), ..target_opts.clone() };
+    assert_eq!(resolve_executable_target(&with_baked).icon, icon_path.to_string_lossy(), "nothing baked yet");
+    fs::write(baked.join("icon-256.png"), "PNG").unwrap();
+    fs::write(baked.join("icon.ico"), "ICO").unwrap();
+    assert_eq!(resolve_executable_target(&with_baked).icon, baked.join("icon-256.png").to_string_lossy());
+    let windows = ResolveTargetOptions { platform: "win32".into(), ..with_baked };
+    assert_eq!(resolve_executable_target(&windows).icon, baked.join("icon.ico").to_string_lossy());
 
     // Inspect before registration (`registered == false`), then register and re-inspect (`registered == true`).
     let before = inspect_steam_shortcut(&target_opts, Some(tmp.path()), &[]);
@@ -3677,6 +3714,116 @@ fn prepared_from_and_clear_preserve_lowercase_2004_tree() {
         prepared_from(Some(&lower_state), Some(&game), platform),
         "prepared_from must also recognize the lowercase gamedata/data/_lvl_pc folder"
     );
+}
+
+/// A record of a 2005 copy is never the 2004 game's, under every spelling rule, on a disk that
+/// ignores letter case: there `GameData/Data/_LVL_PC` names the 2005 copy's `GameData/data/_lvl_pc`
+/// (Windows, macOS). Linux ignores no case, so links stand in for such a disk here and the
+/// comparison is tested on every system.
+#[test]
+fn a_2005_record_is_never_the_2004_games_on_a_disk_that_ignores_case() {
+    let tmp = TempDir::new("case-folding-families");
+    let bf2_game = tmp.path().join("bf2");
+    make_swbf2_install(&bf2_game, false);
+    let lvl = bf2_game.join("GameData/data/_lvl_pc");
+    let folded = bf2_game.join("GameData/Data/_LVL_PC");
+    if !folded.exists() {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("data", bf2_game.join("GameData/Data")).unwrap();
+            std::os::unix::fs::symlink("_lvl_pc", bf2_game.join("GameData/data/_LVL_PC")).unwrap();
+        }
+    }
+    assert!(folded.is_dir(), "the 2004 spelling names the 2005 folder, as on a disk that ignores case");
+    let recorded = |path: &Path| PrepareState {
+        game: Some(path.to_string_lossy().into_owned()),
+        ..PrepareState::default()
+    };
+    let canonical = fs::canonicalize(&lvl).unwrap();
+    for platform in ["linux", "win32", "darwin"] {
+        for state in [recorded(&canonical), recorded(&lvl), recorded(&folded)] {
+            assert!(!prepared_from(Some(&state), Some(&bf2_game), platform), "{platform}: {:?}", state.game);
+            assert!(
+                !prepared_from_for(Some(&state), Some(&bf2_game), GameFamily::Swbf1, platform),
+                "{platform}: {:?}",
+                state.game
+            );
+        }
+    }
+    // The 2005 game's own check still takes its record.
+    assert!(prepared_from_for(Some(&recorded(&canonical)), Some(&bf2_game), GameFamily::Swbf2, "linux"));
+}
+
+/// A 2004 library recorded under another spelling of the same copy (here a link to it; on
+/// Windows also a short 8.3 name, a junction or a long-path prefix) is still that copy's: its
+/// prepared files are kept, not cleared before a preparation.
+#[cfg(unix)]
+#[test]
+fn prepared_from_reads_another_spelling_of_the_same_copy() {
+    let tmp = TempDir::new("prepared-from-alias");
+    let platform = std::env::consts::OS;
+    let game = tmp.path().join("swbf1");
+    let content = tmp.path().join("content");
+    make_install(&game, false);
+    make_content(&content, &["qq7"], true, Some(&game));
+    let alias = tmp.path().join("another spelling");
+    std::os::unix::fs::symlink(&game, &alias).unwrap();
+    let state = read_prepare_state_for(Some(&content), GameFamily::Swbf1).unwrap();
+    let aliased = PrepareState {
+        game: Some(alias.join("GameData/Data/_LVL_PC").to_string_lossy().into_owned()),
+        ..state
+    };
+    assert!(prepared_from(Some(&aliased), Some(&game), platform));
+    let elsewhere = tmp.path().join("another copy");
+    make_install(&elsewhere, false);
+    assert!(!prepared_from(Some(&aliased), Some(&elsewhere), platform));
+}
+
+/// A library whose copy moved (the folder its record names is gone: the game reinstalled
+/// elsewhere, another drive letter, a renamed user, the library carried to another computer)
+/// is the copy's found now, for either game: nothing is cleared. A folder still there that is
+/// not this copy is another copy, and a record of one game never becomes the other's by moving.
+#[test]
+fn a_library_whose_copy_moved_is_kept_for_the_copy_found_now() {
+    let tmp = TempDir::new("prepared-from-moved");
+    let platform = std::env::consts::OS;
+    let game = tmp.path().join("new drive").join("swbf1");
+    let content = tmp.path().join("content");
+    make_install(&game, false);
+    make_content(&content, &["qq7"], true, Some(&game));
+    let state = read_prepare_state_for(Some(&content), GameFamily::Swbf1).unwrap();
+    let recorded = |game: &str| PrepareState { game: Some(game.to_string()), ..state.clone() };
+    let gone_here = tmp.path().join("old drive/swbf1/GameData/Data/_LVL_PC").to_string_lossy().into_owned();
+    let other_system = if cfg!(windows) { "/home/old/Games/swbf1/GameData/Data/_LVL_PC" } else { r"Q:\Games\SWBF\GameData\Data\_LVL_PC" };
+    for gone in [gone_here.as_str(), other_system] {
+        assert!(prepared_from(Some(&recorded(gone)), Some(&game), platform), "{gone}");
+        assert!(prepared_from_for(Some(&recorded(gone)), Some(&game), GameFamily::Swbf1, platform), "{gone}");
+    }
+    // Recorded so on disk, a preparation clears nothing.
+    let record_file = content.join(".prepare.json");
+    let mut raw: Value = serde_json::from_str(&fs::read_to_string(&record_file).unwrap()).unwrap();
+    raw["game"] = json!(gone_here);
+    fs::write(&record_file, raw.to_string()).unwrap();
+    assert!(!clear_prepared_for(Some(&content), Some(&game), platform));
+    assert!(content.join("maps").is_dir() && record_file.is_file());
+    // A copy still there that is not this one is another copy; a relative spelling is no place.
+    let elsewhere = tmp.path().join("another copy");
+    make_install(&elsewhere, false);
+    let there = elsewhere.join("GameData/Data/_LVL_PC").to_string_lossy().into_owned();
+    assert!(!prepared_from(Some(&recorded(&there)), Some(&game), platform));
+    assert!(!prepared_from(Some(&recorded("GameData/Data/_LVL_PC")), Some(&game), platform));
+
+    // The 2005 game: its record of a copy that moved is the copy found now, and never the 2004 game's.
+    let bf2 = tmp.path().join("bf2");
+    make_swbf2_install(&bf2, false);
+    let gone_bf2 = tmp.path().join("old drive/bf2/GameData/data/_lvl_pc").to_string_lossy().into_owned();
+    let bf2_record = PrepareState { family: Some("swbf2".into()), game: Some(gone_bf2.clone()), ..PrepareState::default() };
+    assert!(prepared_from_for(Some(&bf2_record), Some(&bf2), GameFamily::Swbf2, platform));
+    assert!(!prepared_from_for(Some(&bf2_record), Some(&game), GameFamily::Swbf1, platform));
+    assert!(!prepared_from(Some(&bf2_record), Some(&game), platform));
+    // A record that does not say it is the 2005 game's is not taken for it by a move.
+    let unnamed = PrepareState { family: None, ..bf2_record };
+    assert!(!prepared_from_for(Some(&unnamed), Some(&bf2), GameFamily::Swbf2, platform));
 }
 
 #[test]

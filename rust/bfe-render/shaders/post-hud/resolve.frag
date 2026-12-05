@@ -2,7 +2,7 @@
   uniform sampler2D colorMap;
   uniform highp sampler2D motionMap;
   uniform sampler2D historyMap;
-  vec2 outputSize;
+  vec2 outputSize = vec2(1.0);
   uniform vec2 jitter;
   uniform float reset;
   const float kernel = 2.29;
@@ -21,11 +21,11 @@
     vec2 w3 = f * f * (-0.5 + 0.5 * f);
     vec2 w12 = w1 + w2;
     vec2 t0 = (center - 1.0) / outputSize, t3 = (center + 2.0) / outputSize, t12 = (center + w2 / w12) / outputSize;
-    vec4 sum = texture2D(historyMap, vec2(t12.x, t0.y)) * (w12.x * w0.y)
-      + texture2D(historyMap, vec2(t0.x, t12.y)) * (w0.x * w12.y)
-      + texture2D(historyMap, t12) * (w12.x * w12.y)
-      + texture2D(historyMap, vec2(t3.x, t12.y)) * (w3.x * w12.y)
-      + texture2D(historyMap, vec2(t12.x, t3.y)) * (w12.x * w3.y);
+    vec4 sum = texture(historyMap, vec2(t12.x, t0.y)) * (w12.x * w0.y)
+      + texture(historyMap, vec2(t0.x, t12.y)) * (w0.x * w12.y)
+      + texture(historyMap, t12) * (w12.x * w12.y)
+      + texture(historyMap, vec2(t3.x, t12.y)) * (w3.x * w12.y)
+      + texture(historyMap, vec2(t12.x, t3.y)) * (w12.x * w3.y);
     return sum / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);
   }
   void main() {
@@ -43,25 +43,38 @@
     // The frame owner computes these identical Gaussian weights once.
     bool cachedWeights = all(equal(inputSize, outputSize)) && narrowWeights[1][1] > 0.0
       && all(greaterThan(base, ivec2(0))) && all(lessThan(base, size - 1));
-    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-      ivec2 t = clamp(base + ivec2(x, y), ivec2(0), size - 1);
-      vec3 c = texelFetch(colorMap, t, 0).rgb;
-      vec2 d = vec2(t) + 0.5 - jitter - q;
-      // Narrow in output pixels (detail the history gathers), wide in input
-      // pixels (a smooth picture from this frame alone).
-      float w, v;
-      if (cachedWeights) {
-        w = narrowWeights[x + 1][y + 1];
-        v = wideWeights[x + 1][y + 1];
-      } else {
-        w = exp(-kernel * dot(d, d) * toOutput * toOutput);
-        v = exp(-1.2 * dot(d, d));
+    // The two weightings are two loops, not one branch inside a loop: a
+    // compiler that evaluates both sides of a branch inside the loop pays
+    // the eighteen exponentials on every pixel (0.7 ms at 2560x1405 on an
+    // Apple M4) where only the image's border needs them. Same sums, same
+    // order, same result.
+    if (cachedWeights) {
+      for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        ivec2 t = clamp(base + ivec2(x, y), ivec2(0), size - 1);
+        vec3 c = texelFetch(colorMap, t, 0).rgb;
+        float w = narrowWeights[x + 1][y + 1];
+        float v = wideWeights[x + 1][y + 1];
+        sum += c * w; weight += w;
+        wide += c * v; wideWeight += v;
+        vec3 s = toYCoCg(c);
+        m1 += s; m2 += s * s;
+        lo = min(lo, s); hi = max(hi, s);
       }
-      sum += c * w; weight += w;
-      wide += c * v; wideWeight += v;
-      vec3 s = toYCoCg(c);
-      m1 += s; m2 += s * s;
-      lo = min(lo, s); hi = max(hi, s);
+    } else {
+      for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        ivec2 t = clamp(base + ivec2(x, y), ivec2(0), size - 1);
+        vec3 c = texelFetch(colorMap, t, 0).rgb;
+        vec2 d = vec2(t) + 0.5 - jitter - q;
+        // Narrow in output pixels (detail the history gathers), wide in input
+        // pixels (a smooth picture from this frame alone).
+        float w = exp(-kernel * dot(d, d) * toOutput * toOutput);
+        float v = exp(-1.2 * dot(d, d));
+        sum += c * w; weight += w;
+        wide += c * v; wideWeight += v;
+        vec3 s = toYCoCg(c);
+        m1 += s; m2 += s * s;
+        lo = min(lo, s); hi = max(hi, s);
+      }
     }
     vec3 plain = wide / wideWeight;
     vec3 moved;
@@ -105,5 +118,5 @@
     float added = mix(1.0, weight, sharp);
     float total = history + added;
     vec3 color = (toRGB(clipped) * history + add) / max(total, 1e-4);
-    gl_FragColor = vec4(max(color, 0.0), min(total, maxWeight) / 16.0);
+    pc_fragColor = vec4(max(color, 0.0), min(total, maxWeight) / 16.0);
   }

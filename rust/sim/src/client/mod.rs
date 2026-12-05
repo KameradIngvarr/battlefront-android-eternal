@@ -118,6 +118,9 @@ pub struct ClientPrediction {
     swbf2_cmd_controls: Vec<crate::units::infantry::Controls>,
     /// Server-published `0x0205`/`0x0206` combat facts for zero-wire-change reconciliation.
     swbf2_authority: Option<Swbf2MeleeAuthority>,
+    /// The player holds Endurance's bonus (his published tally): his energy comes back as the
+    /// authority's does, 1.5 times as fast.
+    swbf2_endurance: bool,
 }
 
 impl ClientPrediction {
@@ -154,6 +157,11 @@ impl ClientPrediction {
         self.arsenal.soldier_abilities = true;
         self.life = None;
         Ok(())
+    }
+    /// Whether the player holds Endurance's bonus, from his own row of the published players'
+    /// stats; the replay then steps his energy as the authority does.
+    pub fn set_swbf2_endurance(&mut self, held: bool) {
+        self.swbf2_endurance = held;
     }
     /// Install (or clear) the active 2005 class's melee [`crate::combat::combo::ComboMachine`]
     /// so own-hero swings, lunges, stick locks, and jump slams are predicted through the
@@ -491,7 +499,12 @@ impl ClientPrediction {
                 for shot in &self.arsenal.shots {
                     let w = &self.arsenal.weapons[shot.weapon as usize];
                     let channel = w.channel(&self.arsenal.defs) as usize;
-                    if channel > 1 || counts[channel] > 1 { continue; }
+                    if channel > 1 { continue; }
+                    // Collapsed same-channel taps (several presses in the
+                    // commands this tick consumed, as slow frames stamp
+                    // together) have no unique press identity: the round
+                    // still draws ahead as held fire, claimed by its tick,
+                    // instead of not drawing ahead at all.
                     let pressed = counts[channel] == 1 && action(actions, if channel == 0 { Action::FirePrimary } else { Action::FireSecondary });
                     let mut notice = ClientShot { tick, weapon: shot.weapon, level: w.level, button: channel as u32,
                         sequence: if pressed { press_sequences[channel] } else { tick_sequence },
@@ -761,6 +774,7 @@ impl ClientPrediction {
             // A 2005 soldier: the held sprint, roll, and (for melee heroes) combo controls,
             // run through the exact same movement and combo step as the authority.
             let (tuning, state) = self.swbf2.as_mut().expect("swbf2 prediction state");
+            let tuning = &tuning.with_endurance(self.swbf2_endurance);
             if let UnitBody::Soldier(s) = &self.actor.unit.soldier {
                 state.end_windows_the_body_left(crate::units::soldier::body_facts(s));
             }
@@ -848,7 +862,12 @@ impl ClientPrediction {
                 for shot in &self.arsenal.shots {
                     let w = &self.arsenal.weapons[shot.weapon as usize];
                     let channel = w.channel(&self.arsenal.defs) as usize;
-                    if channel > 1 || counts[channel] > 1 { continue; }
+                    if channel > 1 { continue; }
+                    // Collapsed same-channel taps (several presses in the
+                    // commands this tick consumed, as slow frames stamp
+                    // together) have no unique press identity: the round
+                    // still draws ahead as held fire, claimed by its tick,
+                    // instead of not drawing ahead at all.
                     let pressed = counts[channel] == 1 && action(actions, if channel == 0 { Action::FirePrimary } else { Action::FireSecondary });
                     let mut notice = ClientShot { tick, weapon: shot.weapon, level: w.level, button: channel as u32,
                         sequence: if pressed { press_sequences[channel] } else { tick_sequence },

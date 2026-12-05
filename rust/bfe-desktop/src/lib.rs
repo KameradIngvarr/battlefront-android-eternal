@@ -7,11 +7,15 @@
 use basis_transcode as _;
 
 pub mod archive;
+pub mod bug_report;
+pub mod busy;
 pub mod discover;
 pub mod host;
+pub mod icon;
 pub mod launch;
 pub mod linux_integration;
 pub mod mods;
+pub mod moved;
 pub mod pack;
 pub mod paths;
 pub mod prepare;
@@ -21,5 +25,5 @@ pub mod settings;
 pub mod steam;
 pub mod swbf2_tree;
 pub mod update;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod test_programs;

@@ -324,6 +324,14 @@ impl History {
             row[c::SCALE] = self.rows[index].mouse_scale;
             row[c::HAS_INVERT] = self.rows[index].invert.is_some() as u8 as f64;
             row[c::INVERT] = self.rows[index].invert.unwrap_or(false) as u8 as f64;
+            // A 2005 turret's stick and turn-key speed, as the world takes them (turn right
+            // turns yaw down, as the mouse does).
+            let held = self.rows[index].held;
+            let key_turn = f64::from(held & (1 << crate::generated_input::ClientHeld::TurnRight as u32) != 0)
+                - f64::from(held & (1 << crate::generated_input::ClientHeld::TurnLeft as u32) != 0);
+            let pad = self.flights[index].pad_axes;
+            row[c::RATE_TURN] = -(key_turn + pad[0].clamp(-1., 1.)).clamp(-1., 1.);
+            row[c::RATE_PITCH] = -pad[1].clamp(-1., 1.);
             phase.looks[n * l::STRIDE + l::X] = self.looks[index].x;
             phase.looks[n * l::STRIDE + l::Y] = self.looks[index].y;
         }
@@ -477,6 +485,11 @@ pub struct Replay {
     // (`present_local_infantry`) rather than replayed here: nothing of the
     // player's fires in this client, so the world's records are his shots.
     followed: bool,
+    // A local 2005 battle whose own weapons this frame replayed: the body
+    // stays the world's, but his shots are drawn, heard and played from the
+    // trigger press, as in a 2004 battle, and the world's copies are not
+    // shown again.
+    local_shots: bool,
     // The droideka rounds shown ahead of the world.
     walker_guns: WalkerGuns,
     // The reason and life whose prediction last failed, logged once.
@@ -679,6 +692,7 @@ impl Replay {
             walker_next: 0.,
             walker_ahead: false,
             followed: false,
+            local_shots: false,
             walker_guns: WalkerGuns::new(),
             failed: None,
             flight_ceiling: None,
@@ -723,6 +737,13 @@ impl Replay {
     /// own ticks is not replayed: its shots are the world's records.
     pub fn ahead(&self) -> bool {
         (self.body.is_some() && !self.followed) || self.walker_ahead
+    }
+    /// The player's own shots come from this client's firing (`shots`): the
+    /// replayed body, a droideka's held trigger, or a local 2005 battle's
+    /// replayed weapons beside the world's body. What shows, sounds or plays
+    /// a shot leaves the world's record of each alone when this holds.
+    pub fn shots_ahead(&self) -> bool {
+        self.ahead() || self.local_shots
     }
     /// BFE_HUD_TRACE: each weapon's lock (target id, life, elapsed) as the
     /// server's last correction restored it, before this client replays.
@@ -776,8 +797,28 @@ impl Replay {
     pub(crate) fn predicted_ticks(&self) -> Option<(f64, f64)> {
         self.body.as_ref().map(|_| (self.shown_tick, self.shown_tick - 1. + self.alpha))
     }
+    /// A local 2005 battle's frame: the own body as the world's ticks have
+    /// it (`present_local_infantry`), and his shots from his own weapons
+    /// replayed over the commands the world has not answered yet, so they
+    /// leave the gun at the trigger press rather than four ticks later when
+    /// the world's records are shown. On foot only; a seat, a droideka or a
+    /// Space battle keeps the world's records.
+    pub(crate) fn present_local(&mut self, r: &Receiver, sender: &Sender) {
+        let on_foot = r.own.alive && r.own.vehicle == 0. && !r.own.walker && r.own.remote.is_none() && r.space.is_none();
+        let mut shots = Vec::new();
+        let replayed = on_foot && self.predict(r, sender).is_ok() && self.body.is_some() && self.fleet.identity.is_none();
+        if replayed {
+            shots = std::mem::take(&mut self.shots);
+        }
+        self.present_local_infantry(r, sender);
+        if replayed {
+            self.shots = shots;
+        }
+        self.local_shots = replayed;
+    }
     pub(crate) fn present_local_infantry(&mut self, r: &Receiver, sender: &Sender) {
         self.followed = true;
+        self.local_shots = false;
         self.shots.clear();
         self.walker_ahead = false;
         self.weapon_count = 0;
@@ -1162,6 +1203,10 @@ impl Replay {
             }
             self.class = r.own.class;
         }
+        // Endurance's bonus, as the server last published his row: his energy comes back as fast
+        // as the authority's.
+        let bonus = r.mission.as_ref().zip(r.roster.local).map_or(0, |(mission, slot)| mission.bonus_of(slot));
+        self.owner.set_swbf2_endurance(bonus & 1 << 6 != 0);
         Ok(true)
     }
 }
@@ -1177,6 +1222,14 @@ fn look_zoom(predicted: Option<f64>, server: f64) -> f64 {
 fn body_air(output: &[f64], result: &ClientResult) -> bool {
     output.get(result.actor_at as usize..).is_some_and(|row| row.len() >= Soldier::WORDS && Soldier::take(row, &[]).air.is_some())
 }
+#[cfg(test)]
+impl Replay {
+    /// The placed buildings' bodies in the own collision world, for tests.
+    pub(crate) fn props(&self) -> &super::props::Props {
+        &self.props
+    }
+}
+
 fn collision_mut(c: &Collision) -> std::cell::RefMut<'_, Box<CollisionOwner>> {
     c.borrow_mut()
 }

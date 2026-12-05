@@ -32,7 +32,9 @@ pub mod publications;
 
 pub mod hud;
 mod hud_feed;
+pub mod post_names;
 mod hud_target;
+mod reticle_vectors;
 
 pub mod models;
 
@@ -58,6 +60,7 @@ pub(crate) mod holograms;
 mod lights;
 pub mod particles;
 
+pub mod atmosphere;
 pub mod steam;
 pub mod trails;
 pub mod turrets;

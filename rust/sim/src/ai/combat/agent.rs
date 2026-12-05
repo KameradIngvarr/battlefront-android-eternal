@@ -79,6 +79,15 @@ pub fn role_of(class: Option<&super::world::ClassView>) -> f64 {
 pub fn dispatch<W:World+?Sized>(w:&mut W,cx:&mut CombatAi,controller:Option<Obj>,unit:Obj,target:Obj,switch_allowed:bool)->Engagement {
     let mut choice = released_dispatch(w, cx, controller, unit, target, switch_allowed);
     w.foot_engagement(unit, &mut choice);
+    // An Enhanced 2005 soldier does not stand still in a fight: the standing pattern becomes the game's own
+    // pause-and-move (move to a near point, pause 1.9 s, move again). One with a sniper weapon keeps standing.
+    if choice.pattern == 2.0 && cx.enhanced.is_some() && w.uses_swbf2() && w.unit_scalars(unit).kind == 0.0 {
+        let sniper = super::weapons_ai::selected_weapon(w, unit, controller)
+            .is_some_and(|i| super::weapons_ai::sniper_weapon(&cx.shared.weapons, Some(&super::weapons_ai::def_at(w, unit, i))));
+        if !sniper {
+            choice.pattern = 3.0;
+        }
+    }
     choice
 }
 
@@ -919,9 +928,12 @@ impl CombatAgent {
                 if self.aligned_to(w, &point) {
                     if !self.aligned {
                         self.aligned = true;
-                        self.align_at = f(t + f(0.1));
+                        self.align_at = f(t + f(look_hold(w.uses_swbf2())));
                     } else if self.align_at < t {
-                        if self.looks < 2.0 {
+                        // An Enhanced 2005 bot looks once where its fight was, then goes back to its order
+                        // (the game's look-round turns twice more).
+                        let looks = if cx.enhanced.is_some() && w.uses_swbf2() { 0.0 } else { 2.0 };
+                        if self.looks < looks {
                             self.next_look(w);
                             self.aligned = false;
                         } else {
@@ -1020,6 +1032,14 @@ impl CombatAgent {
         if w.has_helper(self.obj) {
             w.helper_goto(self.obj, point, mode);
         }
+    }
+
+    /// A move of the pause-and-move, band-flank and lateral patterns. The 2005 game slides the soldier straight
+    /// at the point, stopped by the flat planning barriers, without planning over the map's graph; the 2004
+    /// port's patterns plan a route.
+    fn pattern_goto<W: World + ?Sized>(&self, w: &mut W, point: &Vector3) {
+        let mode = w.uses_swbf2().then_some(GotoMode::Direct);
+        self.helper_goto(w, point, mode);
     }
 
     // -- The cover helper's machine.
@@ -1566,7 +1586,7 @@ impl CombatAgent {
         }
         let tp = self.tracker.point;
         let at = Vector3 { x: f(tp.x + f(pn.x * r)), y: f(tp.y + f(pn.y * r)), z: f(tp.z + f(pn.z * r)) };
-        self.helper_goto(w, &at, None);
+        self.pattern_goto(w, &at);
     }
 
     /// `bandFlank()`: pattern 4.
@@ -1652,7 +1672,7 @@ impl CombatAgent {
             z: f(f(pc.z * across) + f(pn.z * along)),
         };
         let pa = Vector3 { x: f(p.x + pa.x), y: f(p.y + pa.y), z: f(p.z + pa.z) };
-        self.helper_goto(w, &pa, None);
+        self.pattern_goto(w, &pa);
         if draw_int(w, Gen::A, 1.0, 5.0) == 2.0 {
             w.ctl_mut(c).dodge = Some(if self.patterns.side == 0.0 { -1.0 } else { 1.0 });
         }
@@ -1671,13 +1691,13 @@ impl CombatAgent {
         let lo = lower_band(w, &cx.shared.weapons, unit, c);
         if d2 < f(lo * lo) {
             let at = Vector3 { x: f(p.x + f(pn.x * 15.0)), y: f(p.y + f(pn.y * 15.0)), z: f(p.z + f(pn.z * 15.0)) };
-            self.helper_goto(w, &at, None);
+            self.pattern_goto(w, &at);
             return false;
         }
         let hi = self.upper_band(w, cx);
         if f(hi * hi) < d2 {
             let at = Vector3 { x: f(p.x - f(pn.x * 15.0)), y: f(p.y - f(pn.y * 15.0)), z: f(p.z - f(pn.z * 15.0)) };
-            self.helper_goto(w, &at, None);
+            self.pattern_goto(w, &at);
             return false;
         }
         self.helper_stop(w);
@@ -1715,7 +1735,7 @@ impl CombatAgent {
                 };
                 let k = f(optimal * (if turn > 0.0 { -1.0 } else { 1.0 }));
                 let at = Vector3 { x: f(tp.x + f(side.x * k)), y: f(tp.y + f(side.y * k)), z: f(tp.z + f(side.z * k)) };
-                self.helper_goto(w, &at, None);
+                self.pattern_goto(w, &at);
             }
             self.patterns.lateral_at = f(t + 4.0);
         }
@@ -1977,9 +1997,20 @@ pub fn in_forward_cone<W: World + ?Sized>(w: &mut W, unit: Obj, point: &Vector3)
     cos_cone < dot32(cm.x, cm.y, cm.z, cn.x, cn.y, cn.z)
 }
 
+/// Seconds a bot looking round after an alert holds each look once it faces it: 0.4 in the 2005
+/// game's combat helper, 0.1 in the 2004 port.
+fn look_hold(swbf2: bool) -> f64 {
+    if swbf2 { 0.4 } else { 0.1 }
+}
+
 #[cfg(test)]
 mod reservation_tests {
     use super::*;
+    #[test]
+    fn a_2005_bot_holds_each_look_round_four_tenths_of_a_second_and_a_2004_bot_a_tenth() {
+        assert_eq!(look_hold(true), 0.4);
+        assert_eq!(look_hold(false), 0.1);
+    }
     #[test]
     fn hint_rings_keep_source_order_duplicates_and_reservation_expiry() {
         let hint=HintView {obj:9,siblings:vec![9,4,4,7,9].into(),..HintView::default()};

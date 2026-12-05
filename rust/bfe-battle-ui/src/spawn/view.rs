@@ -559,6 +559,9 @@ impl ClassicSpawnView {
         self.draw_objectives(surface, model, port, &layout);
         self.draw_post_window(surface, model, port, &layout);
         self.draw_spawn(surface, &layout);
+        if let Some(reason) = port.change_refused().filter(|r| !r.is_empty()) {
+            self.draw_change_refused(surface, &layout, reason);
+        }
     }
 
     /// Draws the 3-piece orange header bar (`headerbuttonleft`, `headerbuttonmid`,
@@ -849,12 +852,9 @@ impl ClassicSpawnView {
             .as_deref()
             .and_then(|name| posts.iter().find(|p| p.name == name));
         if let Some(p) = post {
-            let title = if !p.display_name.is_empty() {
-                &p.display_name
-            } else {
-                &p.name
-            };
-            if !title.is_empty() {
+            // The post's player name, never its system name.
+            let title = &p.display_name;
+            if !title.trim().is_empty() {
                 let intro = self.post_title;
                 self.draw_title(surface, m, box_l.w, box_l.h, title, &intro, 1.0, layout.fh);
             }
@@ -916,6 +916,28 @@ impl ClassicSpawnView {
             -lh * 0.5,
             &self.scratch_utf16,
             WHITE,
+            2,
+            1.0,
+            1.0,
+            0.0,
+        );
+    }
+
+    /// Draws the authority's refusal reason above the `SPAWN` button while a post-change screen stays open.
+    fn draw_change_refused(&mut self, surface: &mut dyn BattleUiSurface, layout: &ClassicSpawnLayout, reason: &str) {
+        const REFUSED_AMBER: Color = [1.0, 0.82, 0.30, 1.0];
+        let box_l: TiltedBoxLayout = layout.spawn;
+        let flat = Self::frame(layout.h, box_l.x, box_l.y, 0.0, 'y');
+        encode_utf16_into(reason, true, &mut self.scratch_utf16);
+        let (batch, font) = surface.batch_and_font(FONT_TINY);
+        let lh = font.height;
+        font.draw(
+            batch,
+            flat,
+            0.0,
+            -box_l.h * 0.5 - lh - 6.0,
+            &self.scratch_utf16,
+            REFUSED_AMBER,
             2,
             1.0,
             1.0,

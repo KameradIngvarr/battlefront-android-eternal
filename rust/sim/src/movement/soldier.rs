@@ -3,7 +3,7 @@
 //! pass against the terrain, the buildings and the bodies.
 
 use super::scene::{Kind, Scene};
-use crate::collision::{js_max, js_min};
+use crate::collision::{js_max, js_min, triangle_normal};
 use bfe_family::GameFamily;
 
 pub mod swbf2;
@@ -177,7 +177,7 @@ const AIR_DRIVE: f64 = 0.2;
 const STEEP_DRIVE: f64 = 0.01;
 const BRAKE: f64 = 0.6;
 const SLOPE_PULL: f64 = 0.4;
-const STEEP_NORMAL: f64 = 0.75;
+pub(crate) const STEEP_NORMAL: f64 = 0.75;
 pub const GROUND_NORMAL: f64 = 0.6;
 const LEAVING: f64 = 0.1;
 const JUMP_KICK: f64 = 0.25;
@@ -293,8 +293,26 @@ const STAND_STEP: f64 = 0.57;
 const CROUCH_STEP: f64 = 0.45;
 const PRONE_STEP: f64 = 0.1375;
 const SLACK: f64 = 0.02;
-const STAND_CLEAR: [f64; 2] = [0.55, 1.35];
+pub(crate) const STAND_SLACK: f64 = SLACK;
+pub(crate) const STAND_CLEAR: [f64; 2] = [0.55, 1.35];
+
+/// A standing soldier's collision spheres at `at` facing `yaw`: lower and upper centre and radius.
+pub(crate) fn standing_parts(at: [f64; 3], yaw: f64) -> [([f64; 3], f64); 2] {
+    let (sin, cos) = (v8math::sin(yaw), v8math::cos(yaw));
+    std::array::from_fn(|i| {
+        let part = STAND_PARTS[i];
+        ([at[0] + sin * part.z, at[1] + part.y, at[2] + cos * part.z], part.r)
+    })
+}
+
+/// A soldier's parts in `posture` for one with his feet at `at`, facing `yaw`: each centre and its radius.
+pub(crate) fn parts_at(posture: Posture, at: [f64; 3], yaw: f64) -> impl Iterator<Item = ([f64; 3], f64)> {
+    let (sin, cos) = (v8math::sin(yaw), v8math::cos(yaw));
+    parts_of(posture).iter().map(move |part| ([at[0] + sin * part.z, at[1] + part.y, at[2] + cos * part.z], part.r))
+}
 const STEP_HEIGHT: f64 = 0.45;
+/// Headroom above STEP_HEIGHT for the 2005 tread probe to hit an upward-sloped tread.
+const SWBF2_STEP_PROBE_MARGIN: f64 = 0.25;
 const GROUND_SNAP: f64 = 0.25;
 
 fn parts_of(posture: Posture) -> &'static [Part] {
@@ -383,6 +401,9 @@ pub enum Rest {
 pub struct Mover {
     pub world: usize,
     family: GameFamily,
+    /// The game whose step-up rule `step_up` follows: the mover's own, unless a
+    /// probe that drives like one game stands for a body of the other.
+    pub step_family: GameFamily,
     // The class (Soldier's constructor).
     pub max_speed: f64,
     pub max_strafe: f64,
@@ -427,6 +448,9 @@ pub struct Mover {
     step_velocity: V3,
     step_resolved: V3,
     step_blocked: bool,
+    step_block_point: V3,
+    step_block_normal: V3,
+    step_block_dot: f64,
     pub rest: Option<Rest>,
 }
 
@@ -439,6 +463,7 @@ impl Mover {
         Mover {
             world,
             family,
+            step_family: family,
             max_speed: 9.0,
             max_strafe: 7.0,
             max_jump: 8.0,
@@ -478,6 +503,9 @@ impl Mover {
             step_velocity: V3::ZERO,
             step_resolved: V3::ZERO,
             step_blocked: false,
+            step_block_point: V3::ZERO,
+            step_block_normal: V3::ZERO,
+            step_block_dot: 0.0,
             rest: None,
         }
     }
@@ -642,8 +670,10 @@ impl Mover {
             let next = if self.posture == Posture::Prone { Posture::Stand } else { Posture::Prone };
             self.set_posture(next, scene);
         }
+        // The crouch key only crouches a standing soldier; crouched or prone it
+        // stands him up (from prone through the getup).
         if input.crouch {
-            let next = if self.posture == Posture::Crouch { Posture::Stand } else { Posture::Crouch };
+            let next = if self.posture == Posture::Stand { Posture::Crouch } else { Posture::Stand };
             self.set_posture(next, scene);
         }
         if !input.jump {
@@ -866,6 +896,7 @@ impl Mover {
             while i < count {
                 self.step_start = self.position;
                 self.step_blocked = false;
+                self.step_block_dot = 0.0;
                 self.step_velocity = self.velocity;
                 let motion = self.motion;
                 self.position.add(motion);
@@ -875,6 +906,13 @@ impl Mover {
                 if walking {
                     self.step_up(parts, trig, scene);
                     self.snap_ground(trig, scene);
+                }
+                if self.step_family == GameFamily::Swbf2
+                    && !self.grounded
+                    && self.velocity.y <= LEAVING
+                    && self.posture != Posture::Prone
+                {
+                    self.bridge_floor_seam(parts, trig, scene, walking);
                 }
                 i += 1.0;
             }
@@ -922,21 +960,74 @@ impl Mover {
         }
         // parts.find(part => part.role === "lower"): stand and crouch alone step.
         let Some(lower) = parts.iter().find(|part| part.role == Role::Lower) else { return };
-        let origin = V3::new(
-            self.step_target.x + trig.sin1 * lower.z + dx / distance * lower.r,
-            self.step_start.y + STEP_HEIGHT + SLACK,
-            self.step_target.z + trig.cos1 * lower.z + dz / distance * lower.r,
-        );
-        let Some(hit) = scene.cast(origin, V3::new(0.0, -1.0, 0.0), STEP_HEIGHT + SLACK) else { return };
-        if hit.normal.y <= GROUND_NORMAL {
-            return;
-        }
-        let rise = hit.point.y - self.step_start.y;
-        if rise <= SLACK || rise > STEP_HEIGHT {
+        let swbf2 = self.step_family == GameFamily::Swbf2;
+        let (height, max_rise) = if swbf2 {
+            // 2005: only a blocking contact (normal.y <= GROUND_NORMAL or
+            // surface.y <= GROUND_NORMAL) enters here, so walkable ramp faces
+            // and creases are left to the body sphere. Probe straight down just
+            // past that blocking edge along its inward horizontal normal, check
+            // open air between the body and the probe so a tall thin wall
+            // cannot borrow a floor beyond it, and evaluate the tread plane at
+            // the blocking edge so sloped treads (up to walkable angle) climb
+            // without uphill bobbing.
+            let mut ix = -self.step_block_normal.x;
+            let mut iz = -self.step_block_normal.z;
+            let ilen = js_hypot2(ix, iz);
+            if ilen > 1e-5 {
+                ix /= ilen;
+                iz /= ilen;
+            } else {
+                ix = dx / distance;
+                iz = dz / distance;
+            }
+            let cast_y = self.step_start.y + STEP_HEIGHT + SWBF2_STEP_PROBE_MARGIN;
+            let cast_len = STEP_HEIGHT + SWBF2_STEP_PROBE_MARGIN;
+            let down = V3::new(0.0, -1.0, 0.0);
+            let mut found = None;
+            for ahead in [0.05, 0.20] {
+                let px = self.step_block_point.x + ix * ahead;
+                let pz = self.step_block_point.z + iz * ahead;
+                if let Some(h) = scene.cast(V3::new(px, cast_y, pz), down, cast_len) {
+                    if h.normal.y > GROUND_NORMAL {
+                        found = Some((px, pz, h));
+                        break;
+                    }
+                }
+            }
+            let Some((px, pz, hit)) = found else { return };
+            let edge_y = hit.point.y
+                + (hit.normal.x * (hit.point.x - self.step_block_point.x)
+                    + hit.normal.z * (hit.point.z - self.step_block_point.z))
+                    / hit.normal.y;
+            let cx = self.step_target.x + trig.sin1 * lower.z;
+            let cz = self.step_target.z + trig.cos1 * lower.z;
+            let rx = px - cx;
+            let rz = pz - cz;
+            let rlen = js_hypot2(rx, rz);
+            if rlen > 1e-5 {
+                let clear_y = js_max(hit.point.y, edge_y) + 0.05;
+                if scene.cast(V3::new(cx, clear_y, cz), V3::new(rx / rlen, 0.0, rz / rlen), rlen).is_some() {
+                    return;
+                }
+            }
+            (edge_y, STEP_HEIGHT + SLACK * 0.25)
+        } else {
+            let origin = V3::new(
+                self.step_target.x + trig.sin1 * lower.z + dx / distance * lower.r,
+                self.step_start.y + STEP_HEIGHT + SLACK,
+                self.step_target.z + trig.cos1 * lower.z + dz / distance * lower.r,
+            );
+            let Some(hit) = scene.cast(origin, V3::new(0.0, -1.0, 0.0), STEP_HEIGHT + SLACK) else { return };
+            if hit.normal.y <= GROUND_NORMAL {
+                return;
+            }
+            (hit.point.y, STEP_HEIGHT)
+        };
+        let rise = height - self.step_start.y;
+        if rise <= SLACK || rise > max_rise {
             return;
         }
         self.step_resolved = self.position;
-        let height = hit.point.y;
         let samples = ((rise + distance) / 0.1).ceil();
         let mut i = 1.0;
         while i <= samples {
@@ -991,6 +1082,118 @@ impl Mover {
         self.velocity.add_scaled(normal, -into);
     }
 
+    /// 2005: bridge a narrow floor seam or cusp pocket when walkable floor
+    /// edges surround the soldier's lower body footprint within `lower.r + SLACK`
+    /// at foot height. A straight cliff edge, convex corner, steep slope, or pit
+    /// wider than the soldier's footprint never surrounds the centre, so only
+    /// sub-diameter seams between walkable floors are bridged.
+    fn bridge_floor_seam(&mut self, parts: &[Part], trig: &Trig, scene: &mut Scene, walking: bool) {
+        let Some(lower) = parts.iter().find(|part| part.role == Role::Lower) else { return };
+        let cx = self.position.x + trig.sin1 * lower.z;
+        let cz = self.position.z + trig.cos1 * lower.z;
+        let foot_y = self.position.y;
+        let radius = lower.r + SLACK;
+        let radius_sq = radius * radius;
+        let y_lo = foot_y - if walking { GROUND_SNAP } else { SLACK };
+        let step_hi = self.step_start.y + SLACK * 2.0;
+        let y_hi = js_max(step_hi, foot_y + STEP_HEIGHT);
+        let mid_y = 0.5 * (y_lo + y_hi);
+        let half_h = 0.5 * (y_hi - y_lo);
+        let gather_r = js_hypot2(radius, half_h);
+        scene.gather_uncached(V3::new(cx, mid_y, cz), gather_r, usize::try_from(self.pass_through).ok());
+
+        let mut dirs = [(0.0f64, 0.0f64); 32];
+        let mut dir_count = 0usize;
+        let mut direct_under = false;
+        let mut w_sum = 0.0;
+        let mut y_sum = 0.0;
+        let mut n_sum = V3::ZERO;
+
+        for polygon in scene.polygons() {
+            for tri in &polygon.tris {
+                let mut surf = V3::from(triangle_normal(tri.a, tri.b, tri.c));
+                if surf.y < 0.0 {
+                    surf.negate();
+                }
+                if surf.y <= GROUND_NORMAL {
+                    continue;
+                }
+                let mut tri_best_d_sq = f64::INFINITY;
+                let mut tri_best_y = 0.0;
+                let mut sample = |q: [f64; 3]| {
+                    if q[1] < y_lo || q[1] > y_hi {
+                        return;
+                    }
+                    let dx = q[0] - cx;
+                    let dz = q[2] - cz;
+                    let d_sq = dx * dx + dz * dz;
+                    if d_sq > radius_sq + 1e-9 {
+                        return;
+                    }
+                    if d_sq < tri_best_d_sq {
+                        tri_best_d_sq = d_sq;
+                        tri_best_y = q[1];
+                    }
+                    let len = js_hypot2(dx, dz);
+                    if len <= 1e-5 {
+                        if q[1] <= step_hi {
+                            direct_under = true;
+                        }
+                    } else {
+                        push_dir(&mut dirs, &mut dir_count, dx / len, dz / len);
+                    }
+                };
+                let q_close = scene.closest_point(tri, V3::new(cx, foot_y, cz));
+                sample(q_close);
+                for (p0, p1) in [(tri.a, tri.b), (tri.b, tri.c), (tri.c, tri.a)] {
+                    let (pts, n_pts) = seg_circle_pts(cx, cz, radius_sq, p0, p1);
+                    for q in &pts[..n_pts] {
+                        sample(*q);
+                    }
+                }
+                if tri_best_d_sq.is_finite() {
+                    let w = 1.0 / (tri_best_d_sq.sqrt() + 0.05);
+                    w_sum += w;
+                    y_sum += w * tri_best_y;
+                    n_sum.add_scaled(surf, w);
+                }
+            }
+        }
+
+        if w_sum <= 0.0 || (!direct_under && !origin_in_hull(&dirs[..dir_count])) {
+            return;
+        }
+        let target_y = y_sum / w_sum;
+        let mut normal = n_sum;
+        normal.normalize();
+        if normal.y <= GROUND_NORMAL {
+            normal = V3::UP;
+        }
+        let height = target_y + (lower.r / normal.y - lower.y);
+        if height > foot_y + SLACK {
+            if scene.cast(V3::new(cx, foot_y + SLACK, cz), V3::UP, height - foot_y).is_some() {
+                return;
+            }
+            let saved_y = self.position.y;
+            self.position.y = height;
+            if !self.clear(parts, trig, scene) {
+                self.position.y = saved_y;
+                return;
+            }
+        }
+        let into = self.velocity.dot(normal);
+        if into < 0.0 {
+            if !walking {
+                let forward = normal.x * trig.sin1 + normal.z * trig.cos1;
+                self.collision_damage += contact_damage(&self.threshold, &self.scale, into * normal.y, normal.y, forward);
+            }
+            self.velocity.add_scaled(normal, -into);
+        }
+        self.position.y = height - SLACK * 0.25;
+        self.normal = normal;
+        self.grounded = true;
+    }
+
     #[inline(always)]
     fn part_center(&self, part: &Part, trig: &Trig) -> V3 {
         V3::new(self.position.x + trig.sin1 * part.z, self.position.y + part.y, self.position.z + trig.cos1 * part.z)
@@ -1004,7 +1207,8 @@ impl Mover {
             if sink < 0.0 || sink > 2.0 * part.r {
                 continue;
             }
-            self.contact(part, normal, sink * normal.y, normal, true, Some(Kind::Terrain), trig);
+            let point = V3::new(c.x - normal.x * part.r, height, c.z - normal.z * part.r);
+            self.contact(part, normal, sink * normal.y, normal, true, Some(Kind::Terrain), trig, point);
         }
     }
 
@@ -1035,11 +1239,23 @@ impl Mover {
                 let polygon = &mut scene.polygons_mut()[p];
                 polygon.done = true;
                 let moving = polygon.moving;
-                let mut surface = V3::from(scene.triangle_normal(p, t));
+                let closed_prop = polygon.closed_prop;
+                let outward = V3::from(scene.triangle_normal(p, t));
+                let mut surface = outward;
                 let mut contact_normal;
+                let mut depth = part.r - distance;
                 if distance >= 1e-4 {
                     contact_normal = V3::sub(c, point);
                     contact_normal.divide_scalar(distance);
+                    if closed_prop && contact_normal.dot(outward) < -0.5 {
+                        // Sphere centre sits on the inside of a closed moving
+                        // prop's face: push out through the outward side
+                        // instead of pulling deeper into the prop.
+                        contact_normal = outward;
+                        depth = part.r + distance;
+                    }
+                } else if closed_prop {
+                    contact_normal = outward;
                 } else {
                     contact_normal = surface;
                     // closest.subVectors(stepStart, position)
@@ -1055,7 +1271,7 @@ impl Mover {
                 if contact_normal.y.abs() < 0.3 {
                     self.avoidance.add(contact_normal);
                 }
-                self.contact(part, contact_normal, part.r - distance, surface, false, if moving { None } else { Some(Kind::Building) }, trig);
+                self.contact(part, contact_normal, depth, surface, false, if moving { None } else { Some(Kind::Building) }, trig, point);
                 c.add(V3::sub(self.position, before));
             }
         }
@@ -1065,7 +1281,7 @@ impl Mover {
     /// caller passed the same vector as n and surface (the terrain's), which
     /// the JavaScript's `support !== n` tells apart from an equal one.
     #[allow(clippy::too_many_arguments)]
-    fn contact(&mut self, part: &Part, n: V3, depth: f64, surface: V3, surface_is_n: bool, kind: Option<Kind>, trig: &Trig) {
+    fn contact(&mut self, part: &Part, n: V3, depth: f64, surface: V3, surface_is_n: bool, kind: Option<Kind>, trig: &Trig, point: V3) {
         let vn = self.velocity.dot(n);
         let mut push = n;
         let mut clip = n;
@@ -1074,14 +1290,25 @@ impl Mover {
         if part.role == Role::Lower && surface_supports && !surface_is_n {
             clip = support;
         }
-        if part.role == Role::Lower
-            && n.y >= 0.0
-            && (surface.y <= GROUND_NORMAL || n.dot(surface) < 0.98)
-            && n.x * self.motion.x + n.z * self.motion.z < -1e-5
-        {
-            self.step_blocked = true;
+        if part.role == Role::Lower && n.y >= 0.0 {
+            let oppose = n.x * self.motion.x + n.z * self.motion.z;
+            if oppose < -1e-5 {
+                if self.step_family == GameFamily::Swbf2 {
+                    if n.y <= GROUND_NORMAL || surface.y <= GROUND_NORMAL {
+                        self.step_blocked = true;
+                        if oppose < self.step_block_dot {
+                            self.step_block_dot = oppose;
+                            self.step_block_point = point;
+                            self.step_block_normal = n;
+                        }
+                    }
+                } else if surface.y <= GROUND_NORMAL || n.dot(surface) < 0.98 {
+                    self.step_blocked = true;
+                }
+            }
         }
         let mut d = depth;
+        let mut walkable_rim = false;
         if self.posture == Posture::Prone && self.air == Air::None {
             if n.y > GROUND_NORMAL {
                 if vn < LEAVING && !(self.grounded && n.y <= self.normal.y) {
@@ -1107,6 +1334,9 @@ impl Mover {
                     self.grounded = true;
                 }
             } else {
+                walkable_rim = self.step_family == GameFamily::Swbf2
+                    && n.y > 0.0
+                    && surface.y > GROUND_NORMAL;
                 if n.y < 0.0 {
                     push.y = 0.0;
                     let len = push.length();
@@ -1115,7 +1345,9 @@ impl Mover {
                         d /= len;
                     }
                 }
-                flatten(&mut clip);
+                if !walkable_rim {
+                    flatten(&mut clip);
+                }
             }
         } else if part.role == Role::Upper {
             if n.y > 0.0 {
@@ -1149,7 +1381,7 @@ impl Mover {
         }
         let mut shove = push;
         shove.multiply_scalar(d);
-        if shove.y > 0.0 {
+        if shove.y > 0.0 && !walkable_rim {
             shove.y = js_max(shove.y - SLACK, 0.0);
         }
         self.position.add(shove);
@@ -1197,6 +1429,79 @@ fn along_plane(push: &mut V3, plane: V3, into: f64, depth: f64) -> f64 {
     depth / len
 }
 
+/// Segment endpoints and horizontal circle intersections within `radius_sq` of `(cx, cz)`.
+fn seg_circle_pts(cx: f64, cz: f64, radius_sq: f64, p0: [f64; 3], p1: [f64; 3]) -> ([[f64; 3]; 4], usize) {
+    let mut out = [[0.0; 3]; 4];
+    let mut count = 0usize;
+    let fx = p0[0] - cx;
+    let fz = p0[2] - cz;
+    if fx * fx + fz * fz <= radius_sq {
+        out[count] = p0;
+        count += 1;
+    }
+    let gx = p1[0] - cx;
+    let gz = p1[2] - cz;
+    if gx * gx + gz * gz <= radius_sq {
+        out[count] = p1;
+        count += 1;
+    }
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let dz = p1[2] - p0[2];
+    let a = dx * dx + dz * dz;
+    if a > 1e-12 {
+        let b = 2.0 * (fx * dx + fz * dz);
+        let c = fx * fx + fz * fz - radius_sq;
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            let s = disc.sqrt();
+            let inv = 0.5 / a;
+            for t in [(-b - s) * inv, (-b + s) * inv] {
+                if (0.0..=1.0).contains(&t) && count < 4 {
+                    out[count] = [p0[0] + t * dx, p0[1] + t * dy, p0[2] + t * dz];
+                    count += 1;
+                }
+            }
+        }
+    }
+    (out, count)
+}
+
+/// Deduplicated unit horizontal direction insert for the stack support-hull test.
+fn push_dir(dirs: &mut [(f64, f64); 32], count: &mut usize, ux: f64, uz: f64) {
+    for &(ex, ez) in &dirs[..*count] {
+        if ux * ex + uz * ez > 0.996 {
+            return;
+        }
+    }
+    if *count < dirs.len() {
+        dirs[*count] = (ux, uz);
+        *count += 1;
+    }
+}
+
+/// True iff the 2D origin lies in the closed convex hull of unit directions `dirs`.
+fn origin_in_hull(dirs: &[(f64, f64)]) -> bool {
+    if dirs.len() < 2 {
+        return false;
+    }
+    for &(ax, az) in dirs {
+        let mut all_ccw = true;
+        for &(bx, bz) in dirs {
+            let cross = ax * bz - az * bx;
+            let dot = ax * bx + az * bz;
+            if cross < -1e-9 || (cross <= 1e-9 && dot < 0.0) {
+                all_ccw = false;
+                break;
+            }
+        }
+        if all_ccw {
+            return false;
+        }
+    }
+    true
+}
+
 /// contactDamage(rule, into, up, forward).
 pub fn contact_damage(threshold: &[f64; 3], scale: &[f64; 3], into: f64, up: f64, forward: f64) -> f64 {
     if !(into < 0.0) {
@@ -1241,5 +1546,101 @@ mod tests {
         assert_eq!(contact_damage(&t, &s, -12.0, 1.0, 0.0), 0.0);
         assert_eq!(contact_damage(&t, &s, -15.0, 1.0, 0.0), 4.0);
         assert_eq!(contact_damage(&t, &s, 2.0, 1.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn closed_moving_prop_pushes_penetrated_sphere_outward_unlike_open_inverted_floor() {
+        use crate::collision::{Body, CollisionOwner};
+        use crate::movement::MovementOwner;
+        use bfe_content::bvh::{build as build_bvh, Positions};
+        use bfe_content::install::CollisionKernel;
+        use three::Matrix4;
+
+        let make_world = |pos: &[f32], idx: &[u32], prop_closed: bool, bounds: [f64; 6]| -> (CollisionOwner, MovementOwner, u32) {
+            let mut coll = CollisionOwner::new();
+            let empty_pos = coll.positions(&[]);
+            let empty_bvh = build_bvh(Positions::F32(&[]), &[]);
+            let empty_tree = coll.tree(empty_pos, &[], &empty_bvh);
+            let world_id = coll.world_new(empty_tree, -1, -1);
+            let empty_set = coll.set_new(empty_tree, 0, 0.0);
+            coll.world_statics(world_id, empty_set);
+            let p_id = coll.positions(pos);
+            let bvh = build_bvh(Positions::F32(pos), idx);
+            let tree = coll.tree(p_id, idx, &bvh);
+            let poly_count = idx.len() / 3;
+            let polys: Vec<u32> = (0..poly_count as u32).map(|t| t / 2).collect();
+            coll.tree_polygon_ids(tree, poly_count as u32).copy_from_slice(&polys);
+            let id = Matrix4::default().elements;
+            let body_slot = coll.state.bodies.len() as u32;
+            coll.state.bodies.push(Body {
+                tree: tree as usize,
+                moving: true,
+                prop: true,
+                prop_closed,
+                offset: 16777216.0,
+                bounds,
+                matrix: id,
+                inverse: id,
+            });
+            coll.state.worlds[world_id as usize].order.push(body_slot);
+            coll.state.worlds[world_id as usize].version += 1;
+            let mut mov = MovementOwner::new();
+            mov.flags_mut()[0] = 1;
+            let mover_id = mov.mover_new(world_id);
+            (coll, mov, mover_id)
+        };
+
+        // 1. Closed outward-oriented 4x4x4 box covering [-2, 2]^3.
+        // Place the soldier so his lower sphere center (feet.y + 0.57) sits
+        // slightly inside the +Z face (z = 1.85, i.e. 0.15 m inside z = 2.0):
+        // outward contact pushes him OUT past z >= 2.57 - 0.15 instead of
+        // pulling him deeper toward z = 0.
+        let box_pos: [f32; 24] = [
+            -2.0, -2.0, -2.0,  2.0, -2.0, -2.0,  2.0,  2.0, -2.0, -2.0,  2.0, -2.0,
+            -2.0, -2.0,  2.0,  2.0, -2.0,  2.0,  2.0,  2.0,  2.0, -2.0,  2.0,  2.0,
+        ];
+        let box_idx: [u32; 36] = [
+            0, 2, 1, 0, 3, 2,
+            4, 5, 6, 4, 6, 7,
+            0, 1, 5, 0, 5, 4,
+            2, 7, 6, 2, 3, 7,
+            0, 4, 7, 0, 7, 3,
+            1, 2, 6, 1, 6, 5,
+        ];
+        assert!(crate::collision::mesh_is_closed_outward(&box_pos, &box_idx));
+        let (mut coll, mut mov, id) = make_world(&box_pos, &box_idx, true, [-2.0, -2.0, -2.0, 2.0, 2.0, 2.0]);
+        {
+            let m = mov.mover(id);
+            m.position = V3::new(0.0, 0.0, 1.70);
+            m.settled = m.position;
+        }
+        mov.advance(&mut coll.state, id, &Input::default(), 1.0 / 60.0).unwrap();
+        let after_closed = mov.mover(id).position;
+        assert!(after_closed.z > 2.35, "closed prop pushes penetrated sphere outward past +Z face: {after_closed:?}");
+
+        // 2. Open single-sheet floor at y = 0 whose geometric normal points
+        //    DOWNWARD (n_y = -1.0, like Mustafar's open-shell catwalk):
+        //    prop_closed = false, so contact stays double-sided and supports
+        //    the standing soldier upward on y = 0.
+        let floor_pos: [f32; 12] = [
+            -5.0, 0.0, -5.0,  5.0, 0.0, -5.0,  5.0, 0.0, 5.0, -5.0, 0.0, 5.0,
+        ];
+        // Clockwise from above -> geometric normal (0, -1, 0).
+        let floor_idx: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        assert!(!crate::collision::mesh_is_closed_outward(&floor_pos, &floor_idx));
+        let (mut coll2, mut mov2, id2) = make_world(&floor_pos, &floor_idx, false, [-5.0, 0.0, -5.0, 5.0, 0.0, 5.0]);
+        {
+            let m = mov2.mover(id2);
+            m.position = V3::new(0.0, 0.02, 0.0);
+            m.settled = m.position;
+            m.grounded = true;
+        }
+        for _ in 0..10 {
+            mov2.advance(&mut coll2.state, id2, &Input::default(), 1.0 / 60.0).unwrap();
+        }
+        let after_floor = mov2.mover(id2);
+        assert!(after_floor.grounded && after_floor.position.y >= -0.05,
+            "open inverted-normal floor still supports soldier upward: pos={:?} grounded={}",
+            after_floor.position, after_floor.grounded);
     }
 }

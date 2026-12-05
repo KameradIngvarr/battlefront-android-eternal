@@ -30,6 +30,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
@@ -37,6 +38,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 from zero_paths import PUBLIC, write_text_lf  # noqa: E402
+from zero_retry import replace  # noqa: E402
 CACHE = Path.home() / ".cache" / "bf-tools"
 MANIFEST = "ktx2.json"
 MINIMUM = (4, 4)  # `ktx create --assign-tf` arrived in KTX-Software 4.4
@@ -52,7 +54,7 @@ MINIMUM = (4, 4)  # `ktx create --assign-tf` arrived in KTX-Software 4.4
 FLAGS = (
     "--format", "R8G8B8A8_UNORM", "--assign-tf", "linear",
     "--generate-mipmap", "--mipmap-filter", "box",
-    "--encode", "uastc", "--uastc-quality", "2", "--zstd", "18",
+    "--encode", "uastc", "--uastc-quality", "1", "--zstd", "9",
 )
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -72,7 +74,8 @@ def ktx_version(path):
     """The version of KTX-Software's `ktx` at `path` as (text, (major, minor)),
     or None if it isn't one."""
     try:
-        run = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=60)
+        run = subprocess.run([str(path), "--version"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
     found = re.search(r"ktx version: (v?(\d+)\.(\d+)\S*)", run.stdout + run.stderr)
@@ -167,7 +170,7 @@ def entry(ktx2, width, height, sha1, size):
 
 def read_manifest(directory):
     try:
-        manifest = json.loads((directory / MANIFEST).read_text())
+        manifest = json.loads((directory / MANIFEST).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return manifest if isinstance(manifest, dict) and manifest.get("version") == 1 else {}
@@ -191,12 +194,56 @@ class Job:
     def __init__(self, folder, png, sha1, width, height):
         self.folder, self.png, self.sha1, self.width, self.height = folder, png, sha1, width, height
         self.target = png.with_suffix(".ktx2")
+        self.copied = False  # a copy of the same texture this run encoded before (shared_copies)
+
+
+def settled(path, old, encoder):
+    """The PNGs' sizes by name when the directory's manifest already says all there is to say about them,
+    without reading one: written with these settings after the last PNG changed, naming every PNG (encoded,
+    or skipped for a reason its bytes give), and every KTX2 it lists there at its size. None otherwise."""
+    files, skipped = old.get("files"), old.get("skipped")
+    if old.get("encoder") != encoder.description or not isinstance(files, dict) or not isinstance(skipped, dict):
+        return None
+    if set(files) & set(skipped) or any(not isinstance(why, str) or why.startswith("encode failed")
+                                        for why in skipped.values()):
+        return None
+    try:
+        written = (path / MANIFEST).stat().st_mtime_ns
+        sizes = {}
+        with os.scandir(path) as children:
+            for child in children:
+                if child.name.lower().endswith(".png") and child.is_file():
+                    info = child.stat()
+                    if info.st_mtime_ns >= written:
+                        return None
+                    sizes[child.name] = info.st_size
+        if set(sizes) != set(files) | set(skipped):
+            return None
+        for name, record in files.items():
+            if (not isinstance(record, dict) or record.get("ktx2") != Path(name).with_suffix(".ktx2").name
+                    or (path / record["ktx2"]).stat().st_size != record.get("bytes")):
+                return None
+    except (OSError, TypeError, ValueError):
+        return None
+    return sizes
 
 
 def survey(path, encoder, force):
     """Sort a directory's PNGs into unchanged, skipped and to encode."""
     folder = Folder(path)
     old = read_manifest(path)
+    sizes = None if force else settled(path, old, encoder)
+    if sizes is not None:
+        try:
+            folder.files = {name: entry(r["ktx2"], r["width"], r["height"], r["sha1"], r["bytes"])
+                            for name, r in old["files"].items()}
+        except (KeyError, TypeError):
+            folder.files = {}
+        else:
+            folder.skipped = dict(old["skipped"])
+            folder.png_bytes = {name: sizes[name] for name in folder.files}
+            folder.unchanged = len(folder.files)
+            return folder
     previous = old.get("files") if old.get("encoder") == encoder.description and not force else None
     previous = previous if isinstance(previous, dict) else {}
     claimed = {}
@@ -229,35 +276,130 @@ def survey(path, encoder, force):
     return folder
 
 
+def shared_copies():
+    """The folder of KTX2s already encoded in this preparation ($BFE_KTX2_CACHE, set by tools/prepare.py), or
+    None. Maps, armies and effect packs share many textures (2005: every mission's effect pack has the same
+    ~40 common effect textures): each is encoded once and copied after that."""
+    folder = os.environ.get("BFE_KTX2_CACHE", "").strip()
+    return Path(folder) if folder else None
+
+
+def shared_name(encoder, sha1):
+    """A KTX2's name in the shared folder: its PNG's SHA-1 and the encoder's settings (version and flags),
+    which together decide every byte `ktx create` writes."""
+    settings = hashlib.sha1(encoder.description.encode("utf-8")).hexdigest()[:16]
+    return f"{sha1}-{settings}.ktx2"
+
+
+def copy_shared(source, temporary):
+    """Copy a shared KTX2 to temporary; False (nothing left behind) when there is none or it is not whole."""
+    try:
+        data = source.read_bytes()
+    except OSError:
+        return False
+    if len(data) <= len(KTX2_IDENTIFIER) or not data.startswith(KTX2_IDENTIFIER):
+        return False
+    try:
+        temporary.write_bytes(data)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        return False
+    return True
+
+
+def keep_shared(temporary, shared):
+    """Keep a copy of a fresh KTX2 in the shared folder (best effort: another process may be keeping the same
+    bytes at the same moment, or reading the copy there)."""
+    part = shared.with_name(f".{shared.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(temporary, part)
+        os.replace(part, shared)
+    except OSError:
+        part.unlink(missing_ok=True)
+
+
 def encode_one(encoder, job):
-    """Encode one PNG into a temporary file, then move that into place.
+    """Encode one PNG into a temporary file, then move that into place; a KTX2 of the same PNG with the same
+    settings this preparation already made (shared_copies) is copied instead.
     Returns (job, KTX2 size or None, error or None)."""
     temporary = job.target.with_name(f".{job.target.name}.{os.getpid()}.tmp")
+    folder = shared_copies()
+    shared = folder / shared_name(encoder, job.sha1) if folder else None
+    if shared is None:
+        return encode_or_copy(encoder, job, temporary, None)
+    # Two jobs for the same PNG at once (the same texture in two packs) would both encode it: one encodes
+    # while the other waits, then copies what was kept.
+    with shared_lock(shared):
+        return encode_or_copy(encoder, job, temporary, shared)
+
+
+_SHARED_LOCKS = {}
+_SHARED_GUARD = threading.Lock()
+
+
+def shared_lock(shared):
+    """The lock of one shared KTX2 in this process."""
+    with _SHARED_GUARD:
+        return _SHARED_LOCKS.setdefault(shared, threading.Lock())
+
+
+def encode_or_copy(encoder, job, temporary, shared):
+    """encode_one's work once it may use the shared copy `shared` (None: there is no shared folder)."""
+    if shared is not None and copy_shared(shared, temporary):
+        replace(temporary, job.target)
+        job.copied = True
+        return job, job.target.stat().st_size, None
     command = [encoder.path, "create", *FLAGS, "--threads", "1", str(job.png), str(temporary)]
     try:
-        run = subprocess.run(command, capture_output=True, text=True)
+        # The encoder may name a file in the system's code page: a message, never a reason to stop.
+        run = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except OSError as error:
         return job, None, str(error)
     if run.returncode or not temporary.is_file():
         temporary.unlink(missing_ok=True)
         lines = (run.stderr or run.stdout).strip().splitlines()
         return job, None, lines[-1] if lines else f"ktx exited with {run.returncode}"
-    os.replace(temporary, job.target)
+    if shared is not None:
+        keep_shared(temporary, shared)
+    replace(temporary, job.target)
     return job, job.target.stat().st_size, None
+
+
+def running(pid):
+    """Whether a process of this id is running. On Windows os.kill(pid, 0) is not a check: 0 is the Ctrl+C event,
+    which it tries to send, and it never answers that the process is gone; the system is asked instead."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        if not 0 < pid <= 0xFFFFFFFF:
+            return False
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # Access denied: another user's process, running.
+        try:
+            code = wintypes.DWORD()
+            return not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        pass
+    return True
 
 
 def stale(path):
     """A temporary file whose run is gone (interrupted)."""
     match = TEMPORARY.fullmatch(path.name)
-    if not match:
-        return False
-    try:
-        os.kill(int(match[1]), 0)
-    except ProcessLookupError:
-        return True
-    except (OSError, OverflowError):
-        pass
-    return False
+    return bool(match) and not running(int(match[1]))
 
 
 def finish(folder, encoder, log):
@@ -277,10 +419,10 @@ def finish(folder, encoder, log):
     }
     text = json.dumps(manifest, indent=2) + "\n"
     target = folder.path / MANIFEST
-    if not target.is_file() or target.read_text() != text:
+    if not target.is_file() or target.read_text(encoding="utf-8") != text:
         temporary = folder.path / f".{MANIFEST}.{os.getpid()}.tmp"
         write_text_lf(temporary, text)
-        os.replace(temporary, target)
+        replace(temporary, target)
     note = f", {folder.failed} failed" if folder.failed else ""
     note += f", {folder.removed} stale removed" if folder.removed else ""
     log(f"ktx2: {shown(folder.path)}: {folder.encoded} encoded, {folder.unchanged} unchanged, "
@@ -344,6 +486,7 @@ def encode(paths=None, force=False, jobs=None, log=print):
         "directories": len(folders),
         "missing": len(missing),
         "encoded": sum(f.encoded for f in folders),
+        "copied": sum(job.copied for job in work),
         "unchanged": sum(f.unchanged for f in folders),
         "skipped": sum(len(f.skipped) for f in folders),
         "failed": sum(f.failed for f in folders),
@@ -355,7 +498,8 @@ def encode(paths=None, force=False, jobs=None, log=print):
         "seconds": round(time.monotonic() - started, 1),
     }
     s = summary
-    log(f"ktx2: {s['encoded']} encoded, {s['unchanged']} unchanged, {s['skipped']} skipped ({s['failed']} failed), "
+    copies = f" ({s['copied']} copied from this run's earlier encodes)" if s["copied"] else ""
+    log(f"ktx2: {s['encoded']} encoded{copies}, {s['unchanged']} unchanged, {s['skipped']} skipped ({s['failed']} failed), "
         f"{s['removed']} stale removed, in {count(s['directories'], 'directory', 'directories')}, {s['seconds']:.0f} s")
     if records:
         log(f"ktx2: {count(len(records), 'texture')}: PNG {megabytes(s['png_bytes'])} -> KTX2 {megabytes(s['ktx2_bytes'])} "
@@ -368,6 +512,11 @@ def encode_optional(paths=None, **options):
     """encode() for the extractors, prefixing their indent. An extraction
     never fails over compression: a missing encoder or any error only warns."""
     log = options.pop("log", None) or (lambda line: print(f"  {line}", flush=True))
+    if os.environ.get("BFE_TEXTURES_LATER") == "1":
+        # tools/prepare.py's textures step encodes every pack once the game is playable (the game loads
+        # the PNGs until then).
+        log("ktx2: left for the textures step")
+        return None
     # An extraction running beside others takes its share of the cores (tools/prepare.py sets
     # BFE_TEXTURE_JOBS): each texture is one encoder run with fixed settings, so the files are the
     # same however many run at once.

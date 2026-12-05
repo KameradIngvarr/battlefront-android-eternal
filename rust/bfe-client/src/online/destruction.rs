@@ -91,7 +91,9 @@ fn register(content: &BattleContent, bridge: &mut Bridge, textures: &[u32], casc
     if names.len() >= dst::SHAPES {
         return Ok(None);
     }
-    let (Some(shape), Some(model)) = (shape_of(content, name), Model::new(content, bridge, textures, name, cascades)?) else { return Ok(None) };
+    // A piece glows where it tore, by the HEATED twin of its program: only the released drawing's
+    // programs have one, so a piece keeps that drawing whatever the battle's game.
+    let (Some(shape), Some(model)) = (shape_of(content, name), Model::released(content, bridge, textures, name, cascades)?) else { return Ok(None) };
     // Drawn heated: glowing where it tore, sooted, crumbling.
     let model = match model.heated(bridge) {
         Some(heated) => heated,
@@ -178,9 +180,8 @@ pub struct Destructions {
 }
 
 fn shape_of(content: &BattleContent, name: &str) -> Option<([f64; 3], [f64; 3], f64, [f64; 3], Vec<f64>)> {
-    let prefix = format!("{name}/");
     let mut points = Vec::new();
-    for mesh in content.models.iter().filter(|m| m.name.starts_with(&prefix)) {
+    for mesh in content.model_parts(name) {
         for v in mesh.geometry.buffers[0].chunks_exact(32) {
             let p: [f64; 3] = std::array::from_fn(|axis| f32::from_le_bytes(v[axis * 4..axis * 4 + 4].try_into().unwrap()) as f64);
             points.push(Vector3::new(p[0], p[1], p[2]));
@@ -243,9 +244,11 @@ impl Destructions {
             }
             if !chunks.is_empty() {
                 // prepare: its weapons' shapes too, to be thrown clear.
-                for w in class.record.get("weapons").and_then(Value::as_array).into_iter().flatten() {
-                    if let Some(name) = w.get("GeometryName").and_then(Value::as_str) {
-                        register(content, bridge, textures, cascades, &mut phase, &mut names, &mut models, name)?;
+                for key in ["weapons", "awardWeapons"] {
+                    for w in class.record.get(key).and_then(Value::as_array).into_iter().flatten() {
+                        if let Some(name) = w.get("GeometryName").and_then(Value::as_str) {
+                            register(content, bridge, textures, cascades, &mut phase, &mut names, &mut models, name)?;
+                        }
                     }
                 }
                 let sound = explosion_of(&class.record).and_then(|name| explosion_ids(&defs, name).next()).unwrap_or(0);
@@ -494,6 +497,28 @@ impl Destructions {
         c[cmd::AT..cmd::AT + 3].copy_from_slice(&at);
         c[cmd::SCALE] = 1.;
         c[cmd::ELECTRIC] = 1.;
+    }
+
+    /// An Enhanced blast of `scale` at a point, `electric` its share of
+    /// arcs and blue flash (a 2005 battle's grenades, mines and charges).
+    pub fn blast_scaled(&mut self, at: [f64; 3], scale: f64, electric: f64) {
+        let c = self.command(kind::BLAST);
+        let c = &mut self.phase.commands[c..c + cmd::STRIDE];
+        c[cmd::AT..cmd::AT + 3].copy_from_slice(&at);
+        c[cmd::SCALE] = scale;
+        c[cmd::ELECTRIC] = electric;
+    }
+
+    /// A wrecked 2005 hull or building, Enhanced: a blast of `scale` where it
+    /// went up, then smoke, small flames, embers and a crackle of sparks over
+    /// the box `half` around it for a while.
+    pub fn wreck(&mut self, at: [f64; 3], half: [f64; 3], scale: f64, electric: f64) {
+        let c = self.command(kind::WRECK);
+        let c = &mut self.phase.commands[c..c + cmd::STRIDE];
+        c[cmd::AT..cmd::AT + 3].copy_from_slice(&at);
+        c[cmd::VELOCITY..cmd::VELOCITY + 3].copy_from_slice(&half);
+        c[cmd::SCALE] = scale;
+        c[cmd::ELECTRIC] = electric;
     }
 
     /// The droids the phase tracks, for the frame's bodies.

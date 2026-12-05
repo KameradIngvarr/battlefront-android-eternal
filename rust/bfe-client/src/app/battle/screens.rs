@@ -6,18 +6,15 @@ mod launcher;
 mod linger;
 pub(in crate::app) use launcher::HeroRow;
 mod live;
+mod sharp;
 mod view;
 pub use art::ScreenArt;
+pub use sharp::SharpArt;
 pub(super) use live::Live;
 
-use super::shortcuts::{Overlays, Route};
-use crate::input::{BattleInput, InputTrigger};
-use bfe_battle_ui::battle2::{
-    open_for_map, Action, BattleView, Hit, Phase, Response, Screens,
-};
+use bfe_battle_ui::battle2::{open_for_map, ChatEntry, Phase, Screens};
 use bfe_family::GameFamily;
 use std::path::Path;
-use crate::platform_keys::KeyCode;
 
 /// Admission opens only the selected game's resources. The caller owns the released controllers.
 pub enum Presentation<T> {
@@ -31,14 +28,13 @@ impl<T> Presentation<T> {
         released: impl FnOnce() -> Result<T, String>,
         root: &Path,
         locale: &str,
-        theme: &str,
         settings: &bfe_interface::Settings,
     ) -> Result<Self, String> {
         let mut presentation = open_for_map(
             family,
             || released().map(Self::Released),
             || {
-                Screens::open(root, locale, theme)
+                Screens::open(root, locale)
                     .map(Box::new)
                     .map(Self::BattlefrontII)
             },
@@ -56,6 +52,8 @@ impl<T> Presentation<T> {
 }
 
 pub(super) fn apply_screen_bindings(screens: &mut Screens, settings: &bfe_interface::Settings) {
+    // AIMING RETICLE: Enhanced unless it says "classic", as for the 2004 reticle.
+    screens.reticle.enhanced = settings.get_string("reticleEffects") != "classic";
     screens.takeoff_key = crate::app::control_strings::takeoff_caption(GameFamily::Swbf2, settings, |key| {
         screens.catalog.localized(key)
     });
@@ -76,53 +74,6 @@ pub(super) fn hero_key_captions<'a>(settings: &bfe_interface::Settings, localize
     })
 }
 
-/// A handled event returns a local UI response. The spawn launcher, shared with
-/// the 2004 game, takes its own keys and buttons while the player chooses.
-/// The input's control context is the receiver's (`swbf2_context`, set by the caller before the event and
-/// again before each step), never read from the view here: a ground hull's seat shows the view no body and
-/// no vehicle of its own, and a second source that answered "soldier" for a seated player threw away every
-/// press the next step's context change found pending (leave, seat change, take-off).
-pub fn device_event(
-    screens: &mut Screens,
-    input: &mut BattleInput,
-    v: &BattleView<'_>,
-    trigger: InputTrigger,
-    down: bool,
-    repeat: bool,
-    pointer: [f64; 2],
-) -> Option<Response> {
-    if trigger == InputTrigger::Key(KeyCode::Escape) && matches!(v.phase, Phase::Ended(_)) {
-        return None;
-    }
-    let overlays = Overlays {
-        scoreboard: screens.menu.board || matches!(v.phase, Phase::Ended(_)),
-        ..Default::default()
-    };
-    let route = overlays.route(input, trigger, down, repeat, false);
-    let action = match route {
-        Route::MenuKey("Tab") => Action::Roster(true),
-        Route::ReleaseRoster => Action::Roster(false),
-        Route::Physical if down && overlays.scoreboard => match trigger {
-            InputTrigger::Key(KeyCode::ArrowUp) | InputTrigger::WheelUp => Action::Previous,
-            InputTrigger::Key(KeyCode::ArrowDown) | InputTrigger::WheelDown => Action::Next,
-            InputTrigger::Key(KeyCode::Enter | KeyCode::Space) if !repeat => Action::Confirm,
-            InputTrigger::Key(KeyCode::Escape | KeyCode::Backspace) | InputTrigger::Mouse(2) => {
-                Action::Back
-            }
-            InputTrigger::Mouse(0) => {
-                let hit = screens.hit(pointer);
-                if hit == Hit::None {
-                    return Some(Response::None);
-                }
-                Action::Hit(hit)
-            }
-            _ => return None,
-        },
-        _ => return None,
-    };
-    Some(screens.input(v, action))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,7 +90,6 @@ mod tests {
         );
         let mut presentation = Presentation::<()>::BattlefrontII(Box::new(Screens::new(
             bfe_render::hud_model2::catalog::Catalog::default(),
-            "eternal",
         )));
         for (code, expected) in [(Some("KeyJ"), "J"), (Some("KeyK"), "K"), (None, "")] {
             ControlContext::Starfighter.rebind(&mut settings, "takeoff", code);
@@ -164,7 +114,6 @@ mod tests {
             || Ok(49),
             Path::new("absent-installation"),
             "xx",
-            "bf2",
             &bfe_interface::Settings::new(),
         )
         .unwrap();
@@ -172,11 +121,32 @@ mod tests {
     }
 }
 
+/// The 2005 game's entry cursor changes every ten frames of its sixty a second.
+const CURSOR_MS: f64 = 1000. / 6.;
+
+/// Joins newly received chat lines to the message list at the battle tick they arrived
+/// (`tick` now, `now_ms` the battle's own clock) and gives the entry line to show.
+fn join_chat(chat: &mut bfe_battle_ui::ChatController, tick: u32, now_ms: f64) -> Option<ChatEntry<'_>> {
+    for message in &mut chat.log.messages {
+        if message.tick.is_none_or(|joined| joined > tick) {
+            let age = ((now_ms - message.time).max(0.) * 0.06) as u32;
+            message.tick = Some(tick.saturating_sub(age));
+        }
+    }
+    chat.active_channel.map(|channel| ChatEntry {
+        team: channel == bfe_battle_ui::ChatChannel::Team,
+        draft: &chat.draft,
+        cursor: (now_ms / CURSOR_MS) as u32 % 2 == 1,
+    })
+}
+
 /// HUD art and font roles acquired at admission. The renderer owns all texture handles.
 pub struct Surface<'a> {
     pub hud: bfe_battle_ui::HudBatchSurface<'a>,
     pub solid: u32,
     assets: &'a std::collections::HashMap<u32, bfe_render::interface::Asset>,
+    /// The Enhanced reticle's sharp pictures, where the battle has them.
+    sharp: Option<&'a mut SharpArt>,
 }
 impl bfe_battle_ui::BattleUiSurface for Surface<'_> {
     fn height(&self) -> f64 {
@@ -190,6 +160,9 @@ impl bfe_battle_ui::BattleUiSurface for Surface<'_> {
     }
     fn texture(&self, name: &str) -> u32 {
         self.hud.texture(name)
+    }
+    fn sharp(&mut self, name: &str, pixels: [u32; 2]) -> u32 {
+        self.sharp.as_deref_mut().map_or(0, |art| art.wanted(name, pixels))
     }
     fn font_height(&self, i: usize) -> f64 {
         self.hud.font_height(i)
@@ -219,13 +192,14 @@ impl bfe_battle_ui::BattleUiSurface for Surface<'_> {
 
 #[cfg(test)]
 mod device_tests {
-    use super::*;
+    use crate::app::battle::shortcuts::{Overlays, Route};
+    use crate::input::{BattleInput, InputTrigger};
+    use bfe_family::GameFamily;
     use bfe_interface::hotkeys::ControlContext;
-    use bfe_battle_ui::battle2::{BattleView, Caption, Mode, Phase, Team};
-    use bfe_render::hud_model2::catalog::Catalog;
+    use winit::keyboard::KeyCode;
 
     /// The window's key path for a seated soldier, event by event (`handle_overlay_binding`: the receiver's context,
-    /// the screens' first look at the event, the gameplay key; then `take_step_command`: the receiver's context
+    /// the overlays' route, the gameplay key; then `take_step_command`: the receiver's context
     /// again and the sample): a press made in a seat is a press of that seat's controls. A ground hull's seat shows the
     /// view no body and no vehicle of its own, so the view cannot be where the context comes from (it answered
     /// "soldier", and the step's change back to the seat's context threw away the press: no leave, no seat change,
@@ -234,18 +208,10 @@ mod device_tests {
     fn a_press_made_in_a_seat_reaches_its_command_through_the_windows_key_path() {
         use crate::generated_input::{ClientAction as Action, ClientFlightAction as FlightAction};
         use bfe_presentation::network_layout::net_kind;
-        let team = Team { id: 4, name: Caption::Literal("Asters"), icon: "", score: 0, target: None, reinforcements: None, show_score: false };
-        let v = BattleView {
-            tick: 1, phase: Phase::Playing, mode: Mode::Other, player: 8, team: 4, map_name: Caption::Literal("Vale"),
-            map_image: "", teams: [team, Team { id: 6, ..team }], body: None, vehicle: None,
-            aim: bfe_battle_ui::battle2::Aim::default(), target: None, contacts: &[], systems: &[], events: &[],
-            objectives: &[], timers: &[], scores: &[], leaving: false, flags: &[], markers: &[], hero_offer: None, names: &[], enter_prompt: None, capture: None, tooltip: None,
-        };
         let mut receiver = crate::online::receiver::Receiver::new(serde_json::Value::Null);
         receiver.own.mount_kind = net_kind::VEHICLE;
         let mut input = BattleInput::default();
         input.set_profile(GameFamily::Swbf2, &bfe_interface::Settings::new());
-        let mut screens = Screens::new(Catalog::default(), "bf1");
         let mut tick = 0;
         // One press and release of `code` as the window delivers it; what the step sampled at the press.
         let mut tap = |input: &mut BattleInput, receiver: &crate::online::receiver::Receiver, code: KeyCode| {
@@ -253,7 +219,7 @@ mod device_tests {
             let mut sampled = None;
             for down in [true, false] {
                 input.set_context(super::super::swbf2_context(receiver, &[]));
-                assert!(device_event(&mut screens, input, &v, trigger, down, false, [0.; 2]).is_none());
+                assert_eq!(Overlays::default().route(input, trigger, down, false, false), Route::Physical);
                 input.key(code, down);
                 input.set_context(super::super::swbf2_context(receiver, &[]));
                 tick += 1;
@@ -285,92 +251,148 @@ mod device_tests {
     }
 
     #[test]
-    fn rebound_roster_releases_after_a_context_change_and_the_spawn_phase_leaves_keys_to_the_launcher() {
+    fn rebound_roster_releases_after_a_context_change() {
         let mut settings = bfe_interface::Settings::new();
         ControlContext::Infantry.rebind(&mut settings, "ui.roster", Some("Space"));
         let mut input = BattleInput::default();
         input.set_profile(GameFamily::Swbf2, &settings);
-        let mut screens = Screens::new(Catalog::default(), "bf1");
-        let team = Team {
-            id: 4,
-            name: Caption::Literal("Asters"),
-            icon: "",
-            score: 0,
-            target: None,
-            reinforcements: None,
-            show_score: false,
-        };
-        let mut v = BattleView {
-            tick: 1,
-            phase: Phase::Playing,
-            mode: Mode::Other,
-            player: 8,
-            team: 4,
-            map_name: Caption::Literal("Vale"),
-            map_image: "",
-            teams: [team, Team { id: 6, ..team }],
-            body: None,
-            vehicle: None,
-            aim: bfe_battle_ui::battle2::Aim::default(),
-            target: None,
-            contacts: &[],
-            systems: &[],
-            events: &[],
-            objectives: &[],
-            timers: &[],
-            scores: &[],
-            leaving: false,
-            flags: &[],
-            markers: &[],
-            hero_offer: None,
-            names: &[],
-            enter_prompt: None,
-            capture: None,
-            tooltip: None,
-        };
         let key = InputTrigger::Key(KeyCode::Space);
-        assert!(device_event(
-            &mut screens,
-            &mut input,
-            &v,
-            InputTrigger::Key(KeyCode::Tab),
-            true,
-            false,
-            [0.; 2]
-        )
-        .is_none());
-        assert_eq!(
-            device_event(&mut screens, &mut input, &v, key, true, false, [0.; 2]),
-            Some(Response::None)
-        );
-        assert!(screens.menu.board);
-        assert_eq!(
-            device_event(&mut screens, &mut input, &v, key, false, false, [0.; 2]),
-            Some(Response::None)
-        );
-        assert!(!screens.menu.board);
-        v.phase = Phase::Spawn;
-        for code in [KeyCode::ArrowUp, KeyCode::ArrowLeft, KeyCode::Enter, KeyCode::Escape] {
-            let trigger = InputTrigger::Key(code);
-            assert!(device_event(&mut screens, &mut input, &v, trigger, true, false, [0.; 2]).is_none());
-        }
-        v.phase = Phase::Ended(bfe_battle_ui::battle2::Outcome::Draw);
-        let escape = InputTrigger::Key(KeyCode::Escape);
-        assert!(device_event(&mut screens, &mut input, &v, escape, true, false, [0.; 2]).is_none());
+        let play = Overlays::default();
+        assert_eq!(play.route(&mut input, key, true, false, false), Route::MenuKey("Tab"));
+        // The board is up by now; the release still ends the hold.
+        let board = Overlays { scoreboard: true, ..play };
+        assert_eq!(board.route(&mut input, key, false, false, false), Route::ReleaseRoster);
     }
 }
 
 impl Live {
+    /// A decided battle's statistics are due (the end display has run), or the battle goes on.
+    pub(super) fn stats_due(&self) -> bool {
+        self.screens.end.is_none_or(|end| end.stats_due())
+    }
+
+    /// The end display as last observed: the result shows (or fades), or the statistics are up.
+    pub(super) fn end_shown(&self) -> Option<bfe_battle_ui::battle2::EndShow> {
+        self.screens.end
+    }
+
+    /// The last frame drawn here listed the chat in the game's own message list.
+    pub(super) fn messages_drawn(&self) -> bool {
+        self.screens.messages_drawn
+    }
+
+    /// How black the end display's fade made the last frame drawn here.
+    pub(super) fn end_darkness(&self) -> f32 {
+        self.screens.end_darkness
+    }
+
+    /// Step the end display's clock, which starts with the earliest tick that shows the result.
+    /// Every frame, whether or not the battle's screens are the ones drawn.
+    pub(super) fn observe_end(
+        &mut self,
+        receiver: &crate::online::receiver::Receiver,
+        hud: &crate::online::hud::Hud,
+        fraction: f32,
+    ) {
+        let Some(state) = receiver.mission_view.as_deref() else {
+            return;
+        };
+        self.decided = state.score.outcome.map(|_| self.decided.unwrap_or(state.tick));
+        self.screens.end = self.decided.and_then(|at| view::end_show(state, receiver, hud, at, fraction));
+    }
+
     pub(super) fn overlay(
         &self,
         receiver: &crate::online::receiver::Receiver,
         hud: &crate::online::hud::Hud,
     ) -> bool {
-        self.screens.menu.board
-            || receiver
-                .mission_view
-                .as_deref()
-                .is_some_and(|s| view::phase(s, receiver, hud) != Phase::Playing)
+        receiver
+            .mission_view
+            .as_deref()
+            .is_some_and(|s| view::phase(s, receiver, hud, self.stats_due()) != Phase::Playing)
+    }
+
+    /// Notes each roster place's own name before a hero's can take its place.
+    fn remember_names(&mut self, receiver: &crate::online::receiver::Receiver) {
+        for (slot, row) in receiver.roster.rows() {
+            self.names.remember(slot, row.human, &row.name());
+        }
+    }
+
+    /// Give the boards what the mission says of its battle: each player's name as the game
+    /// shows it and his points, each team's name and headline figure, and the end.
+    pub(super) fn fill_board(
+        &mut self,
+        receiver: &crate::online::receiver::Receiver,
+        hud: &crate::online::hud::Hud,
+        projection: bfe_battle_ui::spawn::view::MapProjection,
+        port: &mut bfe_battle_ui::scoreboard::WorldScoreboardPort,
+    ) {
+        use bfe_battle_ui::scoreboard::MatchStateFlags;
+        let Some(state) = receiver.mission_view.as_deref() else {
+            return;
+        };
+        self.prepare_team_labels(state);
+        self.remember_names(receiver);
+        let decided = self.decided.is_some();
+        let due = decided && self.stats_due();
+        port.state = MatchStateFlags {
+            over: decided,
+            game_over: decided,
+            finished: due,
+        };
+        if receiver.own.team != 0 {
+            port.human_team = i32::from(receiver.own.team);
+        }
+        let catalog = &self.screens.catalog;
+        view::observed(
+            state,
+            receiver,
+            hud,
+            false,
+            projection,
+            self.mode,
+            &self.map_name,
+            &self.map_image,
+            self.team_labels.as_ref().unwrap(),
+            &self.names,
+            Default::default(),
+            None,
+            None,
+            &[],
+            Default::default(),
+            due,
+            &[],
+            |v| {
+                for (header, team) in port.teams.iter_mut().zip(&v.teams) {
+                    let Some(header) = header else { continue };
+                    header.name = match team.name {
+                        bfe_battle_ui::battle2::Caption::Key(key) => {
+                            catalog.localized(key).unwrap_or(key).to_owned()
+                        }
+                        bfe_battle_ui::battle2::Caption::Literal(text) => text.to_owned(),
+                    };
+                    header.reinforcements = team.headline();
+                    header.logo = Some(team.icon.to_owned());
+                }
+                for character in &mut port.characters {
+                    if let Some(row) = v.scores.iter().find(|r| r.player as usize == character.slot) {
+                        character.name = row.name.to_owned();
+                        character.points = row.score;
+                    }
+                }
+            },
+        );
+        // Flags captured, hero points and medals, by roster place.
+        for character in &mut port.characters {
+            character.tally = state.tallies.iter().find(|(slot, _)| *slot == character.slot).map_or_else(
+                Default::default,
+                |(_, t)| bfe_battle_ui::scoreboard::BoardTally { flags: i32::from(t.flags), hero_points: t.hero_points, medals: t.medals },
+            );
+        }
+        for name in port.teams.iter().flatten().filter_map(|team| team.logo.as_deref()) {
+            self.board.admit_emblem(name, &self.screens.catalog);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -378,27 +400,34 @@ impl Live {
         &mut self,
         receiver: &crate::online::receiver::Receiver,
         hud: &crate::online::hud::Hud,
+        held_by_creature: bool,
         flag_anchors: &[[f32; 3]],
         camera: &crate::scene::View,
         projection: bfe_battle_ui::spawn::view::MapProjection,
         batch: &mut bfe_render::interface::Batch,
         size: [i32; 2],
         fraction: f32,
+        chat: &mut bfe_battle_ui::ChatController,
+        now_ms: f64,
     ) -> bool {
         let Some(state) = receiver.mission_view.as_deref() else {
             return false;
         };
         self.prepare_team_labels(state);
+        self.remember_names(receiver);
         let cockpit = receiver.space.as_ref().and_then(|history|
             self.flight.sample(history, receiver.clock.shown, Some(camera), &self.screens.catalog));
+        let stats_due = self.stats_due();
         let slot_icons = view::slot_icons(state, &self.screens.catalog, &self.art);
         let seat = hud.ground_seat(receiver).map(|g| (g.hull, g.seat));
         let seated = self.seated.observe(seat, state.tick);
+        self.screens.set_chat_entry(join_chat(chat, state.tick, now_ms));
         batch.begin();
         view::observed(
             state,
             receiver,
             hud,
+            held_by_creature,
             projection,
             self.mode,
             &self.map_name,
@@ -410,6 +439,8 @@ impl Live {
             Some(camera),
             flag_anchors,
             seated,
+            stats_due,
+            &chat.log.messages,
             |v| {
                 let fraction = cockpit.as_ref().filter(|_| v.vehicle.is_some()).map_or(fraction, |c| c.fraction);
                 // The control hints step once per battle tick, by what this tick's view asks of them.
@@ -425,61 +456,12 @@ impl Live {
                 let tooltip = self.tips.strip();
                 // A target the reticle has just left keeps its panel while that fades.
                 let fading = self.target_memory.observe(v.target.as_ref(), state.tick, fraction);
-                let shown = bfe_battle_ui::battle2::BattleView { target: fading.or(v.target), tooltip, ..*v };
+                let aim = self.demo.apply(v.aim, state.tick);
+                let shown = bfe_battle_ui::battle2::BattleView { target: fading.or(v.target), tooltip, aim, ..*v };
                 self.art
-                    .draw(&mut self.screens, batch, &shown, size.map(f64::from), fraction)
+                    .draw(&mut self.screens, batch, &shown, size.map(f64::from), fraction, Some(&mut self.sharp))
             },
         );
         true
-    }
-
-    pub(super) fn event(
-        &mut self,
-        receiver: &crate::online::receiver::Receiver,
-        hud: &crate::online::hud::Hud,
-        projection: bfe_battle_ui::spawn::view::MapProjection,
-        input: &mut BattleInput,
-        trigger: InputTrigger,
-        down: bool,
-        repeat: bool,
-        cursor: [f64; 2],
-        done: &mut bool,
-    ) -> bool {
-        let Some(state) = receiver.mission_view.as_deref() else {
-            return false;
-        };
-        self.prepare_team_labels(state);
-        let cockpit = receiver.space.as_ref().and_then(|history|
-            self.flight.sample(history, receiver.clock.shown, None, &self.screens.catalog));
-        let slot_icons = view::slot_icons(state, &self.screens.catalog, &self.art);
-        let handled = view::observed(
-            state,
-            receiver,
-            hud,
-            projection,
-            self.mode,
-            &self.map_name,
-            &self.map_image,
-            self.team_labels.as_ref().unwrap(),
-            &self.names,
-            slot_icons,
-            cockpit.as_ref(),
-            None,
-            &[],
-            self.seated.last(),
-            |v| {
-                let Some(response) =
-                    device_event(&mut self.screens, input, v, trigger, down, repeat, cursor)
-                else {
-                    return false;
-                };
-                match response {
-                    Response::Done => *done = true,
-                    Response::None => {}
-                }
-                true
-            },
-        );
-        handled
     }
 }

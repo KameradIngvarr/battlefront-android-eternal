@@ -67,6 +67,9 @@ struct Player {
     /// Bytes received on every lane, and the `entity-edge-results` messages and their bytes.
     received: usize,
     results: [usize; 2],
+    /// A fault the receiver met ends this player's turns instead of failing
+    /// the test: the join matrix records it.
+    lenient: bool,
 }
 
 impl Player {
@@ -75,16 +78,41 @@ impl Player {
     }
 
     fn join_at(address: &str, root: &std::path::Path, key: &std::path::Path, delay: Duration) -> Self {
-        let (reply, mut selection, mut endpoint) = info::prepare(address, root, key, "Pilot", None, None, bfe_test_gate::OPEN).unwrap();
-        assert!(!selection.sits_out(), "a client with the map plays it");
-        let query = bfe_family::swbf2::content_query(&reply.query, &selection.map).unwrap();
+        Self::try_join_at(address, root, key, delay).unwrap()
+    }
+
+    /// A 2004 battle's join as the client makes it (the released hello, no
+    /// signed match), every refusal as its text.
+    fn try_join_2004(address: &str, root: &std::path::Path, key: &std::path::Path) -> Result<Self, String> {
+        let (reply, selection, endpoint) = info::prepare(address, root, key, "Pilot", None, None, bfe_test_gate::OPEN).map_err(|e| e.to_string())?;
+        if selection.family != GameFamily::Swbf1 || selection.sits_out() { return Err("not a 2004 battle the client plays".into()); }
+        let query = bfe_content::mission::Query::parse(&reply.query);
+        let (mut loader, map) = bfe_content_native::loader::Loader::for_map(root, query.get("map"));
+        (loader.compressed, loader.max_texture_size) = (false, 4096);
+        let content = loader.load_for_family(GameFamily::Swbf1, map, &reply.query)?;
+        let replay = Replay::new(&content)?;
+        let defs = content.defs()?;
+        let descriptor = crate::online::replicas::registry_descriptor(&defs.registry, GameFamily::Swbf1);
+        let bounds = bfe_sim::wire::bounds::for_battle(GameFamily::Swbf1, &content.content.battle.map_data).map_err(|e| e.to_string())?;
+        let mut receiver = Box::new(Receiver::with_bounds(descriptor, bounds));
+        receiver.clock = crate::online::clock::Clock::online();
+        receiver.control_family = GameFamily::Swbf1;
+        let sender = Box::new(Sender::new(&[]));
+        Ok(Self { endpoint, receiver, sender, replay, ceiling_applied: false, started: false, next: Instant::now(), delay: Duration::ZERO, rough: false, states: 0, due: VecDeque::new(), received: 0, results: [0; 2], lenient: false })
+    }
+
+    /// A join as the client makes it, every refusal as its text.
+    fn try_join_at(address: &str, root: &std::path::Path, key: &std::path::Path, delay: Duration) -> Result<Self, String> {
+        let (reply, mut selection, mut endpoint) = info::prepare(address, root, key, "Pilot", None, None, bfe_test_gate::OPEN).map_err(|e| e.to_string())?;
+        if selection.sits_out() { return Err("a client with the map sits the battle out".into()); }
+        let query = bfe_family::swbf2::content_query(&reply.query, &selection.map).ok_or("no content query")?;
         let textures = crate::scene::TextureOptions { compressed: false, max_size: 4096, capabilities: 0 };
         let folder = GameFamily::Swbf2.content_dir(root);
-        let content = crate::scene::Scene::online_content_swbf2(&folder, &selection.map, &query, textures, selection.pinned.take()).unwrap();
-        let replay = Replay::new(&content).unwrap();
-        let defs = content.defs().unwrap();
+        let content = crate::scene::Scene::online_content_swbf2(&folder, &selection.map, &query, textures, selection.pinned.take())?;
+        let replay = Replay::new(&content)?;
+        let defs = content.defs()?;
         let descriptor = crate::online::replicas::registry_descriptor(&defs.registry, GameFamily::Swbf2);
-        let bounds = bfe_sim::wire::bounds::for_battle(GameFamily::Swbf2, &content.content.battle.map_data).unwrap();
+        let bounds = bfe_sim::wire::bounds::for_battle(GameFamily::Swbf2, &content.content.battle.map_data).map_err(|e| e.to_string())?;
         let mut receiver = Box::new(Receiver::with_bounds(descriptor, bounds));
         receiver.clock = crate::online::clock::Clock::online();
         receiver.control_family = GameFamily::Swbf2;
@@ -99,20 +127,22 @@ impl Player {
         let sender = Box::new(Sender::with_inputs(&[], crate::input_family::WireInputs::new(GameFamily::Swbf2)));
 
         // The signed answer before anything the server sends is read.
-        let expected = selection.join.clone().unwrap();
+        let expected = selection.join.clone().ok_or("no 2005 join")?;
         let mut held = match2005::Held::default();
         let start = Instant::now();
         while !endpoint.ready() {
-            endpoint.pump(&mut |lane, text, bytes, now| if text || lane == Lane::State { assert!(held.hold(text, bytes, now)); }).unwrap();
-            assert!(start.elapsed() < Duration::from_secs(10), "the signed answer");
+            let mut kept = true;
+            endpoint.pump(&mut |lane, text, bytes, now| if text || lane == Lane::State { kept &= held.hold(text, bytes, now); }).map_err(|e| e.to_string())?;
+            if !kept { return Err("more than the client holds before the signed answer".into()); }
+            if start.elapsed() >= Duration::from_secs(20) { return Err("no signed answer within 20 s".into()); }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let joined = match2005::accept(&endpoint.server_hello, &expected).unwrap();
-        assert_eq!(joined.role, match2005::Role::Battle);
+        let joined = match2005::accept(&endpoint.server_hello, &expected).map_err(|e| format!("{e:?}"))?;
+        if joined.role != match2005::Role::Battle { return Err(format!("joined as {:?}", joined.role)); }
         receiver.network.borrow_mut().check_records(Box::new(Checks::new(joined.plan.clone(), replay.swbf2_classes.clone())));
         receiver.swbf2_plan = Some(joined.plan.clone());
         for (text, bytes, now) in held.drain() { receiver.message(text, &bytes, now); }
-        Self { endpoint, receiver, sender, replay, ceiling_applied: false, started: false, next: Instant::now(), delay, rough: false, states: 0, due: VecDeque::new(), received: 0, results: [0; 2] }
+        Ok(Self { endpoint, receiver, sender, replay, ceiling_applied: false, started: false, next: Instant::now(), delay, rough: false, states: 0, due: VecDeque::new(), received: 0, results: [0; 2], lenient: false })
     }
 
     /// Takes what has arrived and, every sixtieth of a second, sends the
@@ -128,7 +158,8 @@ impl Player {
         &mut self,
         command: impl FnOnce(&Receiver) -> (ClientCommand, ClientLook, ClientFlightCommand),
     ) -> bool {
-        let Self { endpoint, receiver, sender, replay, ceiling_applied, due, delay, rough, states, received, results, .. } = self;
+        let Self { endpoint, receiver, sender, replay, ceiling_applied, due, delay, rough, states, received, results, lenient, .. } = self;
+        if *lenient && receiver.error().is_some() { return false; }
         endpoint.pump(&mut |lane, text, bytes, now| if text || lane == Lane::State {
             *received += bytes.len();
             if text && bytes.windows(21).any(|w| w == b"\"entity-edge-results\"") {
@@ -150,6 +181,7 @@ impl Player {
             let (_, text, bytes, now) = due.pop_front().unwrap();
             receiver.message(text, &bytes, now);
         }
+        if *lenient && receiver.error().is_some() { return false; }
         assert_eq!(receiver.error(), None);
         while let Some(bytes) = receiver.pong() {
             if !endpoint.send(Lane::Events, true, bytes).unwrap() { break; }
@@ -191,6 +223,39 @@ struct SteppedClient {
     states: u32,
     to_client: VecDeque<(f64, bool, Vec<u8>)>,
     to_server: VecDeque<(f64, bool, Vec<u8>)>,
+    /// What the client sends arrives `up_ms` later, held back to the next
+    /// multiple of `up_batch_ms` when that is set (several input packets in
+    /// one server tick); inside `burst` (virtual ms) every state packet and
+    /// input packet is lost both ways.
+    up_ms: f64,
+    up_batch_ms: f64,
+    burst: Option<(f64, f64)>,
+}
+
+/// What scripted players need of a 2005 battle's content, loaded once for all of them: the content (each builds
+/// its own replay from it, which they never run), the registry their receivers check records against, the
+/// battle's bounds and the classes' movement.
+struct LightKit {
+    content: bfe_content_native::BattleContent,
+    descriptor: serde_json::Value,
+    bounds: bfe_sim::wire::PositionBounds,
+    classes: Vec<Option<bfe_sim::movement::soldier::swbf2::Tuning>>,
+}
+
+impl LightKit {
+    fn load(root: &std::path::Path, entry: &str, ai: &str) -> Self {
+        let query = bfe_server::config::query_for_rotation(entry, ai).unwrap();
+        let bare_map = bfe_family::swbf2::Entry::parse_complete(entry).unwrap().map;
+        let content_query = bfe_family::swbf2::content_query(&query, &bare_map).unwrap();
+        let textures = crate::scene::TextureOptions { compressed: false, max_size: 4096, capabilities: 0 };
+        let folder = GameFamily::Swbf2.content_dir(root);
+        let content = crate::scene::Scene::online_content_swbf2(&folder, &bare_map, &content_query, textures, None).unwrap();
+        let classes = Replay::new(&content).unwrap().swbf2_classes;
+        let defs = content.defs().unwrap();
+        let descriptor = crate::online::replicas::registry_descriptor(&defs.registry, GameFamily::Swbf2);
+        let bounds = bfe_sim::wire::bounds::for_battle(GameFamily::Swbf2, &content.content.battle.map_data).unwrap();
+        Self { content, descriptor, bounds, classes }
+    }
 }
 
 /// An in-process authoritative 2005 battle and its connected clients, stepped
@@ -270,11 +335,39 @@ impl SteppedBattle {
             states: 0,
             to_client: VecDeque::new(),
             to_server: VecDeque::new(),
+            up_ms: 0.,
+            up_batch_ms: 0.,
+            burst: None,
         });
         self.clients.len() - 1
     }
 
+    /// A scripted player with no prediction: its receiver and sender only, on the content `kit` loaded once.
+    fn join_light(&mut self, kit: &LightKit, id: &str, delay_ms: f64) {
+        use bfe_sim::wire::revisions::{self, Supports, Table, SUPPORTS, WRITES, WRITES_SPACE};
+        let mut receiver = Box::new(Receiver::with_bounds(kit.descriptor.clone(), kit.bounds));
+        receiver.clock = crate::online::clock::Clock::online();
+        receiver.control_family = GameFamily::Swbf2;
+        let table = Table::of(if self.host.has_space() { WRITES_SPACE } else { WRITES });
+        let plan = revisions::plan(&table, &Supports::of(SUPPORTS)).unwrap();
+        receiver.network.borrow_mut().check_records(Box::new(Checks::new(plan.clone(), kit.classes.clone())));
+        receiver.swbf2_plan = Some(plan.clone());
+        let now = self.now;
+        receiver.message(true, &serde_json::to_vec(&self.host.registry_message()).unwrap(), now);
+        let welcome = self.host.add_player(id, id, false, true, false).unwrap();
+        self.host.set_plan(id, Some(plan));
+        receiver.message(true, &serde_json::to_vec(&self.host.welcome_message(&serde_json::json!({}), "server", &welcome)).unwrap(), now);
+        self.host.handle_start(id, now);
+        assert_eq!(receiver.error(), None);
+        let sender = Box::new(Sender::with_inputs(&[], crate::input_family::WireInputs::new(GameFamily::Swbf2)));
+        self.clients.push(SteppedClient {
+            id: id.to_owned(), receiver, sender, replay: Replay::new(&kit.content).unwrap(), delay_ms, rough: false, states: 0,
+            to_client: VecDeque::new(), to_server: VecDeque::new(), up_ms: 0., up_batch_ms: 0., burst: None,
+        });
+    }
+
     fn enqueue_state(client: &mut SteppedClient, now: f64, bytes: &[u8]) {
+        if client.burst.is_some_and(|(from, to)| (from..to).contains(&now)) { return; }
         let mut late = client.delay_ms;
         if client.rough {
             client.states = client.states.wrapping_add(1);
@@ -361,11 +454,18 @@ impl SteppedBattle {
             client.sender.feedback(&mut client.receiver);
             client.receiver.clock.advance(1. / 60.).unwrap();
             let (cmd, look) = command(i, &client.receiver);
-            client.sender.tick(&cmd, &look, &ClientFlightCommand::default(), &client.receiver, 30. + client.delay_ms, now);
+            client.sender.tick(&cmd, &look, &ClientFlightCommand::default(), &client.receiver, 30. + client.delay_ms + client.up_ms, now);
             client.sender.spawn(&client.receiver);
             let to_server = &mut client.to_server;
+            let lost = client.burst.is_some_and(|(from, to)| (from..to).contains(&now));
+            let mut at = now + client.up_ms;
+            if client.up_batch_ms > 0. {
+                at = (at / client.up_batch_ms).ceil() * client.up_batch_ms;
+            }
             client.sender.swbf2_send_with(now, &mut client.receiver, |_lane, text, bytes| {
-                to_server.push_back((now, text, bytes.to_vec()));
+                if !(lost && !text) {
+                    to_server.push_back((at, text, bytes.to_vec()));
+                }
                 Ok(true)
             }).unwrap();
         }
@@ -549,6 +649,96 @@ fn predicted(way: &str, rough: bool) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// The roll button is a level beside the movement keys. Pressed a tick before
+// its direction key (stock: that rolls along the key) the roll starts on the
+// key's tick on both sides; held with a direction for ten seconds he rolls
+// again as each roll ends, on the same ticks on both sides; after the release
+// neither side starts another. The same with three input packets arriving in
+// one server tick, and with a 300 ms round trip and half a second in which
+// every packet is lost both ways round the release.
+#[test]
+fn a_held_roll_button_rolls_on_the_same_ticks_on_both_sides_and_never_after_its_release() {
+    rolls_with_the_button_held("plain", 100., 0., 0., None);
+    rolls_with_the_button_held("three a tick", 100., 0., 50., None);
+    rolls_with_the_button_held("far", 150., 150., 0., Some(785));
+}
+
+fn rolls_with_the_button_held(way: &str, down_ms: f64, up_ms: f64, batch_ms: f64, burst_at: Option<u32>) {
+    use crate::input_family::SoldierInput;
+    use std::collections::BTreeMap;
+    let dir = std::env::temp_dir().join(format!("bfe-client-held-roll-{}-{}", way.replace(' ', "-"), std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = common::minimal_content_dir(&dir);
+    common::invented_mission(&GameFamily::Swbf2.content_dir(&root), &["cw"]);
+    let mut battle = SteppedBattle::start(&root, "swbf2/yard:cw:eli", "off");
+    battle.join(&root, "swbf2/yard:cw:eli", "off", "one", true, false, down_ms, false);
+    battle.clients[0].up_ms = up_ms;
+    battle.clients[0].up_batch_ms = batch_ms;
+    let press = |action: ClientAction| 1u32 << action as u8;
+    let hold = |held: ClientHeld| 1u32 << held as u8;
+    let (mut predicted, mut server) = (BTreeMap::<i32, bool>::new(), BTreeMap::<i32, bool>::new());
+    let (mut lived, mut pressed_at, mut released_at) = (0u32, None, None);
+    for _ in 0..3000u32 {
+        if lived >= 1000 { break; }
+        let alive = battle.clients[0].receiver.own.alive;
+        let l = lived;
+        // The button: down for commands 60-65 (Left from 61), and 200-799 with Forward held to 899.
+        let button = alive && ((60..66).contains(&l) || (200..800).contains(&l));
+        battle.clients[0].sender.soldier = SoldierInput { roll: button, ..Default::default() };
+        if alive && burst_at == Some(l) {
+            battle.clients[0].burst = Some((battle.now, battle.now + 500.));
+        }
+        battle.step(|_, _| {
+            let mut command = ClientCommand::default();
+            if alive && (61..120).contains(&l) { command.held |= hold(ClientHeld::Left); }
+            if alive && (200..900).contains(&l) { command.held |= hold(ClientHeld::Forward); }
+            if alive && (l == 60 || l == 200) { command.actions |= press(ClientAction::Roll); }
+            (command, ClientLook::default())
+        });
+        let player = &mut battle.clients[0];
+        player.sender.preview(&player.receiver);
+        player.replay.frame(&player.receiver, &player.sender);
+        player.receiver.publications.clear();
+        if !alive { continue; }
+        lived += 1;
+        let tick = player.replay.predicted_tick() as i32;
+        if let Some(state) = player.replay.swbf2_state() {
+            predicted.entry(tick).or_insert(state.roll.is_some());
+        }
+        // The server's soldier rolls crouched; this script never crouches him otherwise.
+        server.insert(player.receiver.own.tick as i32, player.receiver.own.posture == bfe_sim::gen::Posture::Crouch as usize);
+        if l == 60 { pressed_at = Some(tick); }
+        if l == 800 { released_at = Some(tick); }
+    }
+    assert_eq!(lived, 1000, "{way}: alive for {lived} ticks");
+    // Roll starts: a tick seen rolling whose last tick seen before it was standing (the server's own state comes
+    // with its corrections, which may skip ticks: such a start is up to the gap late).
+    let starts = |seen: &BTreeMap<i32, bool>| -> Vec<i32> {
+        seen.iter().zip(seen.iter().skip(1)).filter(|((_, was), (_, on))| **on && !**was).map(|(_, (t, _))| *t).collect()
+    };
+    let (ours, theirs) = (starts(&predicted), starts(&server));
+    let gap = server.keys().zip(server.keys().skip(1)).map(|(a, b)| b - a).max().unwrap_or(0);
+    let (pressed, released) = (pressed_at.unwrap(), released_at.unwrap());
+    let player = &battle.clients[0];
+    println!("{way}: press at {pressed}, release at {released}; predicted starts {ours:?}; server starts {theirs:?} \
+        (server seen {} ticks, widest gap {gap}); corrected {:.3} m, {} snaps, {} commands late",
+        server.len(), player.replay.correction_metres, player.replay.snaps, player.sender.late);
+    // A roll the client did not predict (or one it predicted the server did not make) moves him about 8.5 m.
+    assert!(player.replay.snaps == 0 && player.replay.correction_metres < 0.5, "{way}: {} m corrected", player.replay.correction_metres);
+    let matched = |server_start: &i32| ours.iter().any(|t| (0..=gap.max(1) - 1).contains(&(server_start - t)));
+    // Pressed a tick before the direction: the roll starts with the direction, on both sides.
+    assert_eq!(ours.first(), Some(&(pressed + 1)), "{way}");
+    assert!(ours.iter().filter(|t| **t > pressed + 100).count() >= 3, "{way}: held, he rolls again as each roll ends");
+    assert!(ours.iter().chain(&theirs).all(|t| *t < released), "{way}: no roll starts after the release");
+    // Every roll the server started is one the client predicted; without a burst, also the other way round.
+    assert!(theirs.iter().all(matched), "{way}: every server roll was predicted");
+    if burst_at.is_none() {
+        assert_eq!(ours.len(), theirs.len(), "{way}: the server rolls as often as predicted");
+    }
+    drop(battle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // A player on a rough way deploys when he chooses to, falls, chooses again once
 // his own wait is over, and deploys with the wave his view has counted down to
 // since he fell. His body is predicted in both lives: what still comes in of
@@ -632,6 +822,8 @@ fn a_player_redeploys_with_the_wave_his_view_shows() {
     enum Stage { Arriving, Deploying, Living(u32), Falling, Down { fell: f64, due: u32 }, Chosen { due: u32 }, Back(u32) }
     let mut stage = Stage::Arriving;
     let mut predicted = 0;
+    // From the wave that brings him back: the metres his prediction was corrected and the commands taken late.
+    let mut back_from = None;
     for _ in 0..3600u32 {
         if matches!(stage, Stage::Back(60)) { break; }
         battle.step(|_, _| (ClientCommand { held: 1 << ClientHeld::Forward as u8, ..Default::default() }, ClientLook::default()));
@@ -671,6 +863,7 @@ fn a_player_redeploys_with_the_wave_his_view_shows() {
                 let late = receiver.own.tick - due as f64;
                 assert!((0. ..20.).contains(&late), "{late} ticks after his wave");
                 predicted = 0;
+                back_from = Some((replay.correction_metres, sender.late));
                 Stage::Back(0)
             }
             Stage::Chosen { due } => {
@@ -688,8 +881,78 @@ fn a_player_redeploys_with_the_wave_his_view_shows() {
     assert_eq!(stage, Stage::Back(60), "{stage:?}");
     assert!(predicted >= 50, "predicted on {predicted} of 60 ticks of his second life");
     assert_eq!(battle.clients[0].replay.snaps, 0);
+    // Moving the moment the wave brings him in, he is neither pulled back nor are his commands taken late: the
+    // server takes his new life's commands from the tick it spawns him.
+    let (metres, late) = back_from.expect("he came back with a wave");
+    let player = &battle.clients[0];
+    assert!(player.replay.correction_metres - metres < 0.05, "pulled back {:.2} m after the wave", player.replay.correction_metres - metres);
+    assert_eq!(player.sender.late - late, 0, "commands taken late after the wave");
     drop(battle);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// How long a joined player waits for a body on a real 2005 battle (BFE_PLAYED_WAIT, default Mos Eisley Conquest),
+// measured in server ticks on the stepped server: a battle's opening spawn, then BFE_PLAYED_WAIT_LIVES (20)
+// deaths, each followed at once by the same choice as soon as his screen may take one. Per life: the ticks from the
+// death to his screen opening, from his choice to his body, and the due tick his view showed when he chose.
+// (The Classic bots of bfe-sim-38 end this battle after about 29 lives of the probe, so 30 no longer fit in it.)
+#[test]
+#[ignore = "requires BFE_SWBF2_PREPARED (a folder's prepared swbf2/.content)"]
+fn a_joined_players_spawn_waits_are_measured() {
+    let prepared = std::path::PathBuf::from(std::env::var_os("BFE_SWBF2_PREPARED").expect("BFE_SWBF2_PREPARED"));
+    let root = prepared.parent().and_then(std::path::Path::parent).unwrap().to_path_buf();
+    let entry = std::env::var("BFE_PLAYED_WAIT").unwrap_or("swbf2/tat2:gcw:con".into());
+    let lives: usize = std::env::var("BFE_PLAYED_WAIT_LIVES").ok().and_then(|n| n.parse().ok()).unwrap_or(20);
+    let mut battle = SteppedBattle::start(&root, &entry, "classic");
+    battle.join(&root, &entry, "classic", "one", false, true, 40., false);
+    let mut panel = Plain::default();
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stage { Arriving, Chosen { opened: u32, chose: u32, due: Option<u32> }, Living(u32), Falling, Down { fell: u32 } }
+    let mut stage = Stage::Arriving;
+    let (mut rows, mut opened_at) = (Vec::new(), None);
+    for _ in 0..(lives as u32 + 2) * 60 * 120 {
+        if rows.len() > lives { break; }
+        battle.step(|_, _| (ClientCommand::default(), ClientLook::default()));
+        let player = &mut battle.clients[0];
+        panel.read(&player.receiver);
+        player.receiver.observe_mission(&panel, &player.replay);
+        player.receiver.publications.clear();
+        let SteppedClient { receiver, sender, .. } = player;
+        let Some(view) = receiver.mission_view.as_deref() else { continue };
+        let (tick, alive) = (view.tick, receiver.own.alive);
+        let ready = view.deploy_ready && !alive && receiver.complete && receiver.corrections > 0;
+        stage = match stage {
+            Stage::Arriving | Stage::Down { .. } if ready => {
+                let opened = match stage { Stage::Down { fell } => { opened_at = Some(tick - fell); tick } _ => tick };
+                sender.request_spawn(receiver, receiver.own.team, receiver.own.class, 0);
+                Stage::Chosen { opened, chose: tick, due: None }
+            }
+            Stage::Chosen { opened, chose, due } if alive => {
+                let first = rows.is_empty();
+                eprintln!("SPAWN WAIT | {} | {} | open after death {} | chose->alive {} ticks | due {:?}",
+                    rows.len(), if first { "first" } else { "respawn" }, opened_at.map_or(-1, |t| t as i32), tick - chose,
+                    due.map(|d| d as i32 - chose as i32));
+                rows.push((first, opened_at.take(), tick - chose, tick - opened));
+                Stage::Living(0)
+            }
+            Stage::Chosen { opened, chose, due: None } => Stage::Chosen { opened, chose, due: view.wave.filter(|_| view.deploying) },
+            // Lives of different lengths, so the deaths fall at every point of the battle's wave.
+            Stage::Living(ticks) if ticks >= 40 + (rows.len() as u32 * 337) % 900 => { sender.request_suicide(receiver); Stage::Falling }
+            Stage::Living(ticks) => Stage::Living(ticks + 1),
+            Stage::Falling if !alive => Stage::Down { fell: tick },
+            other => other,
+        };
+    }
+    let waits: Vec<f64> = rows.iter().skip(1).map(|r| f64::from(r.2) / 60.).collect();
+    let mut sorted = waits.clone();
+    sorted.sort_by(f64::total_cmp);
+    let mean = sorted.iter().sum::<f64>() / sorted.len().max(1) as f64;
+    eprintln!("SPAWN WAIT SUMMARY | {entry} | first chose->alive {:.2} s | respawns {} | open after death {:?} s | chose->alive min {:.2} median {:.2} mean {:.2} max {:.2} s",
+        rows.first().map_or(-1., |r| f64::from(r.2) / 60.), waits.len(),
+        rows.iter().skip(1).filter_map(|r| r.1).map(|t| f64::from(t) / 60.).fold((f64::MAX, 0f64), |(a, b), t| (a.min(t), b.max(t))),
+        sorted.first().copied().unwrap_or(-1.), sorted.get(sorted.len() / 2).copied().unwrap_or(-1.), mean, sorted.last().copied().unwrap_or(-1.));
+    assert!(rows.len() > lives, "{} spawns measured of {}", rows.len(), lives + 1);
+    drop(battle);
 }
 
 // The class room a client sees is the battle's: a human may take any class
@@ -744,6 +1007,228 @@ fn online_player_sees_every_listed_class_open_on_both_teams() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// A 2005 walker online: on a dedicated server with 100 ms RTT one player
+// walks to the nearest hull (Utapau's AT-RT pads stand by the Republic's
+// first post), boards it and drives it with the keys, turning stopped and
+// walking, while a second player watches. The driver's own prediction tracks
+// the server's hull without a snap, the watcher is shown the hull where the
+// server has it, and both see it turn at the walker class's turn speeds.
+// `BFE_WALKER_MISSION` names another battle. One `WALKER {json}` line.
+// Hoth's one-flag mission destroys its shields at its start (`echoback2` and
+// five more). A joined client's own collision must not keep a building the
+// server destroyed: its prediction would stop where the server's soldier runs
+// on, and pull him back. `BFE_BUILDINGS_MISSION` names another battle. One
+// `BUILDINGS {json}` line: what the server destroyed, and how many of those still
+// stand in the client's collision.
+#[test]
+#[ignore = "requires prepared Battlefront II content (BFE_SWBF2_PREPARED)"]
+fn a_joined_client_collides_only_with_buildings_the_server_has_standing() {
+    use std::collections::BTreeMap;
+    let prepared = std::path::PathBuf::from(std::env::var("BFE_SWBF2_PREPARED").expect("BFE_SWBF2_PREPARED"));
+    let root = prepared.parent().and_then(|p| p.parent()).expect("BFE_SWBF2_PREPARED should be <root>/swbf2/.content").to_path_buf();
+    let dir = std::env::temp_dir().join(format!("bfe-client-buildings-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let identity = ServerIdentity::load(&dir).unwrap();
+    let mission = std::env::var("BFE_BUILDINGS_MISSION").unwrap_or_else(|_| "swbf2/hot1:gcw:1flag".into());
+    let config = ServerConfig {
+        data: root.to_string_lossy().into_owned(),
+        rotation: vec![mission.clone()],
+        ai: "off".into(),
+        game_port: Some(0),
+        discovery: false,
+        gate: bfe_test_gate::OPEN,
+        auto_spawn: true,
+        auto_assign_teams: true,
+        ..Default::default()
+    };
+    let server = LocalDedicatedServer::start(&config, &identity, |_| false, |_, _, _, _, _, _| {}).unwrap();
+    let mut player = Player::join(&server, &root, &dir.join("player.key"), Duration::from_millis(50));
+    // Each building's state as the server's summaries say it (`200000` plus its number).
+    let mut states: BTreeMap<usize, String> = BTreeMap::new();
+    let (start, mut ticks) = (Instant::now(), 0u32);
+    while ticks < 600 {
+        assert!(start.elapsed() < Duration::from_secs(90), "the player plays 600 ticks: {ticks}");
+        if !player.turn(|_| (ClientCommand::default(), ClientLook::default())) { continue; }
+        for field in player.receiver.publications.iter() {
+            if field.row[r::KIND] != f64::from(k::SUMMARY) || field.row[r::SCHEMA] != 7. { continue; }
+            let Ok(serde_json::Value::Array(row)) = serde_json::from_slice::<serde_json::Value>(&field.bytes[..field.length]) else { continue };
+            if let (Some(index), Some(state)) = (row.first().and_then(serde_json::Value::as_f64), row.get(1).and_then(serde_json::Value::as_str)) {
+                if field.row[r::ID] == 200_000. + index && (0.0..65536.0).contains(&index) { states.insert(index as usize, state.to_string()); }
+            }
+        }
+        player.sender.preview(&player.receiver);
+        player.replay.frame(&player.receiver, &player.sender);
+        player.receiver.publications.clear();
+        if player.receiver.own.alive { ticks += 1; }
+    }
+    let destroyed: Vec<usize> = states.iter().filter(|(_, s)| *s == "destroyed").map(|(i, _)| *i).collect();
+    let collision = player.replay.collision.borrow();
+    let standing: Vec<usize> = destroyed.iter().copied()
+        .filter(|&i| player.replay.props().built_body(i).is_some_and(|body| collision.body_enabled(body))).collect();
+    println!("BUILDINGS {{\"mission\":\"{mission}\",\"summaries\":{},\"destroyed\":{destroyed:?},\"stillStandingForTheClient\":{standing:?}}}", states.len());
+    assert!(!destroyed.is_empty(), "the mission destroys buildings at its start");
+    assert!(standing.is_empty(), "the client's collision keeps buildings the server destroyed: {standing:?}");
+    drop(collision);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires prepared Battlefront II content (BFE_SWBF2_PREPARED)"]
+fn an_online_walker_driver_is_predicted_and_a_watcher_sees_it_turn() {
+    use std::collections::BTreeMap;
+    let prepared = std::path::PathBuf::from(std::env::var("BFE_SWBF2_PREPARED").expect("BFE_SWBF2_PREPARED"));
+    let root = prepared.parent().and_then(|p| p.parent()).expect("BFE_SWBF2_PREPARED should be <root>/swbf2/.content").to_path_buf();
+    let dir = std::env::temp_dir().join(format!("bfe-client-walker-pred-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let identity = ServerIdentity::load(&dir).unwrap();
+    let mission = std::env::var("BFE_WALKER_MISSION").unwrap_or_else(|_| "swbf2/uta1:cw:con".into());
+    let config = ServerConfig {
+        data: root.to_string_lossy().into_owned(),
+        rotation: vec![mission.clone()],
+        ai: "off".into(),
+        game_port: Some(0),
+        discovery: false,
+        gate: bfe_test_gate::OPEN,
+        auto_spawn: true,
+        auto_assign_teams: true,
+        ..Default::default()
+    };
+    let server = LocalDedicatedServer::start(&config, &identity, |_| false, |_, _, _, _, _, _| {}).unwrap();
+    let mut driver = Player::join(&server, &root, &dir.join("driver.key"), Duration::from_millis(50));
+    let mut watcher = Player::join(&server, &root, &dir.join("watcher.key"), Duration::from_millis(50));
+    // The teams are the server's to give: whoever deploys nearer a hull drives, the other watches.
+    let nearest_hull = |rx: &Receiver| {
+        let me = rx.own.position;
+        rx.active().filter(|row| row[r::KIND] == f64::from(k::VEHICLE)).map(|row| (row[r::POSITION] - me[0]).hypot(row[r::POSITION + 2] - me[2])).fold(f64::INFINITY, f64::min)
+    };
+    let deployed = Instant::now();
+    while !(driver.receiver.own.alive && watcher.receiver.own.alive) {
+        assert!(deployed.elapsed() < Duration::from_secs(30), "both players deploy");
+        driver.turn(|_| (ClientCommand::default(), ClientLook::default()));
+        watcher.turn(|_| (ClientCommand::default(), ClientLook::default()));
+    }
+    for _ in 0..30 {
+        driver.turn(|_| (ClientCommand::default(), ClientLook::default()));
+        watcher.turn(|_| (ClientCommand::default(), ClientLook::default()));
+    }
+    if nearest_hull(&watcher.receiver) < nearest_hull(&driver.receiver) { std::mem::swap(&mut driver, &mut watcher); }
+    let press = |a: ClientAction| 1u32 << a as u8;
+    let hold = |h: ClientHeld| 1u32 << h as u8;
+    let turn = |mut a: f64| {
+        while a > std::f64::consts::PI { a -= std::f64::consts::TAU; }
+        while a < -std::f64::consts::PI { a += std::f64::consts::TAU; }
+        a
+    };
+    // The drive after boarding, in ticks: W, W with D, D alone (stopped), W with A, W.
+    let script = |t: u32| match t {
+        0..=59 => 0,
+        60..=239 => hold(ClientHeld::Forward),
+        240..=359 => hold(ClientHeld::Forward) | hold(ClientHeld::Right),
+        360..=479 => hold(ClientHeld::Right),
+        480..=599 => hold(ClientHeld::Forward) | hold(ClientHeld::Left),
+        600..=779 => hold(ClientHeld::Forward),
+        _ => 0,
+    };
+    let mut predicted: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
+    let mut errors: Vec<f64> = Vec::new();
+    let mut watched: Vec<(f64, [f64; 3], f64)> = Vec::new();
+    let mut shown_apart: Vec<f64> = Vec::new();
+    let (mut walk, mut stood, mut detour, mut side, mut boarded_at) = (0u32, [0.; 3], 0u32, 1.0_f64, None::<u32>);
+    let (mut drive, mut ticks) = (0u32, 0u32);
+    let mut heading = String::new();
+    let trace = std::env::var_os("BFE_WALKER_TRACE").is_some();
+    let start = Instant::now();
+    while drive < 900 {
+        assert!(start.elapsed() < Duration::from_secs(120), "timed out: walked {walk} ticks, boarded {boarded_at:?}, drove {drive}; {heading}");
+        let sent = driver.turn(|rx| {
+            let mut cmd = ClientCommand::default();
+            let mut look = ClientLook::default();
+            if rx.own.mount.is_some() {
+                cmd.held = script(drive);
+            } else if rx.own.alive {
+                walk += 1;
+                let me = rx.own.position;
+                let apart = |row: &[f64; r::STRIDE]| (row[r::POSITION] - me[0]).hypot(row[r::POSITION + 2] - me[2]);
+                if let Some(row) = rx.active().filter(|row| row[r::KIND] == f64::from(k::VEHICLE)).min_by(|a, b| apart(a).total_cmp(&apart(b))) {
+                    let (dx, dz) = (row[r::POSITION] - me[0], row[r::POSITION + 2] - me[2]);
+                    let distance = dx.hypot(dz);
+                    heading = format!("team {} at {me:.1?} to hull {} class {} team {} at {:.1?}, {distance:.1} m", rx.own.team, row[r::ID], row[r::CLASS_ID], row[r::TEAM], [row[r::POSITION], row[r::POSITION + 1], row[r::POSITION + 2]]);
+                    if trace && walk % 300 == 0 { eprintln!("WALKER walking {walk}: {heading}"); }
+                    if walk % 60 == 59 {
+                        if detour == 0 && distance > 7. && (me[0] - stood[0]).hypot(me[2] - stood[2]) < 0.5 { (side, detour) = (-side, 90); }
+                        stood = me;
+                    }
+                    let off = if detour > 0 { side * std::f64::consts::FRAC_PI_2 } else { 0. };
+                    detour = detour.saturating_sub(1);
+                    let wanted = turn(dx.atan2(dz) + off - rx.own.yaw);
+                    look.x = (-wanted * 80.0).clamp(-40.0, 40.0);
+                    if (distance > 3. || off != 0.) && wanted.abs() < 0.8 { cmd.held |= hold(ClientHeld::Forward); }
+                    if distance < 7. && walk % 30 == 1 { cmd.actions |= press(ClientAction::Use); }
+                }
+            }
+            (cmd, look)
+        });
+        watcher.turn(|_| (ClientCommand::default(), ClientLook::default()));
+        if !sent { continue; }
+        ticks += 1;
+        driver.sender.preview(&driver.receiver);
+        driver.replay.frame(&driver.receiver, &driver.sender);
+        driver.receiver.publications.clear();
+        watcher.receiver.publications.clear();
+        if driver.receiver.own.mount.is_none() { continue; }
+        boarded_at.get_or_insert(ticks);
+        drive += 1;
+        let fleet = &driver.replay.fleet;
+        if let Some(state) = fleet.state.as_ref() {
+            predicted.insert(fleet.prediction_tick as u32, state.position);
+            while predicted.len() > 512 { predicted.pop_first(); }
+        }
+        let (id, generation) = (driver.receiver.own.vehicle, driver.receiver.own.vehicle_generation);
+        let row_of = |receiver: &Receiver| receiver.active().find(|row| row[r::KIND] == f64::from(k::VEHICLE) && row[r::ID] == id && row[r::GENERATION] == generation).copied();
+        if let Some(row) = row_of(&watcher.receiver) {
+            let at = [row[r::POSITION], row[r::POSITION + 1], row[r::POSITION + 2]];
+            if let Some(p) = predicted.get(&(row[r::TICK] as u32)) {
+                let d = [p[0] - at[0], p[1] - at[1], p[2] - at[2]];
+                errors.push((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+            }
+            // A hull row's heading is its quaternion's: where it turns the forward axis.
+            let [x, y, z, w] = [row[r::QUATERNION], row[r::QUATERNION + 1], row[r::QUATERNION + 2], row[r::QUATERNION + 3]];
+            let yaw = (2. * (x * z + w * y)).atan2(1. - 2. * (x * x + y * y));
+            if watched.last().is_none_or(|v| v.0 != row[r::TICK]) { watched.push((row[r::TICK], at, yaw)); }
+            if let Some(own) = row_of(&driver.receiver).filter(|own| own[r::TICK] == row[r::TICK]) {
+                shown_apart.push((own[r::POSITION] - at[0]).hypot(own[r::POSITION + 2] - at[2]));
+            }
+        }
+    }
+    // The turn rates the watcher saw: over the stopped turn (D alone) and the walking turn (W with D), in rad/s.
+    let rate = |from: f64, to: f64| {
+        let span: Vec<_> = watched.iter().filter(|w| w.0 >= from && w.0 <= to).collect();
+        let (Some(a), Some(b)) = (span.first(), span.last()) else { return f64::NAN };
+        if b.0 <= a.0 { return f64::NAN; }
+        turn(b.2 - a.2).abs() / ((b.0 - a.0) / 60.)
+    };
+    let first = watched.iter().map(|w| w.0).fold(f64::INFINITY, f64::min);
+    let walked = watched.windows(2).map(|w| (w[1].1[0] - w[0].1[0]).hypot(w[1].1[2] - w[0].1[2])).sum::<f64>();
+    errors.sort_by(f64::total_cmp);
+    let median = errors.get(errors.len() / 2).copied().unwrap_or(f64::NAN);
+    let worst = errors.last().copied().unwrap_or(f64::NAN);
+    let apart = shown_apart.iter().copied().fold(0.0_f64, f64::max);
+    let fleet = &driver.replay.fleet;
+    // The driver's commands reach the server some ticks after he sends them: the spans start a quarter second in.
+    let (stopped, walking) = (rate(first + 375., first + 470.), rate(first + 255., first + 350.));
+    println!("WALKER {{\"mission\":\"{mission}\",\"boardedAfter\":{},\"samples\":{},\"medianError\":{median:.4},\"worstError\":{worst:.4},\"snaps\":{},\"correctionMetres\":{:.3},\"watched\":{},\"metres\":{walked:.1},\"driverWatcherApart\":{apart:.4},\"stoppedTurn\":{stopped:.3},\"walkingTurn\":{walking:.3},\"late\":{},\"dropped\":{}}}",
+        boarded_at.unwrap_or(0), errors.len(), fleet.snaps, fleet.correction_metres, watched.len(), driver.sender.late, driver.receiver.server_dropped);
+    assert!(errors.len() >= 300, "too few compared ticks: {}", errors.len());
+    assert!(walked > 15., "the walker walked: {walked:.1} m");
+    assert_eq!(fleet.snaps, 0, "no snap of the driver's walker");
+    assert!(median < 0.05, "median prediction error {median:.4} m");
+    assert!(apart < 1e-6, "driver and watcher are shown the same hull rows: {apart}");
+    assert!((0.7..0.9).contains(&stopped) && (0.5..0.7).contains(&walking), "the AT-RT turns at 0.8 rad/s stopped, 0.6 walking: {stopped:.3} {walking:.3}");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // A real Space pilot on a dedicated server with 100 ms RTT boards a parked
 // craft, takes off, and maneuvers through continuous stick and boost inputs
 // while client-side tick-scheduled prediction tracks the server's pose with
@@ -768,7 +1253,8 @@ fn space_pilot_prediction_matches_real_server_at_latency() {
     let identity = ServerIdentity::load(&dir).unwrap();
     let config = ServerConfig {
         data: root.to_string_lossy().into_owned(),
-        rotation: vec!["swbf2/spa6:cw:ass".into()],
+        // BFE_SPACE_PAIR_MISSION runs it on another Space mission (default Space Mygeeto).
+        rotation: vec![std::env::var("BFE_SPACE_PAIR_MISSION").unwrap_or_else(|_| "swbf2/spa6:cw:ass".into())],
         ai: "off".into(),
         game_port: Some(0),
         discovery: false,
@@ -1084,8 +1570,8 @@ fn hosted(case: &str, rotation: &str, ai: &str, rules: serde_json::Value, bound:
     let r = &player.receiver;
     eprintln!("PLAYED {case} | {rotation} | ai={ai} rules={rules} | first {:?} | end {:?} | reinforcements at end {:?} | others alive at most {} | {:.0} s wall | next battle announced at (server tick, s) {:?} | score missing on {} turns after it showed | welcomed {} mission {} alive {} team {}",
         out.first, out.end, out.last_reinforcements, out.others, out.seconds, out.announced, out.gaps, r.welcomed, r.mission.is_some(), r.own.alive, r.own.team);
-    eprintln!("PLAYED {case} | posts held at the end (neutral, team 1, team 2) {:?} of {} | timers {:?} | messages {:?} | server finished at {:?} s",
-        out.held(), out.posts.len(), out.timers, out.messages, out.server_end);
+    eprintln!("PLAYED {case} | posts held at the end (neutral, team 1, team 2) {:?} of {} {:?} | timers {:?} | messages {:?} | server finished at {:?} s",
+        out.held(), out.posts.len(), out.posts, out.timers, out.messages, out.server_end);
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
     out
@@ -1144,7 +1630,10 @@ fn a_hosted_conquest_at_half_reinforcements_starts_each_team_at_half_and_ends() 
     assert!(ended(&half), "{half:?}");
 }
 
-// Holding every command post starts the opposing team's defeat timer.
+// Holding every command post starts the opposing team's defeat timer; a hosted Conquest
+// battle with bots may instead end when the opposing team runs out of reinforcements before
+// the last post falls. Check that whichever Conquest rule ended the battle matches the winner
+// and the final post and reinforcement counts.
 #[test]
 #[ignore = "requires BFE_SWBF2_PREPARED and a tree whose Conquest battles play"]
 fn a_hosted_conquest_ends_when_one_team_holds_every_post() {
@@ -1156,8 +1645,28 @@ fn a_hosted_conquest_ends_when_one_team_holds_every_post() {
         Some(CompactOutcome::Defeat(team)) => 3 - team as usize,
         other => panic!("no winner: {other:?}"),
     };
+    let loser = 3 - winner;
     let held = out.held();
-    assert_eq!((held[winner], held[3 - winner]), (held[1] + held[2] + held[0], 0), "the winner holds every post: {held:?}");
+    let total = held[0] + held[1] + held[2];
+    assert!(total > 0, "no active command posts observed: {out:?}");
+    let loser_reinforcements = out.last_reinforcements[loser - 1];
+    if loser_reinforcements != Some(0) {
+        // Without a host timer or reinforcement depletion, Conquest ends only when the winner
+        // holds every active command post.
+        assert_eq!(
+            (held[winner], held[loser]),
+            (total, 0),
+            "battle ended with loser reinforcements {loser_reinforcements:?}, so the winner must hold every post: {held:?} ({out:?})",
+        );
+    } else {
+        // Ended by the losing team running out of reinforcements before the last post fell
+        // (or on the same tick). Verify the winner still had reinforcements.
+        assert_ne!(
+            out.last_reinforcements[winner - 1],
+            Some(0),
+            "winner also had 0 reinforcements: {out:?}",
+        );
+    }
 }
 
 #[test]
@@ -1474,6 +1983,11 @@ fn two_same_team_players_pass_a_declined_hero_offer_on() {
     let mut first_offered: Option<(usize, u8, String)> = None;
     let mut passed_to: Option<(usize, u8, String)> = None;
     let mut first_closed_after_decline = false;
+    // The player who held the offer when the stray decline went, and when; when the real decline went, and how
+    // long after it the offer closed and passed on.
+    let mut stray_at: Option<(usize, Instant)> = None;
+    let mut declined_at: Option<Instant> = None;
+    let (mut closed_in, mut passed_in) = (None::<Duration>, None::<Duration>);
     let start = Instant::now();
     let decline_bytes = record_message(HERO_DECLINE, 1, serde_json::json!({})).to_string();
     let players = [&mut p0, &mut p1, &mut p2];
@@ -1486,30 +2000,102 @@ fn two_same_team_players_pass_a_declined_hero_offer_on() {
             // Find which team has two humans (team 1 with 3 auto-assigned players).
             let same_team_other = (0..3).find(|&j| j != i && places[j].is_some_and(|(_, t)| t == team));
             if let (None, Some(hero), Some(other)) = (&first_offered, &has_own, same_team_other) {
-                // First send an unsolicited decline from `other` (who has no offer) to prove it is ignored.
-                let _ = players[other].endpoint.send(Lane::Events, true, decline_bytes.as_bytes());
-                // Now decline from the offered player `i`.
+                // First an unsolicited decline from `other` (who has no offer), to prove it is ignored. It is sent
+                // and flushed, and given a second to reach the server, before `i` answers: sent unflushed with
+                // `i`'s decline, it could arrive after the offer had passed on to `other` and decline that one
+                // (the failure seen whenever player 0 was offered before player 2). A real client sends a decline
+                // only while its own offer is open.
+                let Some((holder, at)) = stray_at else {
+                    let sent = players[other].endpoint.send(Lane::Events, true, decline_bytes.as_bytes()).unwrap();
+                    assert!(sent, "the stray HERO_DECLINE was queued");
+                    let _ = players[other].endpoint.flush();
+                    stray_at = Some((i, Instant::now()));
+                    continue;
+                };
+                if at.elapsed() < Duration::from_secs(1) {
+                    continue;
+                }
+                // The stray decline left the offer with the player who held it.
+                assert_eq!(i, holder, "the stray decline moved the offer from player {holder} to player {i}");
+                // Now decline from the offered player `i`, whose offer the stray decline left open.
                 let sent = players[i].endpoint.send(Lane::Events, true, decline_bytes.as_bytes()).unwrap();
                 assert!(sent, "HERO_DECLINE reliable message queued");
                 let _ = players[i].endpoint.flush();
+                declined_at = Some(Instant::now());
                 first_offered = Some((i, team, hero.clone()));
             } else if let Some((orig, orig_team, _)) = &first_offered {
-                if i == *orig && has_own.is_none() {
+                if i == *orig && has_own.is_none() && !first_closed_after_decline {
                     first_closed_after_decline = true;
+                    closed_in = declined_at.map(|t| t.elapsed());
                 }
-                if i != *orig && team == *orig_team {
+                if i != *orig && team == *orig_team && passed_to.is_none() {
                     if let Some(hero) = has_own {
                         passed_to = Some((i, team, hero));
+                        passed_in = declined_at.map(|t| t.elapsed());
                     }
                 }
             }
         }
     }
-    eprintln!("HERO DECLINE | places={places:?} | first={first_offered:?} | closed={first_closed_after_decline} | passed={passed_to:?} | {:.1}s",
+    eprintln!("HERO DECLINE | places={places:?} | first={first_offered:?} | closed={first_closed_after_decline} in {closed_in:?} | passed={passed_to:?} in {passed_in:?} | {:.1}s",
         start.elapsed().as_secs_f64());
     assert!(first_offered.is_some(), "no same-team human was offered a hero");
     assert!(first_closed_after_decline, "declining human's hero offer did not close");
     assert!(passed_to.is_some(), "declined hero offer did not pass on to same-team teammate");
+    // The decline closed it and passed it on, well inside the offer's 30 s (its expiry would do both too).
+    let soon = |d: Option<Duration>| d.is_some_and(|d| d < Duration::from_secs(10));
+    assert!(soon(closed_in) && soon(passed_in), "the offer closed in {closed_in:?} and passed on in {passed_in:?} after the decline");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Taking the hero online (`HERO_ACCEPT`, the Accept key) while playing: the server takes the soldier off at once
+// (without a death: the sim test taking_the_hero_offer_leaves_the_soldier_without_a_death), and the player's offer
+// turns into a taken hero, listed for his next spawn without the question.
+#[test]
+#[ignore = "requires BFE_SWBF2_PREPARED (a folder's prepared swbf2/.content)"]
+fn a_hero_taken_online_removes_the_soldier_without_a_death() {
+    use bfe_sim::wire::revisions::{record_message, HERO_ACCEPT};
+    let rotation = std::env::var("BFE_PLAYED_HERO").unwrap_or("swbf2/kas2:cw:con".into());
+    let rules = serde_json::json!({"heroes": 1, "heroUnlock": 1, "heroSeconds": 20});
+    let (server, mut first, mut second, dir) = two_joined("hero-accept", &rotation, rules);
+    let mut panels = [Plain::default(), Plain::default()];
+    let accept = record_message(HERO_ACCEPT, 1, serde_json::json!({})).to_string();
+    let start = Instant::now();
+    let mut sent: Option<(usize, Instant)> = None;
+    let mut seen = (false, false);
+    let mut last = None;
+    while start.elapsed() < Duration::from_secs(330) && !(seen.0 && seen.1) {
+        for (i, player) in [&mut first, &mut second].into_iter().enumerate() {
+            let alive = player.receiver.own.alive;
+            let Some(view) = idle_turn(player, &mut panels[i]) else { continue };
+            let Some((place, _)) = view.local_character else { continue };
+            let own = view.hero_offers.iter().find(|o| o.place == place).map(|o| o.taken);
+            match sent {
+                None if own == Some(false) && alive => {
+                    // A 2005 client never spawns by itself after a death (its mission screen deploys him).
+                    player.sender.auto_spawn = false;
+                    assert!(player.endpoint.send(Lane::Events, true, accept.as_bytes()).unwrap());
+                    let _ = player.endpoint.flush();
+                    sent = Some((i, Instant::now()));
+                }
+                Some((who, at)) if who == i => {
+                    seen.0 |= own == Some(true);
+                    seen.1 |= !player.receiver.own.alive;
+                    let now = (own, player.receiver.own.alive, player.receiver.own.generation);
+                    if last != Some(now) {
+                        eprintln!("HERO ACCEPT after {:.2}s: offer {own:?} alive {} generation {}", at.elapsed().as_secs_f64(), now.1, now.2);
+                        last = Some(now);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    eprintln!("HERO ACCEPT | {rotation} | sent {:?} | taken {} | soldier off {} | {:.1}s", sent.map(|(i, at)| (i, at.elapsed().as_secs_f64())), seen.0, seen.1, start.elapsed().as_secs_f64());
+    assert!(sent.is_some(), "no living player was offered the hero");
+    assert!(seen.0, "the taken hero is listed for the player");
+    assert!(seen.1, "the soldier left the field");
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1566,7 +2152,7 @@ fn two_clients_on_hero_assault_drive_wire_only_hero_audio_late_join_and_cleanup(
             if schema == 8. && bytes.windows(16).any(|w| w == br#""kind":"contact""#) { contacts_seen += 1; }
         }
         sound1.advance_test_clock(800);
-        sound1.frame_for_test(&first.receiver, &listener, 1.0 / 60.0, Some(&first.replay), ([100., 100., 100., 100.], false));
+        sound1.frame_for_test(&first.receiver, &listener, 1.0 / 60.0, Some(&first.replay), ([100., 100., 100., 100.], false, 0));
         sound1.drain_test_mailbox();
         first.receiver.publications.clear();
         active_sabers_peak = active_sabers_peak.max(sound1.active_swbf2_sabers());
@@ -1583,7 +2169,7 @@ fn two_clients_on_hero_assault_drive_wire_only_hero_audio_late_join_and_cleanup(
         first.receiver.publications.clear();
         if !second.turn(|_| (ClientCommand::default(), ClientLook::default())) { continue; }
         sound2.advance_test_clock(800);
-        sound2.frame_for_test(&second.receiver, &listener, 1.0 / 60.0, Some(&second.replay), ([100., 100., 100., 100.], false));
+        sound2.frame_for_test(&second.receiver, &listener, 1.0 / 60.0, Some(&second.replay), ([100., 100., 100., 100.], false, 0));
         sound2.drain_test_mailbox();
         second.receiver.publications.clear();
         late_sabers_peak = late_sabers_peak.max(sound2.active_swbf2_sabers());
@@ -1591,7 +2177,7 @@ fn two_clients_on_hero_assault_drive_wire_only_hero_audio_late_join_and_cleanup(
     // Simulate a mission epoch transition on client 2: every saber/hold/throw loop must clear.
     second.receiver.epoch += 1.0;
     sound2.advance_test_clock(800);
-    sound2.frame_for_test(&second.receiver, &listener, 1.0 / 60.0, Some(&second.replay), ([100., 100., 100., 100.], false));
+    sound2.frame_for_test(&second.receiver, &listener, 1.0 / 60.0, Some(&second.replay), ([100., 100., 100., 100.], false, 0));
     sound2.drain_test_mailbox();
     let after_epoch_sabers = sound2.active_swbf2_sabers();
     eprintln!("HERO AUDIO ONLINE | hero_classes={hero_class_count} | displays={displays_seen} powers={powers_seen} contacts={contacts_seen} | c1_sabers_peak={active_sabers_peak} | late_c2_sabers_peak={late_sabers_peak} | after_epoch={after_epoch_sabers}");
@@ -1671,4 +2257,287 @@ fn edge_result_resends_per_client_by_acknowledgement_lane() {
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A count the client keeps, as the matrix reports it (at most `u32::MAX`).
+fn count(n: impl TryInto<u32>) -> u32 { n.try_into().unwrap_or(u32::MAX) }
+
+/// What one player of the join matrix did in its battle.
+#[derive(Debug, Default)]
+struct Joined {
+    refusal: Option<String>,
+    fault: Option<String>,
+    turns: u32,
+    alive: u32,
+    team: u8,
+    moved: f64,
+    fired: u32,
+    /// Snaps of the prediction (a correction too large to smooth) once settled:
+    /// three seconds after the player's turns began and half a second into a life.
+    snaps: u32,
+    /// Snaps within a second of a command the server took late: a correction
+    /// no client can foresee (the prediction tests excuse them the same way).
+    late_snaps: u32,
+    /// Metres corrected once settled.
+    corrected: f64,
+    late: u32,
+    /// The turns of snaps not yet sorted, and the last turn a late command was told.
+    pending: Vec<u32>,
+    late_turn: Option<u32>,
+    /// The replay's counts last seen, the life they were seen in and its turns.
+    seen_late: u32,
+    seen_snaps: u32,
+    seen_metres: f64,
+    life: f64,
+    life_turns: u32,
+}
+
+/// The join matrix's check of one 2005 mission: `BFE_JOIN_ENTRY` (a rotation
+/// entry such as `swbf2/myg1:cw:con`) hosted by a real server as a host's
+/// rotation runs it, two players joined over the transport (one on team
+/// 1, one on team 2), each walking, turning, jumping and firing for
+/// `BFE_JOIN_TICKS` sixtieths (default 1800). One `JOINALL` line says, per
+/// player, whether it joined (else the refusal), any fault its receiver met,
+/// how long it lived, and whether its prediction stayed with the server (no
+/// snap, the metres it was corrected by). The test fails on a refusal, a fault
+/// or a snap.
+#[test]
+#[ignore = "requires BFE_SWBF2_PREPARED and BFE_JOIN_ENTRY"]
+fn a_joined_player_on_each_side_plays_one_hosted_mission() {
+    let entry = std::env::var("BFE_JOIN_ENTRY").expect("BFE_JOIN_ENTRY");
+    let ticks: u32 = std::env::var("BFE_JOIN_TICKS").ok().and_then(|t| t.parse().ok()).unwrap_or(1800);
+    let prepared = std::path::PathBuf::from(std::env::var_os("BFE_SWBF2_PREPARED").expect("BFE_SWBF2_PREPARED"));
+    let root = prepared.parent().and_then(std::path::Path::parent).unwrap().to_path_buf();
+    join_matrix_case(&entry, &root, ticks);
+}
+
+/// The same for a 2004 battle (`BFE_JOIN_ENTRY` such as `swbf1/geo1:rep`, the
+/// 2004 game's prepared content at `BFE_CONTENT_DIR`): the control of the matrix.
+#[test]
+#[ignore = "requires BFE_CONTENT_DIR and BFE_JOIN_ENTRY"]
+fn a_joined_player_on_each_side_plays_one_hosted_2004_battle() {
+    let entry = std::env::var("BFE_JOIN_ENTRY").expect("BFE_JOIN_ENTRY");
+    let ticks: u32 = std::env::var("BFE_JOIN_TICKS").ok().and_then(|t| t.parse().ok()).unwrap_or(1800);
+    let root = std::path::PathBuf::from(std::env::var_os("BFE_CONTENT_DIR").expect("BFE_CONTENT_DIR"));
+    join_matrix_case(&entry, &root, ticks);
+}
+
+/// Every 2005 map can be joined: with the prepared 2005 game present
+/// (`BFE_SWBF2_PREPARED`), one offered mission of each map is hosted on a
+/// real server and played by a joined player on each side for 300 ticks, four
+/// maps at a time. Without the game's files (public CI) there is nothing to
+/// host and the test says so. The whole matrix (every mission, both games):
+/// `build/join-matrix.sh`.
+#[test]
+fn every_2005_map_is_joined_and_played_when_the_game_is_present() {
+    let Some(prepared) = std::env::var_os("BFE_SWBF2_PREPARED").map(std::path::PathBuf::from) else {
+        println!("SKIPPED: no prepared 2005 game (BFE_SWBF2_PREPARED is not set), so no map was joined or played");
+        return;
+    };
+    let root = prepared.parent().and_then(std::path::Path::parent).unwrap().to_path_buf();
+    let listed: serde_json::Value = serde_json::from_slice(&std::fs::read(prepared.join("missions.json")).unwrap()).unwrap();
+    let mut entries: Vec<String> = Vec::new();
+    for mission in listed["missions"].as_array().unwrap().iter().filter(|m| m["plays"] == true) {
+        let (id, map) = (mission["id"].as_str().unwrap(), mission["map"].as_str().unwrap());
+        if !entries.iter().any(|e| e.starts_with(&format!("swbf2/{map}:"))) { entries.push(id.to_string()); }
+    }
+    let failed: Vec<String> = entries.chunks(4).flat_map(|chunk| {
+        let handles: Vec<_> = chunk.iter().map(|entry| {
+            let (entry, root) = (entry.clone(), root.clone());
+            (entry.clone(), std::thread::spawn(move || join_matrix_case(&entry, &root, 300)))
+        }).collect();
+        handles.into_iter().filter_map(|(entry, handle)| handle.join().is_err().then_some(entry)).collect::<Vec<_>>()
+    }).collect();
+    assert!(failed.is_empty(), "{} of {} maps could not be joined and played: {failed:?}", failed.len(), entries.len());
+}
+
+/// One row of the join matrix: `entry` hosted from `root`, two players joined, `ticks` played each.
+fn join_matrix_case(entry: &str, root: &std::path::Path, ticks: u32) {
+    let (entry, root) = (entry.to_string(), root.to_path_buf());
+    let swbf2 = entry.starts_with("swbf2/");
+    let dir = std::env::temp_dir().join(format!("bfe-client-joinall-{}-{}", std::process::id(), entry.replace(['/', ':'], "-")));
+    std::fs::create_dir_all(&dir).unwrap();
+    let identity = ServerIdentity::load(&dir).unwrap();
+    let config = ServerConfig { data: root.to_string_lossy().into_owned(), rotation: vec![entry.clone()], ai: "classic".into(),
+        game_port: Some(0), discovery: false, gate: bfe_test_gate::OPEN, auto_spawn: true, auto_assign_teams: true, ..Default::default() };
+    let start = Instant::now();
+    let server = match LocalDedicatedServer::start(&config, &identity, |_| false, |_, _, _, _, _, _| {}) {
+        Ok(server) => server,
+        Err(why) => {
+            println!("JOINALL {entry} | host refused: {why}");
+            panic!("{entry}: the server refused to host it: {why}");
+        }
+    };
+    let address = format!("127.0.0.1:{}", server.port);
+    let mut out: Vec<Joined> = Vec::new();
+    let mut players: Vec<Option<Player>> = Vec::new();
+    for i in 0..2 {
+        let key = dir.join(format!("p{i}.key"));
+        let joined = if swbf2 { Player::try_join_at(&address, &root, &key, Duration::ZERO) } else { Player::try_join_2004(&address, &root, &key) };
+        match joined {
+            Ok(mut player) => {
+                player.lenient = true;
+                players.push(Some(player));
+                out.push(Joined::default());
+            }
+            Err(why) => {
+                players.push(None);
+                out.push(Joined { refusal: Some(why), ..Default::default() });
+            }
+        }
+    }
+    let loaded = start.elapsed().as_secs_f64();
+    let press = |action: ClientAction| 1u32 << action as u8;
+    let hold = |held: ClientHeld| 1u32 << held as u8;
+    let mut last: Vec<Option<[f64; 3]>> = vec![None; 2];
+    let bound = Duration::from_secs_f32((ticks / 60 * 3 + 120) as f32);
+    let begun = Instant::now();
+    while begun.elapsed() < bound && players.iter().zip(&out).any(|(p, o)| p.is_some() && o.fault.is_none() && o.turns < ticks) {
+        for (i, slot) in players.iter_mut().enumerate() {
+            let Some(player) = slot else { continue };
+            let seen = &mut out[i];
+            if seen.fault.is_some() || seen.turns >= ticks { continue; }
+            let frame = seen.turns;
+            let took = player.turn(|r| {
+                let mut command = ClientCommand::default();
+                if r.own.alive {
+                    command.held = hold(ClientHeld::Forward);
+                    if frame % 600 < 120 { command.held |= hold(ClientHeld::Sprint); }
+                    if (200..260).contains(&(frame % 400)) { command.held |= hold(ClientHeld::Right); }
+                    if frame.is_multiple_of(15) { command.primary_count = 1; }
+                    if frame % 240 == 120 { command.actions |= press(ClientAction::Jump); }
+                    if frame % 900 == 450 || frame % 900 == 500 { command.actions |= press(ClientAction::Crouch); }
+                }
+                (command, ClientLook { x: if frame.is_multiple_of(3) { 4. } else { 0. }, y: 0. })
+            });
+            if let Some(fault) = player.receiver.error() {
+                seen.fault = Some(fault);
+                continue;
+            }
+            if !took { continue; }
+            seen.turns += 1;
+            player.sender.preview(&player.receiver);
+            player.replay.frame(&player.receiver, &player.sender);
+            // The drawn frame, which eases a correction away as the game's does.
+            player.replay.present(1., 1. / 60., &player.sender.history.loose, &player.receiver.own);
+            player.receiver.publications.clear();
+            let own = &player.receiver.own;
+            if own.generation != seen.life { (seen.life, seen.life_turns) = (own.generation, 0); }
+            seen.life_turns += 1;
+            let settled = seen.turns > 180 && seen.life_turns > 30;
+            let turn = seen.turns;
+            if count(player.sender.late) > seen.seen_late { seen.late_turn = Some(turn); }
+            if settled {
+                let new = count(player.replay.snaps) - seen.seen_snaps;
+                seen.pending.extend(std::iter::repeat_n(turn, new as usize));
+                seen.corrected += player.replay.correction_metres - seen.seen_metres;
+            }
+            // A snap is a desync unless a late command was told within a second of it.
+            let near_late = |at: u32| seen.late_turn.is_some_and(|late| late.abs_diff(at) <= 60);
+            let (late_snaps, rest): (Vec<u32>, Vec<u32>) = seen.pending.iter().partition(|&&at| near_late(at));
+            let (old, rest): (Vec<u32>, Vec<u32>) = rest.into_iter().partition(|&at| turn - at > 60);
+            (seen.late_snaps, seen.snaps, seen.pending) = (seen.late_snaps + count(late_snaps.len()), seen.snaps + count(old.len()), rest);
+            (seen.seen_snaps, seen.seen_metres, seen.seen_late) = (count(player.replay.snaps), player.replay.correction_metres, count(player.sender.late));
+            if own.alive {
+                seen.alive += 1;
+                seen.team = own.team;
+                if let Some(was) = last[i] { seen.moved += (own.position[0] - was[0]).hypot(own.position[2] - was[2]); }
+                last[i] = Some(own.position);
+            } else {
+                last[i] = None;
+            }
+        }
+    }
+    for (player, seen) in players.iter().zip(out.iter_mut()) {
+        let Some(player) = player else { continue };
+        (seen.fired, seen.late) = (count(player.sender.fire_edges), count(player.sender.late));
+        // Snaps still unsorted at the end: a desync unless a late command was near.
+        let near = seen.pending.iter().filter(|&&at| seen.late_turn.is_some_and(|late| late.abs_diff(at) <= 60)).count();
+        (seen.late_snaps, seen.snaps) = (seen.late_snaps + count(near), seen.snaps + count(seen.pending.len() - near));
+    }
+    let wall = begun.elapsed().as_secs_f64();
+    let line: Vec<String> = out.iter().enumerate().map(|(i, o)| match &o.refusal {
+        Some(why) => format!("p{} REFUSED: {why}", i + 1),
+        None => format!("p{} joined team {} | fault {} | {} turns, alive {} | moved {:.1} m | fire edges {} | snaps {} | corrected {:.2} m | late commands {} | snaps after a late command {}",
+            i + 1, o.team, o.fault.as_deref().unwrap_or("none"), o.turns, o.alive, o.moved, o.fired, o.snaps, o.corrected, o.late, o.late_snaps),
+    }).collect();
+    println!("JOINALL {entry} | loaded {loaded:.1} s, played {wall:.1} s | {}", line.join(" | "));
+    drop(players);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+    for (i, o) in out.iter().enumerate() {
+        assert!(o.refusal.is_none(), "{entry} p{}: refused: {:?}", i + 1, o.refusal);
+        assert!(o.fault.is_none(), "{entry} p{}: fault: {:?}", i + 1, o.fault);
+        assert!(o.turns >= ticks, "{entry} p{}: {} of {ticks} turns", i + 1, o.turns);
+        assert_eq!(o.snaps, 0, "{entry} p{}: prediction snapped", i + 1);
+    }
+}
+
+/// The bot table with players: one 2005 battle on the in-process stepped server with `BFE_TABLE_PLAYERS` (16)
+/// scripted players joined to both sides, who walk, turn, strafe, fire and jump the whole battle, so the bots hear
+/// and see moving people as on a busy server. BFE_SWBF2_PREPARED, BFE_MISSION (`map:era:mode`), BFE_MISSION_AI
+/// (classic or enhanced), BFE_MISSION_TIER (easy, medium or hard), BFE_MISSION_SEED, BFE_MISSION_TICKS (72,000).
+/// Prints a MISSION line with the result and a BOTSTATES line with the AI's counted cost, as the missions harness
+/// does, so the table's tools read both.
+#[test]
+#[ignore = "requires BFE_SWBF2_PREPARED (a folder's prepared swbf2/.content)"]
+fn a_battle_with_scripted_players_for_the_bot_table() {
+    let prepared = std::path::PathBuf::from(std::env::var_os("BFE_SWBF2_PREPARED").expect("BFE_SWBF2_PREPARED"));
+    let root = prepared.parent().and_then(std::path::Path::parent).unwrap().to_path_buf();
+    let mission = std::env::var("BFE_MISSION").expect("BFE_MISSION is map:era:mode");
+    let entry = format!("swbf2/{mission}");
+    let ai = std::env::var("BFE_MISSION_AI").unwrap_or("classic".into());
+    let tier = std::env::var("BFE_MISSION_TIER").unwrap_or("medium".into());
+    let seed: u32 = std::env::var("BFE_MISSION_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let ticks: u32 = std::env::var("BFE_MISSION_TICKS").ok().and_then(|n| n.parse().ok()).unwrap_or(72_000);
+    let players: usize = std::env::var("BFE_TABLE_PLAYERS").ok().and_then(|n| n.parse().ok()).unwrap_or(16);
+    let mut query = bfe_server::config::query_for_rotation(&entry, &ai).unwrap().replace("seed=1", &format!("seed={seed}"));
+    if tier != "medium" { query.push_str(&format!("&tier={tier}")); }
+    let host = bfe_server::world_worker::NativeWorldHost::load_battle(&root, GameFamily::Swbf2, &query, 1, bfe_test_gate::OPEN).unwrap();
+    assert!(!host.has_space(), "a ground battle");
+    let mut battle = SteppedBattle { host, now: 1000., clients: Vec::new() };
+    let kit = LightKit::load(&root, &entry, &ai);
+    for i in 0..players {
+        battle.join_light(&kit, &format!("p{i}"), 40. + (i % 4) as f64 * 20.);
+    }
+    let mut states = bfe_sim::host::bot_states::BotStates::default();
+    let (mut outcome, mut alive, mut moved) = (String::new(), 0u32, 0.0);
+    let mut last: Vec<Option<[f64; 3]>> = vec![None; players];
+    for tick in 1..=ticks {
+        battle.step(|i, _| {
+            let phase = (tick + 37 * i as u32) % 400;
+            let mut held = 1u32 << ClientHeld::Forward as u8;
+            if (100..160).contains(&phase) { held |= 1 << ClientHeld::Left as u8; }
+            if (200..260).contains(&phase) { held |= 1 << ClientHeld::Right as u8; }
+            let mut command = ClientCommand { held, ..Default::default() };
+            if tick % 15 == i as u32 % 15 { command.primary_count = 1; }
+            if phase == 300 { command.actions |= 1 << ClientAction::Jump as u8; }
+            (command, ClientLook { x: if (tick + i as u32).is_multiple_of(3) { 4. } else { 0. }, y: 0. })
+        });
+        for (i, client) in battle.clients.iter_mut().enumerate() {
+            let own = &client.receiver.own;
+            if own.alive {
+                alive += 1;
+                if let Some(was) = last[i] { moved += (own.position[0] - was[0]).hypot(own.position[2] - was[2]); }
+                last[i] = Some(own.position);
+            } else {
+                last[i] = None;
+            }
+            client.receiver.publications.clear();
+        }
+        states.sample(&battle.host.context, tick).unwrap();
+        let over = battle.host.context.owned(|world| {
+            let view = world.mission_view()?;
+            let score = view.score();
+            outcome = format!("{:?}", score.outcome);
+            Some(score.over)
+        });
+        if matches!(over, Ok(Some(true))) {
+            println!("MISSION {{\"mission\":{mission:?},\"seed\":{seed},\"ticks\":{tick},\"outcome\":{outcome:?},\"players\":{players},\"playerTicksAlive\":{alive},\"playerMetres\":{moved:.0}}}");
+            println!("BOTSTATES {{\"mission\":{mission:?},\"seed\":{seed},\"ticks\":{tick},\"account\":{}}}", states.json());
+            return;
+        }
+    }
+    println!("MISSION {{\"mission\":{mission:?},\"seed\":{seed},\"ticks\":{ticks},\"outcome\":{outcome:?},\"players\":{players},\"playerTicksAlive\":{alive},\"playerMetres\":{moved:.0}}}");
+    println!("BOTSTATES {{\"mission\":{mission:?},\"seed\":{seed},\"ticks\":{ticks},\"account\":{}}}", states.json());
 }

@@ -63,7 +63,7 @@ except ImportError:  # the plain loops decode the same, slower
     np = None
 
 ROOT = Path(__file__).resolve().parents[1]
-from zero_paths import GAME, atomic_write, read_archive, replace_durably, resolve, shared_lock, write_text_lf  # noqa: E402
+from zero_paths import GAME, atomic_write, holds, read_archive, replace_durably, resolve, shared_lock, write_text_lf  # noqa: E402
 from zero_paths import PUBLIC as _PUBLIC  # noqa: E402
 PUBLIC = _PUBLIC / "audio"
 
@@ -447,8 +447,12 @@ def sound_file(path, root=None):
 
 
 def write_bank(path, pcm):
-    """A battle can continue reading its complete bank while preparation replaces it."""
-    atomic_write(path, pcm, "bank", sync=True)
+    """A battle can continue reading its complete bank while preparation replaces it. A bank that is there
+    with these very bytes stays as it is, with its time: a map prepared again (an update of the maps) writes
+    the same sound, and what was made from it and verified against it (the Enhanced sound) must not be taken
+    for changed and checked all over again."""
+    if not holds(path, pcm):
+        atomic_write(path, pcm, "bank", sync=True)
 
 
 # The parts of a sound record that belong to one mission and its map, which a
@@ -459,8 +463,11 @@ OWN_PARTS = ("sublevel", "map", "sides", "mission", "classes", "world", "names")
 
 def write_manifest(path, record):
     # Flushed: the start-up sound step rewrites every prepared manifest in place, and an unflushed one can be left
-    # by a power cut as a right-sized file of zeros that no size check sees.
-    atomic_write(path, json.dumps(record).encode(), "manifest", sync=True)
+    # by a power cut as a right-sized file of zeros that no size check sees. A manifest that already reads as
+    # these bytes stays, with its time (write_bank).
+    data = json.dumps(record).encode()
+    if not holds(path, data):
+        atomic_write(path, data, "manifest", sync=True)
 
 
 def low_voice_rule(args):
@@ -684,17 +691,28 @@ def map_sound_world(map_data, known, materials=None, spans=None):
     return out
 
 
+# The streams this run wrote: (folder, name) -> (the sound file they came from, their segment count).
+WRITTEN_STREAMS = {}
+# The sound files streams were read from this run, with what each holds.
+STREAM_FILES = {}
+
+
 def write_streams(stream_calls, out_dir, root=None):
     """Each opened stream's data as stored, and its segment index. root is
-    the add-on folder a mission's "dc:" streams are in."""
+    the add-on folder a mission's "dc:" streams are in. A stream this run wrote
+    from the same file is not written again (a 2005 map step writes the sound of each of its missions,
+    and an era's missions open the same streams)."""
     import zero_family
     reuse = not zero_family.is_swbf2()
     out_dir.mkdir(parents=True, exist_ok=True)
     written = {}
-    cache = {}
     for file, name in stream_calls:
         path = sound_file(file, root)
         if name in written or not path.exists():
+            continue
+        done = WRITTEN_STREAMS.get((Path(out_dir), name))
+        if done and done[0] == Path(path) and (out_dir / f"{name}.json").is_file() and (out_dir / f"{name}.bin").is_file():
+            written[name] = done[1]
             continue
         # Written by another map's extraction already (the era's voice-over
         # is every battle's): the same bytes, so keep them. Maps extract side
@@ -703,15 +721,16 @@ def write_streams(stream_calls, out_dir, root=None):
         existing = out_dir / f"{name}.json"
         if reuse and existing.exists() and (out_dir / f"{name}.bin").exists():
             try:
-                written[name] = len(json.loads(existing.read_text())["segments"])
+                written[name] = len(json.loads(existing.read_text(encoding="utf-8"))["segments"])
                 continue
             except (OSError, ValueError, KeyError):
                 pass
-        if path not in cache:
-            cache[path] = (read_archive(path),)
-        (data,) = cache[path]
+        if path not in STREAM_FILES:
+            data = read_archive(path)
+            STREAM_FILES[path] = (data, archive_contents(data))
+        data, contents = STREAM_FILES[path]
         want = fnv1a(name)
-        for stream in archive_contents(data)["streams"]:
+        for stream in contents["streams"]:
             head = stream["head"]
             if head.get("Name") != want or not stream["data"]:
                 continue
@@ -731,6 +750,7 @@ def write_streams(stream_calls, out_dir, root=None):
             write_text_lf(temporary, json.dumps(index))
             replace_durably(temporary, out_dir / f"{name}.json")
             written[name] = len(index["segments"])
+            WRITTEN_STREAMS[(Path(out_dir), name)] = (Path(path), written[name])
     return written
 
 
@@ -745,7 +765,7 @@ def write_audio(map_name, mission_name, mission_calls, sides, map_data, side_arc
     With own_record, the mission's own parts (OWN_PARTS) also go to
     <sub-level>/<mission>.json, which only its map writes: several maps'
     missions share a sub-level (the 2005 space battles), and the sub-level's
-    sound.json holds the parts of whichever map wrote it last."""
+    prepared sound.json holds the parts of the greatest map ID that writes it."""
     if own_record and not (mission_name.isascii() and mission_name.replace("_", "").isalnum()):
         raise ValueError(f"A mission name that cannot name its sound record: {mission_name!r}")
     mission = mission_reader(mission_calls)
@@ -861,12 +881,14 @@ def write_audio(map_name, mission_name, mission_calls, sides, map_data, side_arc
     # a lock held only for it (tools/prepare.py runs maps side by side).
     index_path = out_root / "index.json"
     with shared_lock("audio-index"):
-        index = json.loads(index_path.read_text()) if index_path.exists() else {}
+        index = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {}
         index.setdefault("missions", {})[mission_name] = sub
         index.setdefault("maps", {})[map_name] = sub
-        temporary = index_path.with_suffix(".json.part")
-        write_text_lf(temporary, json.dumps(index, indent=1, sort_keys=True))
-        replace_durably(temporary, index_path)
+        text = json.dumps(index, indent=1, sort_keys=True)
+        if not holds(index_path, text.encode("utf-8")):
+            temporary = index_path.with_suffix(".json.part")
+            write_text_lf(temporary, text)
+            replace_durably(temporary, index_path)
     kinds = {}
     for o in objects:
         kinds[o["type"]] = kinds.get(o["type"], 0) + 1

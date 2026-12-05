@@ -1,11 +1,11 @@
 //! Presentation resources acquired once from the selected mission's family root.
 use super::ScreenArt;
 use crate::{app::shell::ShellHost, resources::Ranges, scene::Scene};
-use bfe_battle_ui::battle2::{Screens, Style};
+use bfe_battle_ui::battle2::Screens;
 use bfe_render::{
     core::Core,
     hud_model2::catalog::child,
-    interface::{Asset, Font},
+    interface::Asset,
 };
 use std::{io::Read, path::Path};
 
@@ -24,6 +24,10 @@ pub(in crate::app::battle) struct Live {
     binding_revision: Option<u64>,
     pub screens: Screens,
     pub art: ScreenArt,
+    /// The Enhanced reticle's sharp pictures, made at the sizes the HUD asks for.
+    pub(super) sharp: super::SharpArt,
+    /// The developer switch `BFE_RETICLE_DEMO` (the reticle's states for stills and films).
+    pub(super) demo: super::sharp::Demo,
     pub weapon_icons: std::collections::HashMap<String, Vec<slint::Image>>,
     pub map_name: String,
     pub map_image: String,
@@ -31,9 +35,11 @@ pub(in crate::app::battle) struct Live {
     pub team_labels: Option<[String; 2]>,
     pub(super) names: super::view::Names,
     pub end_camera: Option<crate::scene::View>,
+    /// The boards' own pictures and words.
+    pub board: crate::app::slint_battle_stats::BoardArt,
+    /// The battle tick the battle was decided on, as first shown (the end display's clock).
+    pub(super) decided: Option<u32>,
     pub(super) feed: super::launcher::Feed,
-    fonts: [Option<[Font; 4]>; 3],
-    look: usize,
 }
 
 fn register(core: &mut Gl, assets: &mut Vec<Asset>, image: glow::Texture, w: u32, h: u32) -> u32 {
@@ -71,31 +77,12 @@ fn upload(core: &mut Gl, assets: &mut Vec<Asset>, path: &Path) -> Result<(u32, u
     ))
 }
 
-fn page_font(core: &mut Gl, assets: &mut Vec<Asset>, data: &[u8]) -> Result<Font, String> {
-    let (alpha, mut font) = crate::app::page_font::atlas(data)?;
-    let texture = ShellHost::upload_page_font(&core.gl, &alpha)?;
-    let id = register(core, assets, texture, 1024, 1024);
-    for glyph in font.glyphs.values_mut() {
-        glyph.page = id;
-    }
-    Ok(font)
-}
-
-fn look(theme: &str) -> usize {
-    match theme {
-        "bf1" => 0,
-        "bf2" => 1,
-        _ => 2,
-    }
-}
-
 impl Live {
     pub fn admit(
         scene: &mut Scene,
         root: &Path,
         map: &str,
         mode: &str,
-        theme: &str,
         profile: &str,
     ) -> Result<Self, String> {
         let canonical_root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -106,57 +93,18 @@ impl Live {
             .or_else(|| std::env::var("LC_MESSAGES").ok())
             .or_else(|| std::env::var("LANG").ok())
             .unwrap_or_default();
-        let mut screens = Screens::open(root, locale.split('.').next().unwrap_or(""), theme)?;
+        let mut screens = Screens::open(root, locale.split('.').next().unwrap_or(""))?;
         let classes = scene.online.as_ref().map_or(&[][..], |r| r.hud.class_meta.as_slice());
         let buildings = scene.online.as_ref().map_or(&[][..], |r| r.hud.building_classes.as_slice());
         let names = super::view::Names::new(profile, classes, buildings, &screens.catalog);
         let core = &mut scene.bridge.r.core;
         let assets = &mut scene.bridge.hud_model.assets;
         let bitmap = ScreenArt::bitmap_fonts(root, |path| upload(core, assets, path))?;
-        let mut page = bfe_shell::page::Page::new(
-            page_font(
-                core,
-                assets,
-                include_bytes!("../../../../assets/fonts/saira-400.ttf"),
-            )?,
-            page_font(
-                core,
-                assets,
-                include_bytes!("../../../../assets/fonts/saira-900.ttf"),
-            )?,
-        );
-        page.regular = page_font(
-            core,
-            assets,
-            include_bytes!("../../../../assets/fonts/saira-400.ttf"),
-        )?;
-        page.medium = page_font(
-            core,
-            assets,
-            include_bytes!("../../../../assets/fonts/saira-500.ttf"),
-        )?;
-        page.bold = page_font(
-            core,
-            assets,
-            include_bytes!("../../../../assets/fonts/saira-700.ttf"),
-        )?;
-        page.title = page_font(
-            core,
-            assets,
-            include_bytes!("../../../../assets/fonts/saira-800.ttf"),
-        )?;
-        let mut fonts = ["bf1", "bf2", "eternal"]
-            .map(|role| Some(ScreenArt::font_roles(role, &page, &bitmap, &bitmap)));
-        let active = look(theme);
         let texture = ShellHost::upload_rgba(&core.gl, 1, 1, &[255; 4])?;
         let solid = register(core, assets, texture, 1, 1);
-        let mut art = ScreenArt::load(
-            &screens.catalog,
-            fonts[active].take().unwrap(),
-            solid,
-            |path| upload(core, assets, path),
-        )?;
-        art.set_game_fonts(ScreenArt::font_roles("bf1", &page, &bitmap, &bitmap));
+        // The battle HUD's text is the game's own fonts; its boards are page screens.
+        let fonts = [bitmap.tiny, bitmap.small, bitmap.medium, bitmap.large];
+        let mut art = ScreenArt::load(&screens.catalog, fonts, solid, |path| upload(core, assets, path))?;
         let catalog = &mut screens.catalog;
         load_map_hud_catalog(root, map, &mut catalog.meshes, &mut catalog.bounds, |key, path| {
             catalog.textures.insert(key.to_owned(), path.to_owned());
@@ -175,17 +123,26 @@ impl Live {
                 weapon_icons.insert(class.class_name.clone(), icons);
             }
         }
+        let mut scopes = Vec::new();
         for scope in ["weapon_scope2", "weapon_scope3", "weapon_scope4"] {
             for side in ["all", "cis", "imp", "rep", "tur"] {
                 let rel = format!("sides/{side}/textures/{scope}.png");
                 if let Ok(path) = child(root, &rel) {
                     if let Ok(uploaded) = upload(core, assets, &path) {
                         art.insert(scope.to_owned(), uploaded);
+                        scopes.push((scope.to_owned(), path));
                         break;
                     }
                 }
             }
         }
+        // The Enhanced reticle's pictures come from the same prepared files, and its pieces' outlines
+        // from the reticles pack where the library has it.
+        let sharp = super::SharpArt::new(
+            catalog.textures.iter().map(|(name, path)| (name.clone(), path.clone())).chain(scopes),
+            super::sharp::read_shapes(root),
+        );
+        screens.reticle.look.motion = super::sharp::motion_from_env();
         let map_name = format!("mapname.name.{map}");
         let mut map_image = String::new();
         let mut map_asset = None;
@@ -207,7 +164,8 @@ impl Live {
                 std::fs::File::open(&map_dir).map_err(|e| e.to_string())?,
             ))
             .map_err(|e| e.to_string())?;
-            let key = format!("{map}_map");
+            let world = if record.world.is_empty() { map } else { record.world.as_str() };
+            let key = format!("{world}_map");
             if let Some(file) = record
                 .textures
                 .get(&key)
@@ -270,7 +228,9 @@ impl Live {
             "ass" => bfe_battle_ui::battle2::Mode::SpaceAssault,
             _ => bfe_battle_ui::battle2::Mode::Other,
         };
+        let board = crate::app::slint_battle_stats::BoardArt::load(&screens.catalog);
         Ok(Self {
+            board,
             flight,
             seated: Default::default(),
             target_memory: Default::default(),
@@ -282,15 +242,31 @@ impl Live {
             screens,
             names,
             art,
+            sharp,
+            demo: super::sharp::Demo::from_env(),
             mode,
             map_name,
             map_image,
-            fonts,
-            look: active,
             end_camera: None,
+            decided: None,
             team_labels: None,
             feed: Default::default(),
         })
+    }
+
+    /// Makes the Enhanced reticle's sharp pictures the last draw asked for (a few a frame): the
+    /// next frames draw them.
+    pub fn make_sharp(&mut self, core: &mut Gl, assets: &mut Vec<Asset>) {
+        let art = &mut self.art;
+        let made = self.sharp.make(|w, h, rgba| {
+            let texture = ShellHost::upload_rgba(&core.gl, w as i32, h as i32, rgba)?;
+            let id = register(core, assets, texture, w, h);
+            art.register((id, w, h));
+            Ok(id)
+        });
+        if made {
+            core.state.reset();
+        }
     }
 
     pub fn apply_bindings(&mut self, settings: &bfe_interface::Settings) {
@@ -318,19 +294,12 @@ impl Live {
         });
     }
 
-    pub fn set_theme(&mut self, theme: &str) {
-        let next = look(theme);
-        if next != self.look {
-            let roles = self.fonts[next].take().unwrap();
-            self.fonts[self.look] = Some(std::mem::replace(&mut self.art.fonts, roles));
-            self.screens.style = Style::for_theme(theme);
-            self.look = next;
-        }
-    }
 }
 
 #[derive(serde::Deserialize)]
 struct MapImages {
+    #[serde(default)]
+    world: String,
     #[serde(default)]
     textures: std::collections::HashMap<String, serde_json::Value>,
 }

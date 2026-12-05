@@ -270,7 +270,10 @@ impl Work {
                                 request,
                                 playlist_index,
                                 &super::battle::BotSettings::read(&snapshot.interface),
-                                &snapshot.player.profile_name,
+                                super::battle::IaPlayer {
+                                    name: &snapshot.player.profile_name,
+                                    career: snapshot.player.swbf2_career.map(|career| career.medals),
+                                },
                                 textures,
                                 move |prepared| {
                                     let _ = scene.send(Message::Scene(prepared));
@@ -395,6 +398,11 @@ impl Work {
             self.handover += 1;
         }
         self.handover >= 2
+    }
+
+    /// The battle is admitted and set up: only the loading screen's clock still runs.
+    pub fn ready(&self) -> bool {
+        self.ready.is_some()
     }
 
     pub fn handover(

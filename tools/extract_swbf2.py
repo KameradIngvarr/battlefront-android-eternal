@@ -40,7 +40,7 @@ from zero_model import (
     collect_models,
     swbf2_surface,
 )
-from zero_paths import GAME, PUBLIC, read_archive, resolve, write_text_lf
+from zero_paths import GAME, PUBLIC, read_archive as map_file, resolve, write_text_lf
 from zero_saber import bladeless_edges, saber_hilts
 from zero_scripts2 import script_chain, script_index, write_if_changed
 import zero_swbf2
@@ -50,6 +50,7 @@ from zero_texture import SWBF2_DECODABLE, collect_textures
 from zero_water import parse_water, water_textures
 from zero_weather import parse_weather, weather_textures
 from zero_world import (
+    CYLINDER,
     coll_meshes,
     instance_records,
     place_mesh,
@@ -111,6 +112,17 @@ PLAYABLE_SIDE_BASES = frozenset({
     "droid",
 })
 
+# The archives one run has mapped and the classes read from them: a map step reads the same map, armies and
+# shared archives for its geometry and again for each mission's sound.
+MAPPED = {}
+CLASSES = {}
+
+
+def read_archive(path):
+    key = Path(path)
+    if key not in MAPPED:
+        MAPPED[key] = map_file(path)
+    return MAPPED[key]
 
 
 # Classes whose model the side step also writes as a rig (craftrigs.*): the
@@ -136,6 +148,72 @@ def _prop_list(cls, key):
 def _prop(cls, key, default=None):
     vals = _prop_list(cls, key)
     return vals[-1] if vals else default
+
+
+_NON_GEOM_ATTACH_BASES = frozenset({"bush", "grasspatch", "leafpatch", "light", "godray"})
+
+
+def _attachments(cls):
+    """A class's (attached class, hardpoint) pairs in ODF order: each AttachOdf
+    names the class every AttachToHardPoint after it attaches until the next
+    AttachOdf."""
+    pairs = []
+    attached = None
+    for key, val in (cls or {}).get("props", ()):
+        folded = key.lower()
+        if folded == "attachodf":
+            attached = val
+        elif folded == "attachtohardpoint" and attached:
+            pairs.append((attached, val))
+    return pairs
+
+
+def _upright_xfrm(m):
+    """An attached prop's 12-float XFRM from its hardpoint matrix, standing
+    upright: the hardpoint gives position and yaw, not tilt."""
+    fx, fz = m[8], m[10]
+    span = math.sqrt(fx * fx + fz * fz)
+    if span < 1e-6:
+        fx, fz = m[0], m[2]
+        span = math.sqrt(fx * fx + fz * fz) or 1.0
+        fx, fz = -fz / span, fx / span
+    else:
+        fx, fz = fx / span, fz / span
+    return [fz, 0.0, -fx, 0.0, 1.0, 0.0, fx, 0.0, fz] + list(m[12:15])
+
+
+def _placed_attachments(records, classes_by_lower, skeletons_by_lower, folded_models):
+    """Expand geometry hung on a placed prop's hardpoints via AttachOdf into
+    placed instance records (e.g. Jabba on his bed, the rancor in its pit).
+    Foliage, lights and godrays stay excluded."""
+    found = []
+    for rec in records:
+        cls = classes_by_lower.get(rec["class"].lower())
+        if not cls:
+            continue
+        model = _prop(cls, "GeometryName", rec["class"])
+        skeleton = skeletons_by_lower.get(str(model).lower())
+        if not skeleton:
+            continue
+        hp_index = {n.lower(): i for i, n in enumerate(skeleton["names"])}
+        matrix = mat4(rec["xfrm"])
+        for attached, hardpoint in _attachments(cls):
+            kind = attached.strip()
+            if kind.lower().endswith(".odf"):
+                kind = kind[:-4]
+            kind = kind.lower()
+            attached_cls = classes_by_lower.get(kind)
+            idx = hp_index.get(hardpoint.strip().lower())
+            if not attached_cls or idx is None:
+                continue
+            if (attached_cls.get("base") or "").lower() in _NON_GEOM_ATTACH_BASES:
+                continue
+            geom = _prop(attached_cls, "GeometryName", kind)
+            if not (folded_models.get(kind) or folded_models.get(str(geom).lower())):
+                continue
+            m = mul(matrix, skeleton["model"][idx])
+            found.append({"name": "", "class": kind, "xfrm": _upright_xfrm(m), "props": []})
+    return found
 
 
 def _update_bounds(bounds, point):
@@ -350,7 +428,7 @@ def _collect_section_resources(archives_with_sections):
             c_meshes.setdefault(k.lower(), v)
         for k, v in prim_shapes(data, sections=sections).items():
             p_shapes.setdefault(k.lower(), v)
-    classes = zero_swbf2.class_catalog(archives_with_sections)
+    classes = zero_swbf2.class_catalog(archives_with_sections, CLASSES)
     return models, far_models, skeletons, textures, c_meshes, p_shapes, classes
 
 
@@ -483,35 +561,98 @@ MASK_ALL_BITS, MASK_VEHICLE, MASK_FLYER = 0x3F, 0x02, 0x20
 
 
 def collision_cleared(cls):
-    """The mask bits an object's class takes from its collision: the game
-    gives vehicles none of it for `VehicleCollision` CLEAR or NONE, and with
-    `UseVCollForFlyers` 1 flyers use that vehicle collision too (a hangar's
-    shield, which craft fly through and soldiers do not)."""
-    def last(key):
-        vals = [v for k, v in (cls or {}).get("props", ()) if k.lower() == key]
-        return (vals[-1] if vals else "").strip().lower()
-    if last("vehiclecollision") not in ("clear", "none"):
-        return 0
-    return MASK_VEHICLE | (MASK_FLYER if last("usevcollforflyers") == "1" else 0)
+    """The mask bits an object's class takes from collision pieces it does
+    not name: the game gives vehicles none of it for `VehicleCollision` CLEAR
+    or NONE, and with `UseVCollForFlyers` 1 flyers use that vehicle collision
+    too (a hangar's shield, which craft fly through and soldiers do not)."""
+    return collision_rules(cls, ())("")
 
 
-def _place_collision(model, matrix, meshes, shapes, skeleton, polys, cleared=0):
+# A class lists, per kind of thing, the collision pieces that thing meets:
+# its collision mesh (named CollisionMesh) and its primitives by name.
+COLLISION_KEYS = {"soldiercollision": 0x01, "vehiclecollision": 0x02, "buildingcollision": 0x04,
+                  "terraincollision": 0x08, "ordnancecollision": 0x10}
+
+
+def collision_pieces(model, meshes, shapes):
+    """The names a class's collision lists use for a model's pieces."""
+    names = ["collisionmesh"] if meshes.get(model) else []
+    return names + [str(shape.get("name") or "").lower() for shape in shapes.get(model, [])]
+
+
+def collision_rules(cls, pieces):
+    """For each collision piece (by name), the mask bits its object's class
+    takes away. As the game reads a class: a kind of thing that the class
+    names pieces for (`SoldierCollision`, `VehicleCollision`,
+    `BuildingCollision`, `TerrainCollision`, `OrdnanceCollision`) meets only
+    the named pieces, NONE or CLEAR leaves it none, and a kind the class does
+    not name meets every piece. `VehicleCollisionOnly` names a piece for
+    vehicles and takes it from soldiers and ordnance. A name that is not one
+    of the model's pieces is ignored. With `UseVCollForFlyers` 1 flyers meet
+    what vehicles meet."""
+    known = set(pieces)
+    sets = {}
+    flyers = False
+    for key, value in (cls or {}).get("props", ()):
+        key = key.lower()
+        value = str(value).strip().lower()
+        if key in COLLISION_KEYS:
+            bit = COLLISION_KEYS[key]
+            if value in ("none", "clear"):
+                sets[bit] = set()
+            elif value in known:
+                sets.setdefault(bit, set()).add(value)
+        elif key == "vehiclecollisiononly" and value in known:
+            sets.setdefault(MASK_VEHICLE, set()).add(value)
+            for bit in (COLLISION_KEYS["soldiercollision"], COLLISION_KEYS["ordnancecollision"]):
+                sets[bit] = (sets[bit] if bit in sets else set(known)) - {value}
+        elif key == "usevcollforflyers":
+            flyers = value == "1"
+
+    def cleared(name):
+        bits = 0
+        for bit, named in sets.items():
+            if name not in named:
+                bits |= bit
+        if flyers and bits & MASK_VEHICLE:
+            bits |= MASK_FLYER
+        return bits
+    return cleared
+
+
+def cylinder_segments(kind, size):
+    """Side count for a 2005 cylinder primitive so inscribed chords stay within
+    3 cm of the authored radius (a 90 m platform cylinder with 16 sides cuts
+    1.73 m off its rim and opens a void gap at bridge seams)."""
+    if kind != CYLINDER or not size or size[0] <= 0.03:
+        return 16
+    r = float(size[0])
+    c = max(-1.0, 1.0 - 0.03 / r)
+    n = math.ceil(math.pi / atan2(math.sqrt(max(0.0, 1.0 - c * c)), c))
+    return max(16, min(128, n))
+
+
+def _place_collision(model, matrix, meshes, shapes, skeleton, polys, cls=None):
     # Keep the archive mask per triangle for soldier, flyer and vehicle queries,
-    # less the bits the object's class takes away.
+    # less the bits the object's class takes from that piece.
     masks = polys.setdefault("masks", bytearray())
+    cleared = collision_rules(cls, collision_pieces(model, meshes, shapes))
 
-    def own(mask):
-        return ((mask or MASK_ALL_BITS) & ~cleared) & 0xFF if cleared else mask
+    def own(mask, name):
+        bits = cleared(name)
+        return ((mask or MASK_ALL_BITS) & ~bits) & 0xFF if bits else mask
     for positions, faces, mask in meshes.get(model, []):
         place_mesh(positions, faces, matrix, polys)
-        masks.extend(bytes([own(mask)]) * (len(polys["poly"]) - len(masks)))
+        masks.extend(bytes([own(mask, "collisionmesh")]) * (len(polys["poly"]) - len(masks)))
     for shape in shapes.get(model, []):
         local = shape["matrix"]
         parent = shape.get("parent")
         if skeleton and parent in skeleton["names"]:
             local = mul(skeleton["model"][skeleton["names"].index(parent)], local)
-        place_shape(shape["kind"], shape["size"], mul(matrix, local), polys)
-        masks.extend(bytes([own(shape.get("mask", 0))]) * (len(polys["poly"]) - len(masks)))
+        segs = cylinder_segments(shape["kind"], shape["size"])
+        place_shape(shape["kind"], shape["size"], mul(matrix, local), polys, segments=segs)
+        name = str(shape.get("name") or "").lower()
+        masks.extend(bytes([own(shape.get("mask", 0), name)]) * (len(polys["poly"]) - len(masks)))
 
 
 def _build_geometry_and_collision(
@@ -576,7 +717,7 @@ def _build_geometry_and_collision(
             if coll_key in c_meshes or coll_key in p_shapes:
                 skel = skeletons_by_lower.get(coll_key)
                 before = len(polys["idx"])
-                _place_collision(coll_key, matrix, c_meshes, p_shapes, skel, polys, collision_cleared(cls))
+                _place_collision(coll_key, matrix, c_meshes, p_shapes, skel, polys, cls)
                 if len(polys["idx"]) > before:
                     placed_coll += 1
 
@@ -1031,9 +1172,12 @@ def extract_map_swbf2(name, shared, sides=(), sky_sub=None, manifest=None, manif
     variant_keys = {"DestroyedGeometryName", "UnbuiltGeometryName", "ChunkGeometryName",
                     "CarriedGeometryName", "DroppedInLandingZoneGeometryName", "HoloImageGeometry"}
     live_model_names = set()
+    # The class whose collision lists a live model's pieces follow: that of the earliest placed object drawn with it.
+    live_model_class = {}
     for obj in all_placed:
         cls = classes_by_lower.get(obj["class"].lower(), {})
         model = (obj.get("model") or obj["class"]).lower()
+        live_model_class.setdefault(model, cls)
         if model in folded_models:
             live_model_names.add(model)
         for key, reference in cls.get("props", ()):
@@ -1067,7 +1211,8 @@ def extract_map_swbf2(name, shared, sides=(), sky_sub=None, manifest=None, manif
     for mname in live_model_names:
         if mname in c_meshes or mname in p_shapes:
             start_tri = len(prop_polys["idx"]) // 3
-            _place_collision(mname, IDENTITY, c_meshes, p_shapes, skeletons_by_lower.get(mname), prop_polys)
+            _place_collision(mname, IDENTITY, c_meshes, p_shapes, skeletons_by_lower.get(mname), prop_polys,
+                             live_model_class.get(mname))
             end_tri = len(prop_polys["idx"]) // 3
             if end_tri > start_tri:
                 prop_coll[mname] = {"firstTriangle": start_tri, "triangleCount": end_tri - start_tri}
@@ -1135,6 +1280,8 @@ def extract_map_swbf2(name, shared, sides=(), sky_sub=None, manifest=None, manif
         "textures": texture_paths,
         "sky": texture_paths.get(sky_texture),
         "skySource": sky_source,
+        # The sky draws the game's star field when its dome settings have a Stars block.
+        "stars": bool(section(dome_info, "Stars")),
         "spawns": base_sec["paths"],
         "paths": base_sec["pathsDetail"],
         "regions": base_regions,
@@ -1795,7 +1942,119 @@ def extract_common_swbf2(shared):
     }))
     if cloth_by_model:
         write_text_lf(out / "cloth.json", json.dumps(cloth_by_model))
+    # The sun each map draws in its sky, from the maps' own archives.
+    from zero_sun import write_suns
+    write_suns(GAME, PUBLIC)
     print(f"  swbf2 common: fonts={len(fonts)} anim_banks={len(anim_banks)} zaf={len(anim_skeletons)} cloth={sum(len(v) for v in cloth_by_model.values())}", flush=True)
+
+
+def piece_models(units):
+    """The models (ChunkGeometryName, lower case) a side's units come apart in and their death
+    explosions throw, from a prepared units.json's classes."""
+    names = set()
+    for d in (units or {}).values():
+        for k, v in [*(d.get("properties") or ()), *((d.get("explosion") or {}).get("properties") or ())]:
+            if k.lower() == "chunkgeometryname" and isinstance(v, str) and v.split():
+                names.add(v.split()[0].lower())
+    return names
+
+
+def pickup_models(units, classes):
+    """The models (GeometryName, lower case) of the power-ups a side's soldiers drop at their death
+    (DropItemClass), from a prepared units.json's classes and the side's class tables (classes.json)."""
+    table = {name.lower(): entry for name, entry in ((classes or {}).get("entc") or {}).items()}
+    names = set()
+    for d in (units or {}).values():
+        for k, v in d.get("properties") or ():
+            if k.lower() != "dropitemclass" or not isinstance(v, str):
+                continue
+            current, geometry, seen = v.strip().lower(), None, set()
+            while current in table and current not in seen and geometry is None:
+                seen.add(current)
+                entry = table[current]
+                found = [value for key, value in entry.get("properties") or () if key.lower() == "geometryname"]
+                geometry = found[-1] if found else None
+                current = str(entry.get("base") or "").lower()
+            if isinstance(geometry, str) and geometry.split():
+                names.add(geometry.split()[0].lower())
+    return names
+
+
+def extract_pieces_swbf2(side, shared):
+    """The pieces a side's droids, droidekas and hulls come apart in, and the ones their death
+    explosions throw, with the textures the side's folder lacks, into PUBLIC/pieces/<side>/ (chunks.json last, written
+    even when the side has none). Presentation only and outside the side's own folder: a copy
+    prepared before the pieces existed gets them without preparing its side again. Reads the
+    prepared side's units.json for its classes. The models of the power-ups its soldiers drop
+    (pickup_models, from its classes.json) are in the same pack, and pickups.json, written after
+    chunks.json, names them: a pack built before they were has no pickups.json and is built again."""
+    from extract import side_archive, write_meshes, write_textures
+
+    units_file = json.loads((PUBLIC / "sides" / side / "units.json").read_text(encoding="utf-8"))
+    classes_path = PUBLIC / "sides" / side / "classes.json"
+    classes = json.loads(classes_path.read_text(encoding="utf-8")) if classes_path.exists() else {}
+    pickups = pickup_models(units_file.get("units"), classes)
+    wanted = piece_models(units_file.get("units")) | pickups
+    out = PUBLIC / "pieces" / side
+    out.mkdir(parents=True, exist_ok=True)
+    records, tex_paths = {}, {}
+    if wanted:
+        data = read_archive(side_archive(side))
+        selected = [n for n in units_file.get("requested") or () if isinstance(n, str)]
+        sources = [(data, zero_swbf2.package_sections(data, selected))]
+        sources += [(sdata, list(iter_all_archives(sdata))) for sdata in shared]
+        models, skeletons, textures = {}, {}, {}
+        for sdata, sections in sources:
+            collect_models(sdata, models, skeletons, sections=sections, swbf2=True)
+            collect_textures(sdata, textures, sections=sections, decodable=SWBF2_DECODABLE)
+        _fix_material_textures((models,), textures)
+        folded = {k.lower(): v for k, v in models.items()}
+        names = sorted(n for n in wanted if n in folded)
+        if names:
+            records = write_meshes(folded, names, out, "chunks", swbf2=True)
+            # Only the textures the side's own folder lacks: the game finds the rest there.
+            side_has = {name.lower() for name in units_file.get("textures") or {}}
+            used = {part[k] for parts in records.values() for part in parts for k in ("texture", "bump")
+                    if part.get(k) and part[k].lower() not in side_has}
+            tex_paths = _write_textures_once(write_textures, textures, used, out / "textures")
+    write_text_lf(out / "chunks.json", json.dumps({"models": records, "textures": tex_paths}))
+    write_text_lf(out / "pickups.json", json.dumps({"models": sorted(n for n in pickups if n in records)}))
+    print(f"  swbf2 pieces {side}: models={len(records)} textures={len(tex_paths)} "
+          f"pickups={sum(n in records for n in pickups)}", flush=True)
+
+
+def extract_energy_swbf2(name, shared):
+    """The pulse values of a map's energy materials (the game pulses their colour between a floor
+    brightness and full at a speed, both bytes of the material), into PUBLIC/energy/<name>.json,
+    one row per (texture, material flags) as the map's world meshes and prop segments name them.
+    Presentation only and outside the map's folder: a copy prepared before it existed gets it
+    without preparing the map again; written even when the map has none (it marks the step done)."""
+    import zero_model
+    from extract import map_archive
+
+    data = read_archive(map_archive(name))
+    sources = [(data, list(iter_all_archives(data)))]
+    sources.extend((d, list(iter_all_archives(d))) for d in shared)
+    models = {}
+    zero_model.KEEP_ENERGY_PARAMS = True
+    try:
+        for sdata, sections in sources:
+            collect_models(sdata, models, {}, sections=sections, swbf2=True)
+    finally:
+        zero_model.KEEP_ENERGY_PARAMS = False
+    rows = {}
+    for model in sorted(models, key=str.lower):
+        for part in models[model]:
+            material = part.get("material") or {}
+            params, texture = material.get("energy"), part.get("texture")
+            if params and texture:
+                # The earliest definition of a texture and flags wins, as for the models.
+                rows.setdefault((texture.lower(), material.get("swbf2Flags", 0)), params)
+    out = PUBLIC / "energy"
+    out.mkdir(parents=True, exist_ok=True)
+    table = [{"texture": t, "flags": f, "floor": p[0], "speed": p[1]} for (t, f), p in sorted(rows.items())]
+    write_text_lf(out / f"{name}.json", json.dumps({"version": 1, "materials": table}))
+    print(f"  swbf2 energy {name}: materials={len(table)}", flush=True)
 
 
 def run_extraction(args):
@@ -1806,7 +2065,8 @@ def run_extraction(args):
     only = "map" if args.skip_shared else args.only
     manifests = [zero_family.preparation_manifest(json.loads(path.read_text(encoding="utf-8")))
                  for path in args.manifest or ()]
-    if not manifests and only not in ("side", "common") and args.map in OPENING_MISSIONS:
+    # The haze reads the world alone: no mission record is needed for it.
+    if not manifests and only not in ("side", "common", "haze") and args.map in OPENING_MISSIONS:
         if zero_family.script_tool() or not args.side:
             manifests = [opening_manifest(args.map)]
     manifest = manifests[0] if manifests else None
@@ -1822,6 +2082,18 @@ def run_extraction(args):
         return 0
 
     shared = shared_archives()
+    if only == "water":
+        extract_water_swbf2(args.map, shared)
+        encode_optional([PUBLIC / "water" / args.map])
+        return 0
+    if only == "attached":
+        extract_attached_swbf2(args.map, shared)
+        encode_optional([PUBLIC / "attached" / args.map])
+        return 0
+    if only == "haze":
+        extract_haze_swbf2(args.map, shared)
+        encode_optional([PUBLIC / "haze" / args.map])
+        return 0
     # A mod's armies take their parent classes from the game's armies its missions read, as the
     # game's one table of loaded classes gives them (tools/zero_mod2.py).
     shared += [read_archive(Path(p)) for p in os.environ.get("BFE_MOD_PARENTS", "").split(os.pathsep) if p.strip()]
@@ -1834,9 +2106,17 @@ def run_extraction(args):
                     name for m in manifests or [{}] for name in classes_from_manifest(m, side)))
                 previous = PUBLIC / "sides" / side / "units.json"
                 if only is None and requested and previous.exists():
-                    requested = list(dict.fromkeys([*json.loads(previous.read_text()).get("requested", []), *requested]))
+                    requested = list(dict.fromkeys([*json.loads(previous.read_text(encoding="utf-8")).get("requested", []), *requested]))
                 extract_side_swbf2(side, requested, shared, manifest=manifest)
                 encode_optional([PUBLIC / "sides" / side])
+    if only == "energy":
+        extract_energy_swbf2(args.map, shared)
+        return 0
+    if only == "pieces":
+        for side in sides:
+            extract_pieces_swbf2(side, shared)
+            encode_optional([PUBLIC / "pieces" / side])
+        return 0
     if only in (None, "map"):
         extract_map_swbf2(args.map, shared, sides, sky_sub=args.sky_sub, manifests=manifests)
         encode_optional([PUBLIC / "maps" / args.map])
@@ -1848,6 +2128,209 @@ def run_extraction(args):
             extract_common_swbf2(shared)
             encode_optional([PUBLIC / "common"])
     return 0
+
+
+def standalone_water(data):
+    """The water of a world whose terrain chunk holds a water layer but no terrain grid (Jabba's
+    Palace's cistern, Kamino's sea, the Death Star's pool), or None. The map step reads a world's
+    water only beside its terrain, so these come from here, into their own folder."""
+    base = zero_swbf2.world_sections(data, "", keep_unnamed=True)["base"]
+    if base is None:
+        return None
+    for t, b, e in chunks(data, *base["range"]):
+        if t == b"tern":
+            if parse_terrain(data, b, e) is not None:
+                return None
+            return parse_water(data, b, e, configs(data, b"fx__"))
+    return None
+
+
+def extract_water_swbf2(name, shared):
+    """water/<name>/water.json: the water a map's own record lacks (standalone_water) with the
+    textures it names, written last so it marks the step done; `{"water": null}` when there is none."""
+    from extract import map_archive, write_textures
+
+    out = PUBLIC / "water" / name
+    out.mkdir(parents=True, exist_ok=True)
+    data = read_archive(map_archive(name))
+    water = standalone_water(data)
+    record = {"water": water}
+    if water:
+        textures = {}
+        for source in [data, *shared]:
+            collect_textures(source, textures, decodable=SWBF2_DECODABLE)
+        record["textures"] = _write_textures_once(write_textures, textures, water_textures(water), out / "textures")
+        print(f"water {name}: {len(water['cells'])} cells at {water['height']:g}, "
+              f"{len(record['textures'])} textures", flush=True)
+    write_text_lf(out / "water.json", json.dumps(record, sort_keys=True, separators=(",", ":")))
+
+
+def extract_attached_swbf2(name, shared):
+    """attached/<name>/props.json: drawing-only geometry hung on placed props via AttachOdf
+    (Jabba on his bed, the rancor in its pit), with its skeletons, skinning attributes and any
+    textures the map folder lacks. Written outside maps/<name>/ so gameplay files and the content
+    fingerprint stay unchanged; props.json is written last as the completion marker."""
+    from extract import map_archive, write_meshes, write_textures
+
+    out = PUBLIC / "attached" / name
+    out.mkdir(parents=True, exist_ok=True)
+    data = read_archive(map_archive(name))
+    ws = zero_swbf2.world_sections(data, name, keep_unnamed=True)
+    map_ranges = [sec["range"] for sec in [ws["base"], *ws["layers"].values()] if sec is not None]
+    sources = [(data, map_ranges)]
+    sources += [(sdata, list(iter_all_archives(sdata))) for sdata in shared]
+    models, _, skeletons, textures, _, _, classes = _collect_section_resources(sources)
+    _fix_material_textures((models,), textures)
+    classes_by_lower = {}
+    for class_id in classes["entc"]:
+        resolved = zero_swbf2.resolve_class("entc", class_id, classes)
+        classes_by_lower[class_id] = {**resolved, "base": resolved["engineBase"]}
+    folded_models = {k.lower(): v for k, v in models.items()}
+    skeletons_by_lower = {k.lower(): v for k, v in skeletons.items()}
+
+    attached_records = []
+    if ws["base"] is not None:
+        base_records = []
+        for _, wb, we in ws["base"]["worlds"]:
+            base_records.extend(instance_records(data, wb, we, zero_swbf2.property_name))
+        for rec in _placed_attachments(base_records, classes_by_lower, skeletons_by_lower, folded_models):
+            attached_records.append((None, rec))
+    for lname, lsec in sorted(ws["layers"].items()):
+        l_records = []
+        for _, wb, we in lsec["worlds"]:
+            l_records.extend(instance_records(data, wb, we, zero_swbf2.property_name))
+        for rec in _placed_attachments(l_records, classes_by_lower, skeletons_by_lower, folded_models):
+            attached_records.append((lname, rec))
+
+    instances = []
+    live_model_names = set()
+    for layer, rec in attached_records:
+        cls = classes_by_lower.get(rec["class"].lower(), {})
+        geom = str(_prop(cls, "GeometryName", rec["class"])).lower()
+        mname = geom if geom in folded_models else rec["class"].lower()
+        if mname not in folded_models:
+            continue
+        live_model_names.add(mname)
+        matrix = mat4(rec["xfrm"])
+        props_pairs = [[zero_swbf2.ODF_SPELLINGS.get(k.lower(), k), v] for k, v in cls.get("props", ())]
+        inst = {
+            "name": "",
+            "class": rec["class"],
+            "base": (cls.get("base") or "prop").lower(),
+            "model": mname,
+            "matrix": matrix,
+            "position": [round(matrix[12], 4), round(matrix[13], 4), round(matrix[14], 4)],
+            "properties": props_pairs,
+        }
+        if layer is not None:
+            inst["layer"] = layer
+        instances.append(inst)
+
+    live_model_names = sorted(live_model_names)
+    prop_mesh_records, prop_attributes, tex_paths = {}, {"skeletons": {}}, {}
+    if live_model_names:
+        live_models = {mname: folded_models[mname] for mname in live_model_names}
+        map_has = set()
+        map_json_path = PUBLIC / "maps" / name / "map.json"
+        if map_json_path.is_file():
+            try:
+                map_has = {k.lower() for k in json.loads(map_json_path.read_text(encoding="utf-8")).get("textures") or {}}
+            except (OSError, ValueError):
+                map_has = set()
+        wanted_tex = {
+            part[k]
+            for parts in live_models.values()
+            for part in parts
+            for k in ("texture", "bump")
+            if part.get(k) and part[k].lower() not in map_has
+        }
+        prop_mesh_records = write_meshes(live_models, live_model_names, out, "props", swbf2=True)
+        prop_attributes = _write_prop_attributes(live_models, prop_mesh_records, skeletons_by_lower, out)
+        tex_paths = _write_textures_once(write_textures, textures, wanted_tex, out / "textures")
+    write_text_lf(out / "props.json", json.dumps({
+        "family": "swbf2",
+        "models": prop_mesh_records,
+        **prop_attributes,
+        "textures": tex_paths,
+        "instances": instances,
+    }))
+    print(f"  swbf2 attached {name}: instances={len(instances)} models={len(prop_mesh_records)} "
+          f"textures={len(tex_paths)}", flush=True)
+
+
+# The name hash of the sky's height fog range (SkyInfo), which the shared name table lacks.
+HEIGHT_FOG_KEY = "d6c706f2"
+
+
+def haze_swbf2(data, records, classes_by_lower):
+    """A 2005 world's haze in the 2004 world's form (zero_atmosphere): the fx config's FogCloud band
+    and the dusteffect objects placed, each copy with the layer it is placed in (None: the base
+    world). `records` is [(layer, record)]; a class's settings are read without regard to case,
+    as the 2005 game hashes them."""
+    from zero_atmosphere import DUST, dust_class, fog_cloud
+
+    spelled = {key.lower(): key for key in DUST}
+    kinds, instances = {}, []
+    for layer, record in records:
+        cls = classes_by_lower.get(record["class"].lower())
+        if not cls or (cls.get("base") or "").lower() != "dusteffect":
+            continue
+        kind = record["class"].lower()
+        if kind not in kinds:
+            kinds[kind] = dust_class({"props": [(spelled.get(str(k).lower(), k), v) for k, v in cls.get("props", ())]})
+        if kinds[kind]["count"]:
+            placed = {"class": kind, "position": [float(c) for c in record["xfrm"][9:12]]}
+            if layer is not None:
+                placed["layer"] = layer
+            instances.append(placed)
+    used = {i["class"] for i in instances}
+    dust = {"classes": {k: v for k, v in sorted(kinds.items()) if k in used}, "instances": instances} if instances else None
+    found = {"fogCloud": fog_cloud(configs(data, b"fx__")), "dust": dust}
+    return found if any(found.values()) else None
+
+
+def extract_haze_swbf2(name, shared):
+    """haze/<name>/haze.json: the map's haze (the FogCloud band and the placed dust, mist and cloud
+    objects) with the textures it names, drawing only. Written outside maps/<name>/ so the battle's
+    files and the content fingerprint stay as prepared; haze.json is written last and marks the
+    step done (`{"atmosphere": null}` on a map with no haze)."""
+    from extract import map_archive, write_textures
+    from zero_atmosphere import atmosphere_textures
+
+    out = PUBLIC / "haze" / name
+    out.mkdir(parents=True, exist_ok=True)
+    data = read_archive(map_archive(name))
+    ws = zero_swbf2.world_sections(data, name, keep_unnamed=True)
+    classes = _collect_section_resources(
+        [(data, [sec["range"] for sec in [ws["base"], *ws["layers"].values()] if sec is not None])]
+        + [(sdata, list(iter_all_archives(sdata))) for sdata in shared])[6]
+    classes_by_lower = {}
+    for class_id in classes["entc"]:
+        resolved = zero_swbf2.resolve_class("entc", class_id, classes)
+        classes_by_lower[class_id.lower()] = {**resolved, "base": resolved["engineBase"]}
+    records = []
+    for layer, sec in [(None, ws["base"]), *sorted(ws["layers"].items())]:
+        for _, wb, we in (sec or {}).get("worlds", ()):
+            records.extend((layer, rec) for rec in instance_records(data, wb, we, zero_swbf2.property_name))
+    atmosphere = haze_swbf2(data, records, classes_by_lower)
+    record = {"atmosphere": atmosphere}
+    # The sky's second fog range (a setting the shared name table does not name): fog by height, two
+    # heights, clear above the higher and full below the lower, in the sky's FogColor; the game fogs every
+    # world vertex by the thicker of it and the distance fog. Dagobah and Mustafar set it.
+    sky_info = [entry for config in configs(data, b"sky_") for entry in section(config, "SkyInfo")]
+    height_fog = value(sky_info, HEIGHT_FOG_KEY)
+    if height_fog and len(height_fog) >= 2 and all(isinstance(v, float) for v in height_fog[:2]):
+        record["fogHeight"] = [float(height_fog[0]), float(height_fog[1])]
+    if atmosphere:
+        textures = {}
+        for source in [data, *shared]:
+            collect_textures(source, textures, decodable=SWBF2_DECODABLE)
+        record["textures"] = _write_textures_once(write_textures, textures, atmosphere_textures(atmosphere), out / "textures")
+    dust = (atmosphere or {}).get("dust") or {}
+    print(f"  swbf2 haze {name}: fog band={bool((atmosphere or {}).get('fogCloud'))} "
+          f"dust classes={len(dust.get('classes') or {})} placed={len(dust.get('instances') or [])} "
+          f"textures={len(record.get('textures') or {})} height fog={record.get('fogHeight')}", flush=True)
+    write_text_lf(out / "haze.json", json.dumps(record, sort_keys=True, separators=(",", ":")))
 
 
 def write_mission_audio(map_id, manifest, sides):
@@ -1875,7 +2358,8 @@ def write_mission_audio(map_id, manifest, sides):
             sources.append((read_archive(path), ()))
     result = write_audio(map_id, manifest["script"], calls, sides, data, armies, ingame,
                          class_sections=sources, world_spans=world_spans, mission_reader=zero_sound2.mission_audio,
-                         config_reader=zero_sound2.config_objects, class_reader=zero_sound2.class_sounds,
+                         config_reader=zero_sound2.config_objects,
+                         class_reader=lambda *read: zero_sound2.class_sounds(*read, memo=CLASSES),
                          own_record=True)
     if result is None:
         raise ValueError(f"{map_id}: could not extract the mission's sound bank")

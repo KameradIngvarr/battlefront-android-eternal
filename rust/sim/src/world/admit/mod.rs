@@ -83,9 +83,15 @@ pub struct Bots {
     pub tier: u8,
     pub scale_percent: u8,
     pub friendly_fire: bool,
+    /// The host's spawn protection in whole seconds (the 2004 game's Spawn Invincibility,
+    /// 0 to 10): a player's soldier takes no damage for this long after it enters. 0, the
+    /// default, is none, and is left out of a written record so one stays as it was.
+    #[serde(default, skip_serializing_if = "no_spawn_protection")]
+    pub spawn_protection: u8,
 }
+fn no_spawn_protection(seconds: &u8) -> bool { *seconds == 0 }
 impl Default for Bots {
-    fn default() -> Self { Self { fielded: true, tier: 2, scale_percent: 100, friendly_fire: true } }
+    fn default() -> Self { Self { fielded: true, tier: 2, scale_percent: 100, friendly_fire: true, spawn_protection: 0 } }
 }
 impl Bots {
     /// SetUnitCount's multiplier: none at all when no bots are fielded.
@@ -100,7 +106,7 @@ impl Bots {
     pub fn read(mode: &str, difficulty: &str, size: &str) -> Self {
         let tier = match difficulty.to_ascii_lowercase().as_str() { "easy" => 1, "hard" => 3, _ => 2 };
         let scale_percent = match size { "large" => 75, "small" => 50, _ => 100 };
-        Self { fielded: mode != "off", tier, scale_percent, friendly_fire: true }
+        Self { fielded: mode != "off", tier, scale_percent, friendly_fire: true, spawn_protection: 0 }
     }
 }
 impl Options {
@@ -353,10 +359,11 @@ mod bot_settings {
         assert_eq!(named.query(), "?map=kam9&side=all&era=gcw&ai=classic&seed=1&family=swbf2&mode=hunt");
     }
 
-    #[test]
-    fn swbf2_family_admission_wires_explosions_moving_props_and_network_entry() {
-        use crate::abi::context::Context;
-        use bfe_content::{files::MemFiles, zero_hash, GameFamily};
+    /// A small 2005 battle on a Space-style map (no terrain): a moving ship,
+    /// a crate, one Republic soldier with a rocket, a guided droid and a
+    /// detpack.
+    fn bay_files() -> bfe_content::files::MemFiles {
+        use bfe_content::{files::MemFiles, zero_hash};
 
         let f32b = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let u32b = |xs: &[u32]| -> Vec<u8> { xs.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -522,9 +529,12 @@ mod bot_settings {
         );
         files.insert("sides/rep/actors/demo_rig.bin", f32b(&[0.0; 27]));
         files.insert("sides/rep/actors/demo_rig_index.bin", u32b(&[0, 1, 2]));
+        files
+    }
 
-        let opts = super::Options {
-            family: GameFamily::Swbf2,
+    fn bay_options() -> super::Options {
+        super::Options {
+            family: bfe_content::GameFamily::Swbf2,
             mode: "ass".into(),
             map: "bay1".into(),
             side: "rep".into(),
@@ -536,7 +546,15 @@ mod bot_settings {
             name: None,
             bots: Bots::default(),
             ..super::Options::default()
-        };
+        }
+    }
+
+    #[test]
+    fn swbf2_family_admission_wires_explosions_moving_props_and_network_entry() {
+        use crate::abi::context::Context;
+        use bfe_content::GameFamily;
+        let files = bay_files();
+        let opts = bay_options();
 
         // 1. Local admission: single moving body for animated ship, single fixed body for crate,
         //    and both rocket + detpack explosions admitted into world.ordnance + content_tables_files_for_family.
@@ -615,5 +633,212 @@ mod bot_settings {
                 assert!(rows::battle::stock::id_limit(w, GameFamily::Swbf1) > most);
             })
             .unwrap();
+        // 3. 2005 destructible buildings are admitted as ObjectiveTargets with
+        //    live AI target entries whose team follows SetProperty("Team", ...).
+        ctx.owned(|w| {
+            let id = crate::units::f3_props::building_target_id_in(&w.units, 0)
+                .expect("destructablebuilding must receive a registry target id");
+            let member = w.sim.store.units.by_id(id).expect("registry member for destructablebuilding");
+            assert!(matches!(member, crate::gen::Member::ObjectiveTarget(_)));
+            let battle = w.ai.battle().expect("AI battle prepared");
+            let obj = battle
+                .state
+                .queries
+                .object(&battle.state.entities, member)
+                .expect("AI target query must resolve destructablebuilding");
+            let entity = battle.state.entities.get(obj).expect("ObjectiveEntry entity");
+            assert!(matches!(entity, crate::ai::owned::entities::Entity::ObjectiveEntry(_)));
+            // Initial team is 0; SetProperty("Team", 2) must propagate to AI scene.
+            crate::units::f3_props::rule_property(
+                w,
+                0,
+                crate::battle::rules::objects::ObjectProperty::Team(2.0),
+            )
+            .unwrap();
+            let battle = w.ai.battle().unwrap();
+            let live = crate::battle::f4::live_if(&w.battle).unwrap();
+            let target = match entity {
+                crate::ai::owned::entities::Entity::ObjectiveEntry(r) => crate::gen::RepairTarget::Building(r),
+                _ => unreachable!(),
+            };
+            let view = battle
+                .state
+                .buildings
+                .combat(&live.buildings, Some(&live.traps), target, true)
+                .expect("combat view for ObjectiveEntry");
+            assert_eq!(view.team, 2.0, "SetProperty Team must reach AI building target");
+        })
+        .unwrap();
+    }
+
+    // A 2005 ground map's supply droid sets off the explosion its class
+    // names when it is destroyed, as the game's own does: the blast is
+    // admitted with the droid as its owner and has a combat id for the wire,
+    // so it deals its damage and is seen and heard.
+    #[test]
+    fn a_2005_ground_buildings_explosion_name_is_admitted_as_its_blast() {
+        use crate::abi::context::Context;
+        use bfe_content::GameFamily;
+        let f32b = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let u32b = |xs: &[u32]| -> Vec<u8> { xs.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let mut files = bay_files();
+        files.insert("maps/bay1/terrain_collision.bin", f32b(&[-40.0, 0.0, -40.0, 40.0, 0.0, -40.0, -40.0, 0.0, 40.0, 40.0, 0.0, 40.0]));
+        files.insert("maps/bay1/terrain_collision_index.bin", u32b(&[0, 1, 2, 1, 3, 2]));
+        files.insert(
+            "maps/bay1/props.json",
+            br#"{
+                "family": "swbf2",
+                "models": {"health_droid": [{"vertexOffset":0,"vertexCount":3,"indexOffset":0,"indexCount":3,"texture":""}]},
+                "collision": {"health_droid": {"firstTriangle": 0, "triangleCount": 1}},
+                "instances": [
+                    {"name":"droid1","class":"droid_cls","base":"powerupstation","model":"health_droid","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,-10,0,0,1],"properties":[["Team","0"]]}
+                ]
+            }"#
+            .to_vec(),
+        );
+        files.insert(
+            "maps/bay1/map.json",
+            br#"{
+                "family": "swbf2",
+                "bounds": {"min": [-100, -50, -100], "max": [100, 50, 100]},
+                "wireBounds": {"min": [-120, -60, -120], "max": [120, 60, 120]},
+                "meshes": [], "lights": [], "regions": [], "deathRegions": [], "paths": [],
+                "spawns": {"sp_blue": [[0, 1, 0, 0]]},
+                "commandPosts": [{"name":"cp1","team":1,"spawnPath":"sp_blue","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,1,0,1]}],
+                "classes": {"droid_cls": {"base": "powerupstation", "properties": [["MaxHealth","200"],["SoldierHealth","25.0"],["ExplosionName","droid_exp"]]}},
+                "missions": {"bay1c_ass": {"layers": [], "sides": {"rep": ["bay_demo"]}}},
+                "layers": {}
+            }"#
+            .to_vec(),
+        );
+        // The blast's class inherits from a parent, as the game's classes do.
+        files.insert(
+            "maps/bay1/classes.json",
+            br#"{
+                "expc": {
+                    "droid_exp_root": {"name": "droid_exp_root", "base": "explosion", "properties": [["Damage","20.0"],["DamageRadius","2.0"],["ArmorScale","5.0"]]},
+                    "droid_exp": {"name": "droid_exp", "base": "droid_exp_root", "properties": [["HealthScale","1.0"],["SoundProperty","small_exp defer"]]}
+                }
+            }"#
+            .to_vec(),
+        );
+        let opts = bay_options();
+        let ctx = Context::new();
+        let admitted = ctx.world_admit_for_family(&files, GameFamily::Swbf2, &opts, Some("bay1c_ass"), false).unwrap();
+        let exps = ctx.world_explosion_defs().unwrap();
+        let owned = ctx.explosion_owners().unwrap();
+        let blast = owned
+            .iter()
+            .find(|o| matches!(o.owner, crate::abi::context_step::ExplosionOwner::Building(0)))
+            .expect("the droid owns its ExplosionName blast");
+        let (damage, _, radius) = exps[blast.explosion as usize];
+        assert_eq!((damage, radius), (20.0, 2.0), "the blast is the class's, its parent's numbers inherited");
+        let (exp_ids, _) =
+            crate::host::content_tables_files_for_family(&ctx, &files, GameFamily::Swbf2, &opts, Some("bay1c_ass"), admitted.handles.store_source)
+                .unwrap();
+        assert!(exp_ids.get(blast.explosion as usize).is_some_and(|&id| id > 0), "the blast has a combat id for the wire");
+        assert_eq!(crate::host::unmapped_explosions(&ctx, admitted.handles.store_source, &exp_ids).unwrap(), Vec::<usize>::new());
+    }
+
+    // On a 2005 map without terrain (Space or interior ground maps like Coruscant
+    // and Mygeeto), an armedbuilding starting unbuilt must not fire a fake Tick-1
+    // BuildingDestroyed event, and a turret naming its blast with the hashed
+    // ExplosionDestruct key (8a323f32) must receive its death_explosion.
+    fn bay_turret_files() -> bfe_content::files::MemFiles {
+        let mut files = bay_files();
+        files.insert(
+            "maps/bay1/props.json",
+            br#"{
+                "family": "swbf2",
+                "models": {
+                    "turret_built": [{"vertexOffset":0,"vertexCount":3,"indexOffset":0,"indexCount":3,"texture":""}],
+                    "turret_pad": [{"vertexOffset":0,"vertexCount":3,"indexOffset":0,"indexCount":3,"texture":""}]
+                },
+                "collision": {
+                    "turret_built": {"firstTriangle": 0, "triangleCount": 1},
+                    "turret_pad": {"firstTriangle": 0, "triangleCount": 1}
+                },
+                "instances": [
+                    {"name":"pad_turret","class":"unbuilt_gun","base":"armedbuilding","model":"turret_built","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,-10,0,0,1],"properties":[["Team","0"]]},
+                    {"name":"heavy_turret","class":"heavy_gun","base":"armedbuilding","model":"turret_built","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,10,0,0,1],"properties":[["Team","0"]]}
+                ]
+            }"#
+            .to_vec(),
+        );
+        files.insert(
+            "maps/bay1/map.json",
+            br#"{
+                "family": "swbf2",
+                "bounds": {"min": [-100, -50, -100], "max": [100, 50, 100]},
+                "wireBounds": {"min": [-120, -60, -120], "max": [120, 60, 120]},
+                "meshes": [], "lights": [], "regions": [], "deathRegions": [], "paths": [],
+                "spawns": {"sp_blue": [[0, 1, 0, 0]]},
+                "commandPosts": [{"name":"cp1","team":1,"spawnPath":"sp_blue","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,1,0,1]}],
+                "classes": {
+                    "unbuilt_gun": {"base": "armedbuilding", "properties": [["MaxHealth","800"],["UnbuiltGeometryName","turret_pad"],["ExplosionName","pad_exp"]]},
+                    "heavy_gun": {"base": "armedbuilding", "properties": [["MaxHealth","4000"],["8a323f32","heavy_exp"]]}
+                },
+                "missions": {"bay1c_ass": {"layers": [], "sides": {"rep": ["bay_demo"]}}},
+                "layers": {}
+            }"#
+            .to_vec(),
+        );
+        files.insert(
+            "maps/bay1/classes.json",
+            br#"{
+                "entc": {
+                    "unbuilt_gun": {"base": "armedbuilding", "properties": [["MaxHealth","800"],["UnbuiltGeometryName","turret_pad"],["ExplosionName","pad_exp"]]},
+                    "heavy_gun": {"base": "armedbuilding", "properties": [["MaxHealth","4000"],["8a323f32","heavy_exp"]]}
+                },
+                "expc": {
+                    "pad_exp": {"name": "pad_exp", "base": "explosion", "properties": [["Damage","30.0"],["DamageRadius","3.0"]]},
+                    "heavy_exp": {"name": "heavy_exp", "base": "explosion", "properties": [["Damage","10.0"],["DamageRadius","30.0"]]}
+                }
+            }"#
+            .to_vec(),
+        );
+        files
+    }
+
+    #[test]
+    fn no_terrain_turret_reads_explosion_destruct_hash() {
+        use crate::abi::context::Context;
+        use bfe_content::GameFamily;
+        let files = bay_turret_files();
+        let opts = bay_options();
+        let ctx = Context::new();
+        ctx.world_admit_for_family(&files, GameFamily::Swbf2, &opts, Some("bay1c_ass"), false).unwrap();
+        ctx.owned(|w| {
+            let space = w.space().expect("no-terrain 2005 map attaches SpaceBattlefield");
+            let heavy = space.buildings.iter().find(|b| b.name == "heavy_turret").expect("heavy_turret");
+            assert!(heavy.death_explosion.is_some(), "8a323f32 ExplosionDestruct must resolve death_explosion");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn unbuilt_no_terrain_turret_emits_no_tick_one_death() {
+        use crate::abi::context::Context;
+        use crate::space::{SpaceEvent, SPACE_FIXED_DT};
+        use bfe_content::GameFamily;
+        let files = bay_turret_files();
+        let opts = bay_options();
+        let ctx = Context::new();
+        ctx.world_admit_for_family(&files, GameFamily::Swbf2, &opts, Some("bay1c_ass"), false).unwrap();
+        ctx.owned(|w| {
+            assert!(w.enable_space_wire_observations());
+            assert!(w.space_step_tick(SPACE_FIXED_DT));
+            let space = w.space().unwrap();
+            assert!(
+                !space.events().iter().any(|e| matches!(e, SpaceEvent::BuildingDestroyed { .. })),
+                "initially unbuilt turret must not emit Tick-1 BuildingDestroyed: {:?}",
+                space.events()
+            );
+            assert!(
+                space.ordnance.observations.as_ref().unwrap().wire_deaths().is_empty(),
+                "initially unbuilt turret must not record a Tick-1 wire death"
+            );
+        })
+        .unwrap();
     }
 }

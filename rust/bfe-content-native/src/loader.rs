@@ -92,12 +92,30 @@ pub struct BattleContent {
     /// Each 2005 craft class's model as a rig with its takeoff clip (empty for
     /// 2004 and for prepared copies without `craftrigs.json`).
     pub craft_rigs: Vec<bfe_content::content::CraftRig>,
+    /// A 2005 map's energy materials, from the optional `energy/<map>.json`: per texture (lower
+    /// case) and material flags, the floor brightness and pulse speed bytes. Empty for 2004 and for a
+    /// copy whose energy step has not run yet (those materials then draw without a pulse).
+    pub energy: Vec<EnergyMaterial>,
+    /// Optional 2005 drawing-only props attached to placed objects (`attached/<map>/`).
+    /// Never read by simulation or included in the content fingerprint.
+    pub attached_props: Option<AttachedProps>,
+}
+
+/// Optional 2005 drawing-only props attached to placed objects (`attached/<map>/`).
+pub struct AttachedProps {
+    pub props: Authored,
+    pub models: bfe_content::models::ModelMap,
+    pub attributes: Vec<u8>,
 }
 impl BattleContent {
     /// The mesh (geometry and material) of a placed object's part `source` of
     /// `model`. See [`placed_mesh`].
     pub fn placed_mesh(&self, model: &str, source: usize) -> Option<&Mesh> {
         placed_mesh(&self.models, self.prop_meshes.as_ref(), model, source)
+    }
+    /// The parts of `model`, one set. See [`model_parts`].
+    pub fn model_parts(&self, model: &str) -> Vec<&Mesh> {
+        model_parts(&self.models, self.prop_meshes.as_ref(), model)
     }
     pub fn visual_effects(&self) -> &Authored {
         self.mission_effects.as_ref().unwrap_or(&self.content.battle.effects)
@@ -115,6 +133,7 @@ impl BattleContent {
 }
 pub struct EnvironmentInstance {
     pub effect: String,
+    pub owner: Option<String>,
     /// Column-major world matrix, as three's Matrix4.fromArray reads it.
     pub matrix: [f64; 16],
     /// The node of its object it hangs from.
@@ -598,6 +617,7 @@ impl Loader {
                 let matrix = item.get("matrix").and_then(Authored::as_array);
                 if let (Some(name), Some(matrix)) = (name, matrix.filter(|m| m.len() == 16)) {
                     environment_instances.push(EnvironmentInstance {
+                        owner: None,
                         effect: format!("{}{name}", crate::effects::ENVIRONMENT),
                         matrix: std::array::from_fn(|i| matrix[i].as_f64().unwrap_or(0.)),
                         hardpoint: item.get("hardpoint").and_then(Authored::as_str).unwrap_or("").to_string(),
@@ -649,6 +669,8 @@ impl Loader {
             terrain_bvh,
             defs: Default::default(),
             craft_rigs: Vec::new(),
+            energy: Vec::new(),
+            attached_props: None,
         })
     }
     /// Load display resources with the team, class and spawn policy resolved by the mission authority.
@@ -733,6 +755,30 @@ impl Loader {
         if let Some(water) = metadata.get_mut("water") {
             crate::water::whole_numbers(water);
         }
+        // A world whose water has no terrain grid beside it (Jabba's Palace's cistern, Kamino's
+        // sea) has it in its own record, from an optional preparation step. It is drawn and heard
+        // from here; the battle's world, which the simulation reads, stays as prepared.
+        if metadata.get("water").is_none_or(Value::is_null) {
+            if let Some(water) = crate::water::standalone(|path| textures.read(path), map) {
+                metadata["water"] = water;
+            }
+        }
+        // The map's haze from its optional drawing-only pack (haze/<map>/): drawn only, never
+        // read by the battle or hashed by the fingerprint. Its textures join the texture table.
+        // The sky's fog by height goes beside the map's lighting (its colour is the sky's FogColor).
+        let mut haze_textures = BTreeMap::new();
+        if metadata.get("atmosphere").is_none_or(Value::is_null) {
+            let layers = content.battle.swbf2.as_ref().map_or(&[][..], |s| s.map_admission.active_layers.as_slice());
+            if let Some(pack) = crate::haze::read(|path| textures.read(path), map, layers) {
+                if let Some(haze) = pack.atmosphere {
+                    metadata["atmosphere"] = haze;
+                }
+                if let (Some(height), Some(lighting)) = (pack.fog_height, metadata.get_mut("lighting").filter(|l| l.is_object())) {
+                    lighting["fogHeight"] = serde_json::json!(height);
+                }
+                haze_textures = pack.textures;
+            }
+        }
         if let Some(path) = pack.get("spaceDust").and_then(|d| d.get("Texture")).and_then(Authored::as_str).and_then(|name| effect_textures.get(name)) {
             match textures.load(path) {
                 Ok(image) => metadata["spaceDustImage"] = image.into(),
@@ -763,13 +809,46 @@ impl Loader {
             crate::map::build_world_meshes(admission, &metadata, &mut textures, &map_table)?;
 
         let mut models = Vec::new();
-        let prop_meshes = append_battle_packs_swbf2(
+        let mut prop_meshes = append_battle_packs_swbf2(
             &mut models,
             content.weapon_packs.iter().map(|(_, pack)| pack),
             content.props_models.as_ref(),
             &resolve,
             &mut textures,
         )?;
+        // Optional drawing-only props attached to placed objects (attached/<map>/):
+        // never read by simulation or hashed by the fingerprint. A missing or damaged
+        // pack is skipped with a log line so the battle still loads cleanly.
+        let active_layers = content
+            .battle
+            .swbf2
+            .as_ref()
+            .map_or(&[][..], |s| s.map_admission.active_layers.as_slice());
+        let mut attached_props = None;
+        match read_attached_pack(&textures, map, active_layers) {
+            Ok(Some((pack, own))) => {
+                let resolve_attached =
+                    |name: &str| own.get(&name.to_lowercase()).cloned().or_else(|| resolve(name));
+                // Its placements keep the pack's own models; a part's mesh is the map's
+                // where the map has a model of that name (see placed_mesh), so only the
+                // models the battle lacks are added.
+                let (lacking, left) = models_lacking(&model_names(&models), &pack.models);
+                if !left.is_empty() {
+                    eprintln!("battle loading: the {map} attached props leave {} model(s) to the battle's own copy: {}", left.len(), left.join(" "));
+                }
+                let mut meshes = Vec::new();
+                match append_pack_swbf2(&mut meshes, &lacking, "", &resolve_attached, &mut textures) {
+                    Ok(()) => {
+                        models.extend(meshes);
+                        prop_meshes.end = models.len();
+                        attached_props = Some(pack);
+                    }
+                    Err(e) => eprintln!("Skipping the {map} attached props: {e}"),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("Skipping the {map} attached props: {e}"),
+        }
         // The craft rigs (presentation only, read here and never by a battle's
         // admission) and their parts, one model a bone (the fleet draws them posed).
         let mut craft_rigs = Vec::new();
@@ -800,6 +879,7 @@ impl Loader {
             }
         }
         append_pack_swbf2(&mut models, &rigs, "", &resolve, &mut textures)?;
+        append_piece_packs(&mut models, content.battle.sides.iter().map(|side| side.name.as_str()), &resolve, &mut textures);
 
         append_pack_swbf2(&mut models, &effect_models, "effects/", &|name| {
             effect_textures.get(&name.to_lowercase()).cloned()
@@ -883,7 +963,12 @@ impl Loader {
 
         let (buildings_bvh, terrain_bvh) = build_collision_bvhs(&content.collision)?;
         any.push(effect_textures);
+        any.push(haze_textures);
         let texture_paths = collect_texture_paths(any);
+        // The optional energy step's file: a copy without it (or with a damaged one) draws no pulse.
+        let energy = textures.read(&format!("energy/{map}.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .map(|json| energy_materials(&json)).unwrap_or_default();
         let prop_attributes = swbf2_battle.map_admission.props_attributes_buf.as_deref()
             .map(<[u8]>::to_vec).unwrap_or_default();
         Ok(BattleContent {
@@ -911,6 +996,8 @@ impl Loader {
             terrain_bvh,
             defs: Default::default(),
             craft_rigs,
+            energy,
+            attached_props,
         })
     }
 }
@@ -1231,6 +1318,225 @@ pub(crate) fn material_swbf2_extended(
 pub(crate) fn truth(value: &Value) -> bool {
     !matches!(value, Value::Null | Value::Bool(false)) && value.as_f64() != Some(0.0)
 }
+/// A map's optional attached set pieces and their own texture table (name to path).
+pub(crate) type AttachedPackLoad = (AttachedProps, BTreeMap<String, String>);
+
+/// One map's optional drawing-only attached props pack (`attached/<map>/`):
+/// normalized rig/instance JSON, decoded meshes, optional skinning attributes,
+/// and its own texture table. None when absent or empty; an error when damaged,
+/// which the loader logs and skips so the battle still loads.
+pub(crate) fn read_attached_pack(
+    textures: &Library,
+    map: &str,
+    active_layers: &[String],
+) -> Result<Option<AttachedPackLoad>, String> {
+    let dir = format!("attached/{map}");
+    let file = |name: &str| textures.read(&format!("{dir}/{name}"));
+    let Ok(json) = file("props.json") else {
+        return Ok(None);
+    };
+    let source = format!("{dir}/props.json");
+    let records = bfe_content::json::parse_bytes(&json).map_err(|e| format!("{source}: {e}"))?;
+    let Some(raw_models) = records.get("models").and_then(Authored::as_object) else {
+        return Ok(None);
+    };
+    let Some(raw_instances) = records.get("instances").and_then(Authored::as_array) else {
+        return Ok(None);
+    };
+    if raw_models.is_empty() || raw_instances.is_empty() {
+        return Ok(None);
+    }
+    let mut instances = Vec::new();
+    for (idx, inst) in raw_instances.iter().enumerate() {
+        let Some(obj) = inst.as_object() else {
+            return Err(format!("{source}: instance[{idx}] is not an object"));
+        };
+        if let Some(layer) = obj.get("layer").and_then(Authored::as_str) {
+            if !active_layers.iter().any(|a| a.eq_ignore_ascii_case(layer)) {
+                continue;
+            }
+        }
+        let Some(matrix) = obj.get("matrix").and_then(Authored::as_array) else {
+            return Err(format!("{source}: instance[{idx}] missing matrix"));
+        };
+        if matrix.len() != 16 || matrix.iter().any(|v| !v.as_f64().is_some_and(f64::is_finite)) {
+            return Err(format!("{source}: instance[{idx}] invalid matrix"));
+        }
+        instances.push(inst.clone());
+    }
+    if instances.is_empty() {
+        return Ok(None);
+    }
+    let buf = file("props.bin").map_err(|e| format!("{dir}/props.bin: {e}"))?;
+    let index = file("props_index.bin").map_err(|e| format!("{dir}/props_index.bin: {e}"))?;
+    let floats = bfe_content::bin_arrays::f32s(&buf).map_err(|e| format!("{source}: {e}"))?;
+    let indices = bfe_content::bin_arrays::u32s(&index).map_err(|e| format!("{source}: {e}"))?;
+    let pack = bfe_content::models::model_pack_swbf2(records.get("models"), &floats, &indices, &source)?;
+    let attributes = match records.get("attributesFile").and_then(Authored::as_str) {
+        Some(name) if !name.is_empty() => {
+            if name.contains('/') || name.contains('\\') || name == ".." || name == "." {
+                return Err(format!("{source}: invalid attributesFile '{name}'"));
+            }
+            file(name).map_err(|e| format!("{dir}/{name}: {e}"))?
+        }
+        _ => Vec::new(),
+    };
+    let raw_skels = records.get("skeletons").and_then(Authored::as_object);
+    let mut rig_entries = Vec::with_capacity(raw_models.len());
+    for (name, _) in raw_models.entries() {
+        let skel = raw_skels
+            .and_then(|s| {
+                s.get(name).or_else(|| {
+                    s.entries()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v)
+                })
+            })
+            .cloned();
+        let bones = match skel {
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| format!("{source}: skeletons.{name} is not an array"))?;
+                bfe_content::derived::validate_bone_parents(arr.len(), |i| {
+                    arr[i].get("parent").and_then(Authored::as_f64).unwrap_or(f64::NAN)
+                })
+                .map_err(|e| format!("{source}: skeletons.{name}: {e}"))?;
+                v
+            }
+            None => {
+                let identity: Vec<Authored> = [
+                    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+                ]
+                .into_iter()
+                .map(Authored::Number)
+                .collect();
+                let bone = Authored::Object(std::rc::Rc::new(
+                    bfe_content::value::Object::from_written(vec![
+                        (std::rc::Rc::from("name"), Authored::str(name)),
+                        (std::rc::Rc::from("parent"), Authored::Number(-1.0)),
+                        (std::rc::Rc::from("local"), Authored::Array(std::rc::Rc::new(identity))),
+                    ]),
+                ));
+                Authored::Array(std::rc::Rc::new(vec![bone]))
+            }
+        };
+        let rig = Authored::Object(std::rc::Rc::new(bfe_content::value::Object::from_written(vec![
+            (std::rc::Rc::from("bones"), bones),
+        ])));
+        rig_entries.push((std::rc::Rc::from(name), rig));
+    }
+    let props = Authored::Object(std::rc::Rc::new(bfe_content::value::Object::from_written(vec![
+        (
+            std::rc::Rc::from("models"),
+            Authored::Object(std::rc::Rc::new(bfe_content::value::Object::from_written(rig_entries))),
+        ),
+        (std::rc::Rc::from("instances"), Authored::Array(std::rc::Rc::new(instances))),
+    ])));
+    Ok(Some((
+        AttachedProps { props, models: pack, attributes },
+        table(&dir, records.get("textures")),
+    )))
+}
+
+/// The names of the models `models` holds (a mesh is part `<model>/<part>`).
+fn model_names(models: &[Mesh]) -> std::collections::BTreeSet<String> {
+    models.iter().filter_map(|m| m.name.rsplit_once('/')).map(|(model, _)| model.to_string()).collect()
+}
+
+/// The models of an optional pack the battle does not have yet, and the names it has already.
+/// A model is ONE set of parts: a pack adds what the battle lacks, and a model the battle has
+/// (the map's own, a side's) stays that copy. A second set appended under the same name made
+/// every reader that gathers a model's parts by name count each part twice.
+fn models_lacking<'p>(
+    had: &std::collections::BTreeSet<String>,
+    pack: &'p bfe_content::models::ModelMap,
+) -> (bfe_content::models::ModelMap, Vec<&'p str>) {
+    let mut fresh = bfe_content::models::ModelMap::default();
+    let mut left = Vec::new();
+    for (name, parts) in pack.iter() {
+        if had.contains(name) {
+            left.push(name);
+        } else {
+            fresh.set(name, parts.clone());
+        }
+    }
+    (fresh, left)
+}
+
+/// The pieces droids, droidekas and hulls come apart in (presentation only,
+/// each side's in pieces/<side>/ with its own textures; none for a copy whose
+/// pieces are not built yet, when nothing is thrown), appended to `models`.
+/// A side's pack that cannot be read or drawn (damaged, cut short) is left
+/// out with a line in the log: that side throws no pieces, the battle loads.
+/// A piece the battle has already (a turret's pieces are the map's own models
+/// in the Space battles) is drawn from the battle's copy; one that two sides'
+/// packs both have is taken from the earlier side.
+pub(crate) fn append_piece_packs<'a>(
+    models: &mut Vec<Mesh>,
+    sides: impl Iterator<Item = &'a str>,
+    resolve: &impl Fn(&str) -> Option<String>,
+    textures: &mut Library,
+) {
+    let had = model_names(models);
+    let mut seen = std::collections::BTreeSet::new();
+    for side in sides {
+        let (pack, own) = match read_piece_pack(textures, side) {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("Skipping the {side} pieces: {e}");
+                continue;
+            }
+        };
+        let (lacking, left) = models_lacking(&had, &pack);
+        if !left.is_empty() {
+            eprintln!("battle loading: the {side} pieces leave {} model(s) to the battle's own copy: {}", left.len(), left.join(" "));
+        }
+        let mut fresh = bfe_content::models::ModelMap::default();
+        for (name, parts) in lacking.iter() {
+            if !seen.contains(name) {
+                fresh.set(name, parts.clone());
+            }
+        }
+        let resolve_piece = |name: &str| own.get(&name.to_lowercase()).cloned().or_else(|| resolve(name));
+        let mut meshes = Vec::new();
+        match append_pack_swbf2(&mut meshes, &fresh, "", &resolve_piece, textures) {
+            Ok(()) => {
+                seen.extend(fresh.iter().map(|(name, _)| name.to_string()));
+                models.extend(meshes);
+            }
+            Err(e) => eprintln!("Skipping the {side} pieces: {e}"),
+        }
+    }
+}
+
+/// A side's pieces: its models and its own texture table (name to path).
+pub(crate) type PiecePack = (bfe_content::models::ModelMap, BTreeMap<String, String>);
+
+/// One side's pieces pack (`pieces/<side>/`): its models and its own texture
+/// table. None when the side has none (no `chunks.json`, or no models); an
+/// error when the pack is there but damaged, which the loader logs and skips.
+pub(crate) fn read_piece_pack(
+    textures: &Library,
+    side: &str,
+) -> Result<Option<PiecePack>, String> {
+    let dir = format!("pieces/{side}");
+    let file = |name: &str| textures.read(&format!("{dir}/{name}"));
+    let Ok(json) = file("chunks.json") else { return Ok(None) };
+    let source = format!("{dir}/chunks.json");
+    let records = bfe_content::json::parse_bytes(&json).map_err(|e| format!("{source}: {e}"))?;
+    if records.get("models").and_then(Authored::as_object).is_none_or(|m| m.is_empty()) {
+        return Ok(None);
+    }
+    let buf = file("chunks.bin").map_err(|e| format!("{dir}/chunks.bin: {e}"))?;
+    let index = file("chunks_index.bin").map_err(|e| format!("{dir}/chunks_index.bin: {e}"))?;
+    let floats = bfe_content::bin_arrays::f32s(&buf).map_err(|e| format!("{source}: {e}"))?;
+    let indices = bfe_content::bin_arrays::u32s(&index).map_err(|e| format!("{source}: {e}"))?;
+    let pack = bfe_content::models::model_pack_swbf2(records.get("models"), &floats, &indices, &source)?;
+    Ok(Some((pack, table(&dir, records.get("textures")))))
+}
+
 pub(crate) fn table(directory: &str, value: Option<&Authored>) -> BTreeMap<String, String> {
     value
         .and_then(Authored::as_object)
@@ -1618,6 +1924,65 @@ pub fn placed_mesh<'a>(
         .or_else(|| models.iter().find(|m| m.name == name))
 }
 
+/// The parts of model `model`, part 0 first, each the mesh [`placed_mesh`]
+/// gives for its index: ONE set however many packs carry a model of that name.
+/// A model built from them never counts a part twice, and every part index it
+/// keeps names the mesh the renderer draws for that part.
+pub fn model_parts<'a>(
+    models: &'a [Mesh],
+    props: Option<&std::ops::Range<usize>>,
+    model: &str,
+) -> Vec<&'a Mesh> {
+    let mut parts = Vec::new();
+    while let Some(mesh) = placed_mesh(models, props, model, parts.len()) {
+        parts.push(mesh);
+    }
+    parts
+}
+
+/// One 2005 energy material: the game pulses its colour between `floor` / 255 and full, `speed`
+/// setting the pace (both the material's own bytes).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnergyMaterial {
+    pub texture: String,
+    pub flags: u32,
+    pub floor: f64,
+    pub speed: f64,
+}
+
+/// The rows of an `energy/<map>.json` (version 1) the game can use: a texture, its flags and two bytes.
+pub fn energy_materials(json: &serde_json::Value) -> Vec<EnergyMaterial> {
+    if json.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Vec::new();
+    }
+    let rows = json.get("materials").and_then(serde_json::Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    // A map's world names a few (the stock ones at most 4): a file with more
+    // than any map has is not a map's, and none of it pulses.
+    if rows.len() > MAX_ENERGY_MATERIALS {
+        eprintln!("battle loading: {} energy materials, more than the {MAX_ENERGY_MATERIALS} a map may have; none pulse", rows.len());
+        return Vec::new();
+    }
+    rows.iter().filter_map(|row| {
+        let byte = |key: &str| row.get(key).and_then(serde_json::Value::as_u64).filter(|v| *v <= 255).map(|v| v as f64);
+        Some(EnergyMaterial {
+            texture: row.get("texture")?.as_str()?.to_ascii_lowercase(),
+            flags: u32::try_from(row.get("flags")?.as_u64()?).ok()?,
+            floor: byte("floor")?,
+            speed: byte("speed")?,
+        })
+    }).collect()
+}
+
+/// The most energy materials a map's file may name.
+pub const MAX_ENERGY_MATERIALS: usize = 4096;
+
+/// The 2005 energy pulse: the colour's scale at `seconds` for a material's `floor` and `speed`
+/// bytes, between floor / 255 and 1: w + (floor / 255)(1 - w), w = 0.5 + 0.5 sin(speed x 2 pi x 10 / 255 x seconds).
+pub fn energy_pulse(floor: f64, speed: f64, seconds: f64) -> f64 {
+    let w = 0.5 + 0.5 * v8math::sin(speed * std::f64::consts::TAU * 10. / 255. * seconds);
+    w + floor / 255. * (1. - w)
+}
+
 #[cfg(test)]
 mod placed_mesh_tests {
     use super::*;
@@ -1633,6 +1998,73 @@ mod placed_mesh_tests {
     }
 
     // A side copy of a placed model that names no texture comes before the
+    // A damaged pieces pack is an error for its side (the loader logs it and
+    // goes on); a side with none, or with an empty list, has nothing to read.
+    #[test]
+    fn a_damaged_pieces_pack_is_an_error_for_its_side_only() {
+        let dir = std::env::temp_dir().join(format!("bfe-pieces-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for side in ["cut", "torn", "empty"] {
+            std::fs::create_dir_all(dir.join("pieces").join(side)).unwrap();
+        }
+        // Models listed, buffers missing; a record that is not JSON; no models at all.
+        std::fs::write(dir.join("pieces/cut/chunks.json"), r#"{"models":{"piece":[]}}"#).unwrap();
+        std::fs::write(dir.join("pieces/torn/chunks.json"), "{\"models\":").unwrap();
+        std::fs::write(dir.join("pieces/empty/chunks.json"), r#"{"models":{},"textures":{}}"#).unwrap();
+        let library = Library::new(&dir, true, 4096, 0).unwrap();
+        assert!(read_piece_pack(&library, "cut").is_err());
+        assert!(read_piece_pack(&library, "torn").is_err());
+        assert!(matches!(read_piece_pack(&library, "empty"), Ok(None)));
+        assert!(matches!(read_piece_pack(&library, "absent"), Ok(None)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_attached_pack_is_an_error_for_its_map_only() {
+        let dir = std::env::temp_dir().join(format!("bfe-attached-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for map in ["cut", "torn", "empty", "badmat", "valid"] {
+            std::fs::create_dir_all(dir.join("attached").join(map)).unwrap();
+        }
+        let id = "[1,0,0,0,0,1,0,0,0,0,1,0,1,2,3,1]";
+        std::fs::write(
+            dir.join("attached/cut/props.json"),
+            format!(r#"{{"models":{{"jabba":[]}},"instances":[{{"model":"jabba","matrix":{id}}}]}}"#),
+        )
+        .unwrap();
+        std::fs::write(dir.join("attached/torn/props.json"), "{\"models\":").unwrap();
+        std::fs::write(dir.join("attached/empty/props.json"), r#"{"models":{},"instances":[],"textures":{}}"#).unwrap();
+        std::fs::write(
+            dir.join("attached/badmat/props.json"),
+            r#"{"models":{"jabba":[]},"instances":[{"model":"jabba","matrix":[1,2]}]}"#,
+        )
+        .unwrap();
+        let verts: [f32; 24] = [0., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 1., 0., 0., 1., 0., 0., 1., 0., 0., 1.];
+        let vbytes: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ibytes: Vec<u8> = [0u32, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect();
+        std::fs::write(dir.join("attached/valid/props.bin"), &vbytes).unwrap();
+        std::fs::write(dir.join("attached/valid/props_index.bin"), &ibytes).unwrap();
+        std::fs::write(
+            dir.join("attached/valid/props.json"),
+            format!(
+                r#"{{"models":{{"jabba":[{{"vertexOffset":0,"vertexCount":3,"indexOffset":0,"indexCount":3,"flags":1,"texture":"skin"}}]}},"skeletons":{{"jabba":[{{"name":"root","parent":-1,"local":{id}}}]}},"textures":{{"skin":"textures/skin.png"}},"instances":[{{"base":"animatedprop","model":"jabba","matrix":{id}}},{{"base":"prop","model":"jabba","layer":"ctf","matrix":{id}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let library = Library::new(&dir, true, 4096, 0).unwrap();
+        assert!(read_attached_pack(&library, "cut", &[]).is_err());
+        assert!(read_attached_pack(&library, "torn", &[]).is_err());
+        assert!(read_attached_pack(&library, "badmat", &[]).is_err());
+        assert!(matches!(read_attached_pack(&library, "empty", &[]), Ok(None)));
+        assert!(matches!(read_attached_pack(&library, "absent", &[]), Ok(None)));
+        let (pack, own) = read_attached_pack(&library, "valid", &[]).unwrap().unwrap();
+        assert_eq!(pack.props.get("instances").and_then(Authored::as_array).map(<[Authored]>::len), Some(1));
+        assert_eq!(own.get("skin").map(String::as_str), Some("attached/valid/textures/skin.png"));
+        let (pack_ctf, _) = read_attached_pack(&library, "valid", &["ctf".into()]).unwrap().unwrap();
+        assert_eq!(pack_ctf.props.get("instances").and_then(Authored::as_array).map(<[Authored]>::len), Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // map's own copy: the placed part takes the map's, with its texture.
     #[test]
     fn a_placed_part_takes_the_maps_own_model_before_a_side_copy() {
@@ -1661,6 +2093,76 @@ mod placed_mesh_tests {
         // Without the map's range (the 2004 game) the first mesh of the name stays.
         assert_eq!(placed_mesh(&models, None, "post_gun", 0).unwrap().material.texture, None);
         assert!(placed_mesh(&models, Some(&props), "post_gun", 1).is_none());
+        // The model's parts are one set, the map's, though the side has a copy too.
+        let parts = model_parts(&models, Some(&props), "post_gun");
+        assert_eq!(parts.len(), 1);
+        assert!(std::ptr::eq(parts[0], &models[1]));
+    }
+
+    const PART: &str = r#"{"material":{"flags":1},"flags":1,"vertexOffset":0,"vertexCount":3,"indexOffset":0,"indexCount":3}"#;
+    const TRIANGLE: [f32; 24] = [0., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 1., 0., 0., 1., 0., 0., 1., 0., 0., 1.];
+
+    // Space Yavin and Space Tatooine were refused ("missing placed model resource") once the
+    // turrets' optional pieces pack was built: the map and the pack both export a turret chunk
+    // of two parts, the pack's set was appended beside the map's, and the chunk's draw model,
+    // gathering its parts by name, held four and asked the renderer for a third.
+    #[test]
+    fn a_pieces_pack_adds_only_the_models_the_battle_lacks() {
+        let dir = std::env::temp_dir().join(format!("bfe-pieces-once-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vbytes: Vec<u8> = TRIANGLE.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ibytes: Vec<u8> = [0u32, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect();
+        for side in ["tur", "imp"] {
+            let pack = dir.join("pieces").join(side);
+            std::fs::create_dir_all(&pack).unwrap();
+            std::fs::write(pack.join("chunks.bin"), &vbytes).unwrap();
+            std::fs::write(pack.join("chunks_index.bin"), &ibytes).unwrap();
+            std::fs::write(
+                pack.join("chunks.json"),
+                format!(r#"{{"models":{{"turret_chunk":[{PART},{PART}],"{side}_chunk":[{PART}],"shared_chunk":[{PART}]}},"textures":{{}}}}"#),
+            )
+            .unwrap();
+        }
+        let mut library = Library::new(&dir, true, 4096, 0).unwrap();
+        let records = bfe_content::json::parse(&format!(r#"{{"turret_chunk":[{PART},{PART}]}}"#)).unwrap();
+        let map = bfe_content::models::model_pack_swbf2(Some(&records), &TRIANGLE, &[0, 1, 2], "map").unwrap();
+        let mut models = Vec::new();
+        let none = |_: &str| None;
+        let props = append_battle_packs_swbf2(&mut models, std::iter::empty(), Some(&map), &none, &mut library).unwrap();
+        append_piece_packs(&mut models, ["tur", "imp"].into_iter(), &none, &mut library);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        names.sort_unstable();
+        // The map's chunk once, each side's own piece, the piece both sides have once.
+        assert_eq!(names, ["imp_chunk/0", "shared_chunk/0", "tur_chunk/0", "turret_chunk/0", "turret_chunk/1"]);
+        let parts = model_parts(&models, Some(&props), "turret_chunk");
+        assert_eq!(parts.len(), 2);
+        assert!(std::ptr::eq(parts[0], &models[0]) && std::ptr::eq(parts[1], &models[1]));
+    }
+
+    // However many packs carry a model of one name, its parts are one set: each the mesh the
+    // renderer finds for that part's index.
+    #[test]
+    fn a_models_parts_are_one_set_whatever_carries_its_name() {
+        let dir = std::env::temp_dir().join(format!("bfe-parts-once-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut library = Library::new(&dir, true, 4096, 0).unwrap();
+        let records = bfe_content::json::parse(&format!(r#"{{"chunk":[{PART},{PART}]}}"#)).unwrap();
+        let pack = bfe_content::models::model_pack_swbf2(Some(&records), &TRIANGLE, &[0, 1, 2], "pack").unwrap();
+        let none = |_: &str| None;
+        let mut models = Vec::new();
+        let props = append_battle_packs_swbf2(&mut models, [&pack].into_iter(), Some(&pack), &none, &mut library).unwrap();
+        append_pack_swbf2(&mut models, &pack, "", &none, &mut library).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(models.len(), 6);
+        for range in [Some(&props), None] {
+            let parts = model_parts(&models, range, "chunk");
+            assert_eq!(parts.len(), 2);
+            for (i, part) in parts.iter().enumerate() {
+                assert!(std::ptr::eq(*part, placed_mesh(&models, range, "chunk", i).unwrap()));
+            }
+        }
+        assert!(model_parts(&models, Some(&props), "absent").is_empty());
     }
 }
 
@@ -1738,5 +2240,43 @@ mod far_terrain_tests {
         assert_eq!(far.geometry.buffers, near.geometry.buffers);
         assert_eq!(far.geometry.indices, near.geometry.indices);
         assert!(!near.material.far);
+    }
+}
+
+#[cfg(test)]
+mod energy_tests {
+    use super::*;
+
+    #[test]
+    fn energy_rows_read_whole_and_the_pulse_stays_between_the_floor_and_full() {
+        let json = serde_json::json!({"version": 1, "materials": [
+            {"texture": "DEA1_Bldg_Over_Bridge_Comp", "flags": 33554448, "floor": 64, "speed": 25},
+            {"texture": "bad", "flags": 1, "floor": 300, "speed": 1},
+            {"flags": 1, "floor": 1, "speed": 1}]});
+        let rows = energy_materials(&json);
+        assert_eq!(rows, vec![EnergyMaterial { texture: "dea1_bldg_over_bridge_comp".into(), flags: 33554448, floor: 64., speed: 25. }]);
+        assert!(energy_materials(&serde_json::json!({"version": 2, "materials": []})).is_empty());
+        // Speed 25 is about one pulse a second (25 x 10 / 255 Hz); never below 64 / 255, never above 1.
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for tick in 0..600 {
+            let b = energy_pulse(64., 25., f64::from(tick) / 60.);
+            low = low.min(b);
+            high = high.max(b);
+        }
+        assert!((low - 64. / 255.).abs() < 1e-3 && (high - 1.).abs() < 1e-3, "{low} {high}");
+        // Floor 255: no pulse at all.
+        assert_eq!(energy_pulse(255., 25., 0.3), 1.);
+        // Speed 0: the brightness the sine's zero gives, for good.
+        assert!((energy_pulse(0., 0., 7.) - 0.5).abs() < 1e-12);
+    }
+
+    // A file naming more materials than any map has is refused whole, not
+    // read row by row.
+    #[test]
+    fn an_energy_file_past_the_limit_is_refused_whole() {
+        let row = serde_json::json!({"texture": "t", "flags": 33554448, "floor": 64, "speed": 25});
+        let file = |count: usize| serde_json::json!({"version": 1, "materials": vec![row.clone(); count]});
+        assert_eq!(energy_materials(&file(MAX_ENERGY_MATERIALS)).len(), MAX_ENERGY_MATERIALS);
+        assert!(energy_materials(&file(MAX_ENERGY_MATERIALS + 1)).is_empty());
     }
 }

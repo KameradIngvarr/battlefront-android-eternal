@@ -326,7 +326,24 @@ fn swbf2_apply(w: &mut World, players: &mut Players, key: usize, unit: Ref<Unit>
         intent.prone = false;
         let on_foot = seat_of(w, unit).is_none();
         let life = w.sim.store.unit.get(unit).map_or(0.0, |u| u.generation);
-        let roll = p.controls.take(extra.roll);
+        // The game reads the roll button's down state on every tick a soldier could roll. A client that
+        // sends that level also sends each press as an edge for an older server; here the press is
+        // consumed and only the level rolls, so a press taken late can never roll after the release.
+        // A level the mailbox only repeats (this tick's command lost or not yet in) starts no roll. The level
+        // of every command taken this tick counts: a one-tick tap whose release came in with it (jitter) was
+        // held, and rolls. A press whose own command never came (lost: each packet carries the latest command
+        // and the presses of its last 30 ticks) is known by its press alone: a press rolls when no level was
+        // seen held within `ROLL_PRESS_WINDOW` ticks, so it rolls once, a packet late, and never after a
+        // level already rolled for it.
+        const ROLL_PRESS_WINDOW: f64 = 45.0;
+        let tick = p.controls.sequence;
+        let held = p.controls.held_fresh && p.controls.held_in_take(extra.roll_held);
+        if held {
+            p.controls.roll_seen = tick;
+        }
+        p.controls.roll_level |= held || p.controls.has(extra.roll_held);
+        let press = p.controls.take(extra.roll);
+        let roll = held || (press && (!p.controls.roll_level || tick - p.controls.roll_seen > ROLL_PRESS_WINDOW));
         let edge = p.controls.take_first(&[extra.block_press, extra.block_release]);
         let (pressed, released) = (edge == Some(extra.block_press), edge == Some(extra.block_release));
         let held = shadow.swbf2.block && shadow.swbf2_life == life;
@@ -429,8 +446,19 @@ fn swbf2_apply(w: &mut World, players: &mut Players, key: usize, unit: Ref<Unit>
         } else {
             let horizontal: f64 = looks.iter().fold(0.0, |n, v| n + v[0]);
             let vertical: f64 = looks.iter().fold(0.0, |n, v| n + v[1]);
-            intent.turn += horizontal * scale * 60.0 / 2048.0;
-            intent.pitch = -vertical * scale * 60.0 / 2048.0 * if command.invert_mouse { -1.0 } else { 1.0 };
+            let turn = horizontal * scale * 60.0 / 2048.0;
+            let pitch = -vertical * scale * 60.0 / 2048.0 * if command.invert_mouse { -1.0 } else { 1.0 };
+            // A 2005 turret: the mouse asks it for an angle, taken once with this command; the turn
+            // keys and a pad's right stick (its axes as the client sends them for this seat) ask
+            // for a speed, held from command to command.
+            if seats::turret_ask_in(w, unit, [-turn, pitch], 1.0 / 60.0) {
+                let pad = command.gamepad.map_or([0.0; 4], |(axes, _)| axes);
+                intent.turn = v8math::max(-1.0, v8math::min(1.0, intent.turn + pad[0]));
+                intent.pitch = v8math::max(-1.0, v8math::min(1.0, -pad[1]));
+            } else {
+                intent.turn += turn;
+                intent.pitch = pitch;
+            }
         }
     } else if intent.r#use && !remotes_active {
         match seats::mount_in_reach_in(w, unit, true) {
@@ -560,6 +588,53 @@ mod tests {
             }
             assert_eq!(intent.forward, 1.0);
         }
+    }
+
+    // The roll button's level asks for the roll on every command that holds
+    // it. A connection that has sent the level has its roll presses consumed
+    // without effect, so a press taken after the release never rolls; one
+    // that never sends it rolls on its presses as before.
+    #[test]
+    fn the_roll_is_its_held_level_and_a_late_press_never_rolls() {
+        use crate::players::{commands::{apply, Command}, owner::{Player, Players, Swbf2Names}};
+        let mut world = crate::world::owner::World::new();
+        world.movement.select_family(bfe_family::GameFamily::Swbf2).unwrap();
+        crate::units::f3::f3_init_in(&mut world, 0, 0., 0);
+        let unit = world.sim.store.unit.insert(crate::gen::Unit::default());
+        let mut players = Players::new();
+        players.activate(&mut world.sim.strings, 1);
+        players.names.as_mut().unwrap().swbf2 = Some(Swbf2Names::new(&mut world.sim.strings));
+        let [level, press] = ["Numpad1", "roll"].map(|text| s2(&mut world, text));
+        // An older client: its press alone rolls, once.
+        let key = players.admit(Player::new(0, 0., 4)).unwrap();
+        let step = |players: &mut Players, world: &mut crate::world::owner::World, sequence: f64, down: &[crate::store::StrId], presses: &[crate::store::StrId]| {
+            assert!(players.pool.get_mut(key).unwrap().controls.accept(1., sequence, 0., down, presses));
+            apply(world, players, key, unit, &Command::default(), &[], sequence, 1., 0.);
+            players.shadows[unit.slot as usize].swbf2.roll
+        };
+        assert!(step(&mut players, &mut world, 1., &[], &[press]));
+        assert!(!step(&mut players, &mut world, 2., &[], &[]));
+        // The level: every command that holds it, none after the release, and a press arriving late does nothing.
+        assert!(step(&mut players, &mut world, 3., &[level], &[press]));
+        assert!(step(&mut players, &mut world, 4., &[level], &[]));
+        assert!(!step(&mut players, &mut world, 5., &[], &[]));
+        assert!(!step(&mut players, &mut world, 6., &[], &[press, press]));
+        assert!(!step(&mut players, &mut world, 7., &[], &[]));
+        // A held set the mailbox only repeats (no command taken this tick) starts no roll.
+        assert!(players.pool.get_mut(key).unwrap().controls.accept(1., 8., 0., &[level], &[]));
+        players.pool.get_mut(key).unwrap().controls.held_fresh = false;
+        apply(&mut world, &mut players, key, unit, &Command::default(), &[], 8., 1., 0.);
+        assert!(!players.shadows[unit.slot as usize].swbf2.roll);
+        players.pool.get_mut(key).unwrap().controls.held_fresh = true;
+        // A one-tick tap whose release came in the same take (jitter): the press's command held the level.
+        assert!(players.pool.get_mut(key).unwrap().controls.accept(1., 20., 0., &[], &[]));
+        players.pool.get_mut(key).unwrap().controls.note_taken(&[level]);
+        apply(&mut world, &mut players, key, unit, &Command::default(), &[], 20., 1., 0.);
+        assert!(players.shadows[unit.slot as usize].swbf2.roll, "a merged tap rolls");
+        assert!(!step(&mut players, &mut world, 21., &[], &[press]), "and its press does not roll again");
+        // A tap whose own command was lost: only its press came, long after any level; it rolls once.
+        assert!(step(&mut players, &mut world, 90., &[], &[press]), "a lost tap's press rolls");
+        assert!(!step(&mut players, &mut world, 91., &[], &[]));
     }
 
     // A 2005 soldier's combo buttons and setting: levels from the semantic
@@ -708,5 +783,68 @@ mod tests {
 
         stop(&mut world, &mut players, key);
         assert_eq!(players.shadows[unit.slot as usize].swbf2, Swbf2Intent::default());
+    }
+
+    // In a 2005 turret, keyboard turn keys and a pad's look stick set rate intents (never banking
+    // asked aim), while real mouse movement sets asked aim without setting rate intents.
+    #[test]
+    fn turret_turn_keys_and_pad_stick_are_rates_while_mouse_sets_asked_aim() {
+        use crate::gen::{SeatLease, Unit};
+        use crate::players::{commands::{apply, Command}, owner::{Player, Players, Swbf2Names}};
+        use crate::seats::turrets::{Slew, TurretDesc, TurretSide};
+        use crate::store::Ref;
+        let mut world = crate::world::owner::World::new();
+        world.movement.select_family(bfe_family::GameFamily::Swbf2).unwrap();
+        crate::units::f3::f3_init_in(&mut world, 0, 0., 0);
+        let turret_ref = Ref::new(4, 1);
+        let unit = world.sim.store.unit.insert(Unit { generation: 1., alive: true, network_human: Some(true), ..Default::default() });
+        crate::units::f3::adopt_for_test_in(&mut world, unit);
+        let lease = world.sim.store.seat_lease.insert(SeatLease { unit: Some(unit), turret: Some(turret_ref), ..Default::default() });
+        world.sim.store.unit.get_mut(unit).unwrap().seat = Some(lease);
+        let desc = TurretDesc { turn_rate: 3.8, filter: 10.0, pitch_limits: [-0.35, 0.52],
+            slew: Some(Slew { yaw_speed: 1.5, pitch_speed: 1.0, yaw_ramp: 10.0, pitch_ramp: 10.0 }), ..Default::default() };
+        let side = TurretSide { turret: turret_ref, lease: Some(lease), gunner: Some(unit.slot), alive: true, desc, ..Default::default() };
+        crate::vehicles::module::f2::live_seats::add_test_turret_in(&mut world, side);
+
+        let mut players = Players::new();
+        players.activate(&mut world.sim.strings, 1);
+        players.names.as_mut().unwrap().swbf2 = Some(Swbf2Names::new(&mut world.sim.strings));
+        let key = players.admit(Player::new(0, 0., 4)).unwrap();
+        let turn_right = s2(&mut world, "NumpadMultiply");
+        let turn_left = s2(&mut world, "NumpadDivide");
+
+        // Holding NumpadMultiply asks for rate +1.0 and banks no asked aim.
+        assert!(players.pool.get_mut(key).unwrap().controls.accept(1., 1., 1., &[turn_right], &[]));
+        apply(&mut world, &mut players, key, unit, &Command::default(), &[], 1., 1., 0.);
+        let intent = players.shadows[unit.slot as usize].intent.as_ref().unwrap();
+        assert_eq!((intent.turn, intent.pitch), (1.0, 0.0));
+        assert_eq!(crate::vehicles::module::f2::live_seats::test_turret_ask_in(&world, turret_ref), Some([0.0, 0.0]));
+
+        // Holding NumpadDivide asks for rate -1.0 and banks no asked aim.
+        assert!(players.pool.get_mut(key).unwrap().controls.accept(1., 2., 1., &[turn_left], &[]));
+        apply(&mut world, &mut players, key, unit, &Command::default(), &[], 2., 1., 0.);
+        let intent = players.shadows[unit.slot as usize].intent.as_ref().unwrap();
+        assert_eq!((intent.turn, intent.pitch), (-1.0, 0.0));
+        assert_eq!(crate::vehicles::module::f2::live_seats::test_turret_ask_in(&world, turret_ref), Some([0.0, 0.0]));
+
+        // Pad right stick sets rate intents and banks no asked aim.
+        assert!(players.pool.get_mut(key).unwrap().controls.accept(1., 3., 1., &[], &[]));
+        let pad_cmd = Command { gamepad: Some(([1.0, -0.5, 0.0, 0.0], 0)), ..Default::default() };
+        apply(&mut world, &mut players, key, unit, &pad_cmd, &[], 3., 1., 0.);
+        let intent = players.shadows[unit.slot as usize].intent.as_ref().unwrap();
+        assert_eq!((intent.turn, intent.pitch), (1.0, 0.5));
+        assert_eq!(crate::vehicles::module::f2::live_seats::test_turret_ask_in(&world, turret_ref), Some([0.0, 0.0]));
+
+        // Releasing stick sets rate intents back to zero.
+        apply(&mut world, &mut players, key, unit, &Command::default(), &[], 4., 1., 0.);
+        let intent = players.shadows[unit.slot as usize].intent.as_ref().unwrap();
+        assert_eq!((intent.turn, intent.pitch), (0.0, 0.0));
+
+        // Real mouse movement sets asked aim and leaves rate intents zero.
+        apply(&mut world, &mut players, key, unit, &Command { mouse_scale: Some(1.0), ..Default::default() }, &[[100.0, -50.0]], 5., 1., 0.);
+        let intent = players.shadows[unit.slot as usize].intent.as_ref().unwrap();
+        assert_eq!((intent.turn, intent.pitch), (0.0, 0.0));
+        let ask = crate::vehicles::module::f2::live_seats::test_turret_ask_in(&world, turret_ref).unwrap();
+        assert!(ask[0] < -0.1 && ask[1] > 0.05, "{ask:?}");
     }
 }

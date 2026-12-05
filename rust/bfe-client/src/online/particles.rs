@@ -175,7 +175,7 @@ impl Prepared {
             particles.refraction = Some(refraction::Refraction::new(&materials, &mut particles, textures, resources, bridge)?);
         }
         if let Some(hazes) = hazes.filter(|v| !v.is_empty()) {
-            let made = if haze::supported(bridge) {
+            let made = if haze::supported(resources) {
                 haze::Haze::new(&hazes, &mut particles, textures, resources, bridge)
             } else {
                 Err("this display has no half-float colour targets".to_string())
@@ -315,12 +315,10 @@ impl Prepared {
                 effect_glows.push(Some(known));
                 continue;
             }
-            let prefix = format!("{name}/");
-            let mut meshes: Vec<_> = content.models.iter().filter(|m| m.name.starts_with(&prefix)).collect();
+            let mut meshes = content.model_parts(name);
             // A map effect's model comes from the map's environment pack.
             if meshes.is_empty() {
-                let prefix = format!("environment/{name}/");
-                meshes = content.models.iter().filter(|m| m.name.starts_with(&prefix)).collect();
+                meshes = content.model_parts(&format!("environment/{name}"));
             }
             let Some(first) = meshes.first() else {
                 effect_glows.push(None);
@@ -609,8 +607,11 @@ impl Particles {
                 }
                 x[7] = row[d::SIZE] as f32;
                 x[8] = row[d::ROTATION] as f32;
-                x[9] = row[d::SHAPE] as f32;
-                x[10] = row[d::LENGTH] as f32;
+                // The shader's shape vector: half size, rotation, streak
+                // length, shape (a spark is a streak of its length, a flat
+                // billboard a quad on its two axes).
+                x[9] = row[d::LENGTH] as f32;
+                x[10] = row[d::SHAPE] as f32;
             }
             b.add(&mut self.sequence);
         }
@@ -811,6 +812,35 @@ pub(super) fn swbf2_near_fade_vertex(vertex: &str) -> Result<String, String> {
     ))
 }
 
+/// A program a Battlefront II battle builds itself: what the program builder is handed for it.
+pub struct BuiltProgram {
+    pub name: &'static str,
+    pub kind: bfe_render::shader::Kind,
+    pub lamps: bool,
+    pub vertex: String,
+    pub fragment: String,
+}
+
+/// The programs a Battlefront II battle builds itself, from the catalog's particle programs and
+/// its own stages (the near fade, the haze and its composite, the refraction). The shader
+/// checks read them beside the catalog's (`render-smoke --dump-shaders`): a driver compiles
+/// these too.
+pub fn built_program_sources() -> Result<Vec<BuiltProgram>, String> {
+    use bfe_render::{programs::{sources, spec}, shader::Kind};
+    let mut built = Vec::new();
+    for (name, key) in [("particle-cpu-2005", "effects/particle-cpu"), ("particle-analytic-2005", "effects/particle-analytic")] {
+        let spec = spec(key)?;
+        let (vertex, fragment) = sources(spec);
+        built.push(BuiltProgram { name, kind: spec.kind, lamps: spec.lamps, vertex: swbf2_near_fade_vertex(&vertex)?, fragment });
+    }
+    let (vertex, _) = sources(spec("effects/particle-cpu")?);
+    let effect = |name, vertex: String, fragment: &str| BuiltProgram { name, kind: Kind::Effect, lamps: false, vertex, fragment: fragment.to_owned() };
+    built.push(effect("haze-particle", haze::haze_vertex(&vertex)?, include_str!("particles/haze.frag")));
+    built.push(effect("haze-composite", include_str!("particles/haze_composite.vert").to_owned(), include_str!("particles/haze_composite.frag")));
+    built.push(effect("refraction", refraction::refraction_vertex(&vertex)?, include_str!("particles/refraction.frag")));
+    Ok(built)
+}
+
 fn swbf2_particle_program(
     bridge: &mut Bridge,
     spec: &bfe_render::programs::Spec,
@@ -875,9 +905,9 @@ mod batch_capacity_tests {
     }
 
     /// What a lowered stage declares: (inputs, outputs, uniforms) as (type, name) pairs. Lines of
-    /// the form `[flat] [precision] type name;` after the qualifier; `varying` is an output in
-    /// the vertex stage and an input in the fragment stage, as the shader prefixes define it.
-    fn interface(glsl: &str, vertex: bool) -> (Vec<(String, String)>, Vec<(String, String)>, Vec<(String, String)>) {
+    /// the form `[flat] [precision] type name;` after the qualifier. No stage says `varying` or
+    /// `attribute` (reserved words of GLSL ES 3.00 that no macro of ours stands in for any more).
+    fn interface(glsl: &str, _vertex: bool) -> (Vec<(String, String)>, Vec<(String, String)>, Vec<(String, String)>) {
         let (mut ins, mut outs, mut uniforms) = (Vec::new(), Vec::new(), Vec::new());
         for line in glsl.lines() {
             let line = line.trim().trim_end_matches(';');
@@ -889,8 +919,7 @@ mod batch_capacity_tests {
             match qualifier {
                 "in" => ins.push(pair),
                 "out" => outs.push(pair),
-                "varying" if vertex => outs.push(pair),
-                "varying" => ins.push(pair),
+                "varying" | "attribute" => panic!("a stage says `{qualifier}`: {line}"),
                 "uniform" => uniforms.push(pair),
                 _ => {}
             }

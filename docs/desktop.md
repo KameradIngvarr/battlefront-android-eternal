@@ -1,7 +1,7 @@
 # Desktop client
 
-The desktop client ships as an installable native application for Windows (`x64`)
-and Linux (`x64` and `arm64`), bundling the game runtime (`bfe-client`), the
+The desktop client ships as an installable native application for Windows (`x64`),
+Linux (`x64` and `arm64`) and macOS (Apple silicon, `arm64`), bundling the game runtime (`bfe-client`), the
 dedicated server (`bfeserver`), the content preparation tools and their
 standalone Python, FFmpeg and KTX-Software toolchain. [MULTIPLAYER.md](../MULTIPLAYER.md)
 covers the release plan; this note covers what ships, where it installs and how
@@ -43,6 +43,7 @@ Native packages built by `.github/workflows/release.yml` and staged by
 | Windows NSIS (`Battlefront-Eternal-<version>-win-x64.exe`) | `%LOCALAPPDATA%\Programs\Battlefront Eternal` (per-user, directory selectable in the installer) | Start Menu and Desktop shortcuts to `bfe-client.exe`; per-user uninstall entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Battlefront Eternal` |
 | Linux Debian (`Battlefront-Eternal-<version>-linux-<amd64\|arm64>.deb`) | `/opt/Battlefront Eternal` | `/usr/bin/battlefront-eternal`, `/usr/bin/bfe-client` and `/usr/bin/bfeserver` symlinks; `/usr/share/applications/battlefront-eternal.desktop`; `/usr/share/icons/hicolor/` icons |
 | Linux AppImage (`Battlefront-Eternal-<version>-linux-<x86_64\|arm64>.AppImage`) | Runs in place from any folder | Registers `~/.local/share/applications/battlefront-eternal.desktop`, hicolor icons and `~/.local/bin/battlefront` on launch |
+| macOS disk image (`Battlefront-Eternal-<version>-macos-arm64.dmg`) | `/Applications/Battlefront Eternal.app` (Apple silicon, macOS 12.3+, signed and notarized) | `Battlefront Eternal.app` bundle in Applications; self-updates in place |
 | Linux dedicated server (`battlefront-eternal-server_<version>_linux-<amd64\|arm64>.tar.xz`) | Extracted by the operator (`versions/<version>/` under the server root) | `bfeserver` at the archive root beside `tools/`, `toolchain/`, `legal/` and `bfe-tree.json` |
 
 On Windows, running `Uninstall Battlefront Eternal.exe` removes the installed
@@ -521,6 +522,13 @@ seconds of progress in the window title. The menu remains available, and
 `logs/sound-maintenance.log` records the work. Closing the client stops
 maintenance. It resumes unfinished work at the next launch. Read-only
 content remains playable.
+
+A file added to prepared content by a later release, where one quick tool
+makes it from the game copy, is added without preparing again: in the menus,
+once a launch, the client runs `prepare.py --additions`, which runs no
+preparation step and leaves `.prepare.json` as it is
+(`logs/additions.log`). The one such file is the 2004 end of battle's
+picture ([scoreboard.md](scoreboard.md#the-battles-end)).
 
 **Enhanced sound** is a choice on the confirm screen, on unless the player
 turns it off (`enhancedSound` in `desktop-settings.json`). It is the
@@ -1195,18 +1203,49 @@ Targets:
 `main`, every pull request and on demand: the generated-code check
 (`cargo xtask check`), Linux `x64` and `arm64` unit and integration tests
 and the Python tests of the preparation and packaging tools
-(`build/ci/python-tests.py`), Windows `x64` unit tests, the macOS `arm64`
-job (`build/ci/macos.sh`: the same lint, tests and server start as Linux, then
-the app bundle, disk image and update payload built and checked by
-`build/ci/macos-package.sh`), and the software OpenGL `renderer-smoke-native`
-job.
+(`build/ci/python-tests.py`), Windows `x64` unit tests, and the software
+OpenGL `renderer-smoke-native` job.
 No job in this repository uses a self-hosted runner.
+
+A change of documentation only (`**/*.md`, `docs/**`, `LICENSE`) runs the
+repository policy (`.github/workflows/policy.yml`, on every change) and
+nothing else. The Linux `x64` script
+`build/ci/linux.sh` runs as two jobs side by side: `lint` (formatting, policy,
+Clippy and its budgets, the determinism budget, the server start, the Python
+tests) and `tests` (the workspace tests). On a pull request Linux `arm64` runs
+the determinism gate, the release build and the app smoke; its full test pass
+runs on `main`. When every job passes, the run leaves an artifact
+`ci-pass-<tree>`; the release workflow skips its own test suites for a tree a
+run of this repository's own branches passed. `build/ci/quick.sh` is a short
+check for a machine with many cores before pushing: the policy, the budgets
+and the tests of the crates a branch changes.
+
+`build/first-start-matrix.sh` plays the start of every kind of player with the
+packaged client and the real preparation tools: owning the 2004 game, the 2005
+game or both; starting fresh, from the library the previous preview prepared,
+or from one a stopped preparation left unfinished; on Linux and, under Wine, on
+the Windows build. It needs both games, so no hosted runner can run it: run it
+by hand before a release (about 6 minutes with `--quick`, half an hour for the
+whole Linux half; see its header). Wine is not Windows: the part that needs no
+game, the preparation tools' own tests with the Python the installer ships,
+runs on GitHub's Windows runner in every pull request (job `windows-tools`).
+
+The macOS `arm64` checks are `build/ci/macos.sh` (the same lint, tests and
+server start as Linux), then the app bundle, disk image and update payload
+built and checked by `build/ci/macos-package.sh`, and a start of the packaged
+app. Pull requests from forks, and manual runs, do them on GitHub-hosted
+runners. For `main` and for pull requests whose branch is in this repository, a
+Mac the project runs does them and posts the commit status
+`macOS (project Mac)`; those runs show the hosted macOS jobs as skipped. That
+Mac is not a GitHub Actions runner: it takes nothing from a workflow and
+fetches only this repository's own branches.
 
 `.github/workflows/release.yml` builds the native Windows (`windows-latest`
 MSVC `x64`) and Linux (`ubuntu-24.04` `x64` and `ubuntu-24.04-arm` `arm64`)
 desktop installers, dedicated server archives and update payloads with the
-pinned Rust toolchain (`1.99.0`, `--locked`), runs the native Rust and
-distribution test suites, verifies each package on its runner with
+pinned Rust toolchain (`1.99.0`, `--locked`), runs the native Rust test
+suites (unless CI already passed on the same tree) and the distribution
+tests, verifies each package on its runner with
 `build/native/check-packages.py`, and publishes the release through
 `build/publish-distribution.py`. A Windows installer without a code-signing
 certificate shows a SmartScreen warning. The same workflow builds the Mac app

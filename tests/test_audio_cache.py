@@ -112,16 +112,21 @@ class AudioCacheTest(unittest.TestCase):
                                     ends.append((event['battle'], event['ok']))
                                     break
                         service.stdin.close()
+                        # A worker may answer only after the last battle is made: keep what the
+                        # service says until it ends.
+                        said.extend(line.strip() for line in service.stdout)
                         self.assertEqual(service.wait(60), 0)
                     finally:
                         watchdog.cancel()
                         service.kill()
                     self.assertEqual(ends, [('yarn', True), ('spindle', True)])
                     # The log says the service is up, its workers too, and each battle it takes and what it cost.
-                    for start in ('Enhanced sound service up: 2 workers within', 'Enhanced sound: workers answering after',
+                    for start in ('Enhanced sound service up: 2 workers within', 'Enhanced sound: first worker ready after', 'Enhanced sound: workers ready after',
                                   '[yarn] taken: 0 stream segments and 1 samples to make',
                                   '[yarn] Enhanced sound took 1 item runs', '[spindle] taken:'):
-                        self.assertTrue(any(line.startswith(start) for line in said), (start, said))
+                        # Anywhere in a line: the workers answer on a thread of their own, whose line can
+                        # run into one the service prints at the same moment.
+                        self.assertTrue(any(start in line for line in said), (start, said))
                 made[way] = {name: json.loads((audio / 'enhanced' / name / 'manifest.json').read_bytes())
                              for name in ('yarn', 'spindle')}
         self.assertEqual(made['served'], made['alone'])
@@ -174,7 +179,13 @@ class AudioCacheTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / 'shared.json'
             real = Path.replace
-            refusals = iter([PermissionError(13, 'Access is denied')] * 2)
+            # The answer Windows gives while another program holds the file: only that one is waited
+            # out, on any system this test runs on.
+            def refusal():
+                error = PermissionError(13, 'Access is denied')
+                error.winerror = 5
+                return error
+            refusals = iter([refusal(), refusal()])
 
             def flaky(self, other):
                 error = next(refusals, None)

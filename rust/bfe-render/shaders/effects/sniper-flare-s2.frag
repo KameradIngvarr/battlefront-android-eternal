@@ -1,17 +1,17 @@
 #version 300 es
-#define varying in
+highp float bfeSquare( highp float a ) { return a * a; }
 layout(location = 0) out highp vec4 pc_fragColor;
-#define gl_FragColor pc_fragColor
-#define gl_FragDepthEXT gl_FragDepth
-#define texture2D texture
-#define textureCube texture
-#define texture2DProj textureProj
-#define texture2DLodEXT textureLod
-#define texture2DProjLodEXT textureProjLod
-#define textureCubeLodEXT textureLod
-#define texture2DGradEXT textureGrad
-#define texture2DProjGradEXT textureProjGrad
-#define textureCubeGradEXT textureGrad
+
+
+
+
+
+
+
+
+
+
+
 precision highp float;
 	precision highp int;
 	precision highp sampler2D;
@@ -55,9 +55,9 @@ float luminance( const in vec3 rgb ) {
 }
 
 
-  varying vec2 vCorner;
-  varying vec4 vColor;
-  varying vec4 vParam;
+  in vec2 vCorner;
+  in vec4 vColor;
+  in vec4 vParam;
   void main() {
     float r = length(vCorner);
     if (r > 1.0) discard;
@@ -72,11 +72,11 @@ float luminance( const in vec3 rgb ) {
       energy = vec3(1.0) * core + rgb * (bloom + rays);
     } else {
       float width = max(vParam.y, 0.02);
-      float band = exp(-pow((r - (1.0 - width)) / width, 2.0));
+      float band = exp(-bfeSquare((r - (1.0 - width)) / width));
       energy = mix(rgb, vec3(1.0), 0.35) * band * 1.6;
     }
     energy *= vColor.a * (1.0 - smoothstep(0.85, 1.0, r));
     vec3 color = 1.0 - exp(-energy);
     if (max(color.r, max(color.g, color.b)) < 0.002) discard;
-    gl_FragColor = vec4(color, 0.0);
+    pc_fragColor = vec4(color, 0.0);
   }

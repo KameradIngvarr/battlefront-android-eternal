@@ -22,9 +22,7 @@ pub use combat::{InputLockMask, MovementOverride};
 #[cfg(test)]
 mod tests;
 
-// Contact geometry and rolling friction still need in-game measurements.
-const PROVISIONAL_ROLL_BRAKE: f64 = 0.0;
-const PROVISIONAL_ROLL_LEDGE_AIR: Air = Air::Fall;
+// Contact geometry still needs in-game measurements.
 const PROVISIONAL_FORWARD_ROLL_SIDE_RATIO: f64 = 1.0;
 const PROVISIONAL_STANDING_BRAKE: f64 = STAND_MODE.brake;
 const PROVISIONAL_CROUCH_BRAKE: f64 = CROUCH_MODE.brake;
@@ -200,7 +198,23 @@ pub struct Tuning {
 
 fn nonnegative(value: f64) -> bool { value.is_finite() && value >= 0.0 }
 
+/// Endurance's bonus (Energy Regen): energy comes back this many times as fast.
+pub const ENDURANCE_RESTORE: f64 = 1.5;
+
 impl Tuning {
+    /// The class's numbers for a soldier who holds Endurance's bonus (or as they are): both
+    /// recovery rates, moving and standing, times [`ENDURANCE_RESTORE`].
+    pub fn with_endurance(&self, held: bool) -> Self {
+        if !held {
+            return *self;
+        }
+        Self {
+            energy_restore: self.energy_restore * ENDURANCE_RESTORE,
+            energy_restore_idle: self.energy_restore_idle * ENDURANCE_RESTORE,
+            ..*self
+        }
+    }
+
     /// May also be checked when resolving a prepared class.
     pub fn validate(&self) -> Result<(), ProfileError> {
         let controls = [self.stand, self.crouch, self.sprint, self.jump, self.jet, self.roll, self.tumble];
@@ -499,7 +513,10 @@ impl State {
             self.sprint_time = None;
             ended = true;
         }
-        if self.roll.is_some() && (held_down || body.posture != PROVISIONAL_ROLL_POSTURE) {
+        // A roll goes on with nothing under it (it falls as it rolls); only a jump state,
+        // a lock, a tumble or a posture change takes it away.
+        let roll_held = airborne || body.lock > 0.0 || self.tumble.is_some();
+        if self.roll.is_some() && (roll_held || body.posture != PROVISIONAL_ROLL_POSTURE) {
             self.roll = None;
             ended = true;
         }
@@ -639,7 +656,7 @@ impl Mover {
         }
         if rolling && (self.posture != PROVISIONAL_ROLL_POSTURE || state.sprint_time.is_some()
             || state.tumble.is_some()
-            || !self.grounded || self.air != Air::None || self.lock > 0.0) {
+            || self.air != Air::None || self.lock > 0.0) {
             return Err(ProfileError::InvalidState);
         }
         Ok(rolling)
@@ -750,6 +767,20 @@ impl Mover {
                 if f > 0.0 && s.abs() <= PROVISIONAL_FORWARD_ROLL_SIDE_RATIO * f { RollDirection::Forward }
                 else if s < 0.0 { RollDirection::Left } else { RollDirection::Right }
             });
+            // The game's tick drives the soldier by his keys before it looks at the roll, so a direction key
+            // pressed on the roll's own tick has already moved him when the roll boosts his motion: a roll from
+            // standing with the key and the roll pressed together goes along the key (stock captures).
+            if !controls.owns_horizontal() {
+                let mut mode = if self.posture == Posture::Crouch {
+                    tuning.crouch.mode(PROVISIONAL_CROUCH_BRAKE)
+                } else {
+                    tuning.stand.mode(PROVISIONAL_STANDING_BRAKE)
+                };
+                if self.posture != Posture::Crouch && input.forward < 0.0 && self.max_speed > 0.0 {
+                    mode.forward *= self.max_strafe / self.max_speed;
+                }
+                self.drive_swbf2_ground(input, dt, &trig, false, mode);
+            }
             self.boost_roll(&trig, self.max_speed * tuning.roll_speed_factor);
             self.posture = PROVISIONAL_ROLL_POSTURE;
             self.state_time = 0.0;
@@ -1140,16 +1171,35 @@ impl Mover {
     fn roll_tick(&mut self, input: &Input, dt: f64, mut trig: Trig, scene: &mut Scene,
         tuning: &Tuning, mut roll: Roll, controls: &MovementOverride, ai: bool) -> Result<Option<Roll>, ProfileError> {
         let yaw = self.aim_yaw;
-        let mode = tuning.roll.mode(PROVISIONAL_ROLL_BRAKE);
+        let mode = tuning.roll.mode(0.0);
         // The roll row applies to everyone, as in the air.
-        controls.translate(self, input, dt, &trig, false, Mode { turn: air_turn(mode.turn, ai), ..mode });
+        let turn = air_turn(mode.turn, ai);
+        if controls.owns_horizontal() {
+            controls.translate(self, input, dt, &trig, false, Mode { turn, ..mode });
+        } else {
+            // The game moves a rolling soldier as it moves one in the air: speed into a
+            // touched surface is dropped, air drag slows him, the roll row steers him a
+            // little, and gravity pulls him only while nothing holds him up. So the roll
+            // keeps its speed on the ground, carries on over bumps, steps and ledges, and
+            // ends on its clock alone.
+            if self.grounded {
+                let into = self.velocity.dot(self.normal);
+                if into < 0.0 {
+                    self.velocity.add_scaled(self.normal, -into);
+                }
+            }
+            let speed = self.velocity.length();
+            if speed > 0.0 {
+                self.velocity.multiply_scalar(v8math::exp(-SWBF2_AIR_DRAG * speed * dt));
+            }
+            self.steer_swbf2_air(input, dt, &trig, tuning.roll, false);
+            controls.integrate(self, dt);
+            self.turn(input, dt, false, turn);
+        }
         self.finish_motion(&mut trig, yaw)?;
         self.collide_as(PROVISIONAL_ROLL_POSTURE, &trig, scene);
         roll.elapsed += dt;
-        if !self.grounded {
-            self.set_air(PROVISIONAL_ROLL_LEDGE_AIR);
-            Ok(None)
-        } else if roll.elapsed > tuning.roll_seconds() {
+        if roll.elapsed > tuning.roll_seconds() {
             self.finish_roll();
             Ok(None)
         } else {

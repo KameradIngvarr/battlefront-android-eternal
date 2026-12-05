@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -190,6 +191,28 @@ MAPS = [
 LOCALS = {"geo1": ["geo"], "end1": ["ewk"]}
 
 
+class FailureCauseTests(unittest.TestCase):
+    def test_only_a_fault_of_the_copy_sends_the_player_to_repair_the_copy(self):
+        """A failed step's record says whose fault it most likely is. Every failure used to tell the player
+        that a game file was probably damaged, and a player whose copy Steam had just verified was told so
+        for a fault of the preparation itself."""
+        said = lambda *lines: prepare.cause(prepare.Ran(False, lines))
+        # What stopped a valid copy's preparation on Windows in preview 417: the tools' own check.
+        self.assertEqual(said("The loading screen or the battle interface: output path escapes the family root: "
+                              "common\\shell\\load\\dea1\\86\\dea_1.png"), "program")
+        self.assertEqual(said("Traceback (most recent call last):", "KeyError: 'rigs'"), "program")
+        self.assertEqual(said(), "program")
+        # A file of the game: missing, cut or unreadable.
+        game_file = prepare.GAME / "side" / "rep.lvl"
+        self.assertEqual(said(f"FileNotFoundError: [Errno 2] No such file or directory: '{game_file}'"), "copy")
+        self.assertEqual(said(f"{game_file}: the archive ends inside a chunk"), "copy")
+        # The system's refusals, whatever file they name.
+        for line in ("OSError: [Errno 28] No space left on device", "PermissionError: [WinError 5] Access is denied: 'x'",
+                     "PermissionError: [WinError 32] The process cannot access the file because it is being used by "
+                     f"another process: '{game_file}'", "MemoryError", "PermissionError: [Errno 13] Permission denied: 'a'"):
+            self.assertEqual(said(line), "computer", line)
+
+
 class PlanTests(unittest.TestCase):
     def keys(self):
         steps, has_maps = prepare.plan(8, maps=MAPS, locals_of=LOCALS, sublevels={})
@@ -294,6 +317,37 @@ class PlanTests(unittest.TestCase):
 
 
 
+class TexturesLaterTests(unittest.TestCase):
+    def test_the_core_leaves_the_ktx2_copies_only_when_the_textures_step_runs(self):
+        from types import SimpleNamespace
+        with unittest.mock.patch.object(prepare, "ktx_ok", return_value=True):
+            self.assertTrue(prepare.textures_later(SimpleNamespace(core_only=False)))
+            self.assertFalse(prepare.textures_later(SimpleNamespace(core_only=True)))
+        with unittest.mock.patch.object(prepare, "ktx_ok", return_value=False):
+            self.assertFalse(prepare.textures_later(SimpleNamespace(core_only=False)))
+
+
+class ExtractionMemoryTests(unittest.TestCase):
+    def test_a_computer_with_little_free_memory_still_runs_several_maps(self):
+        GB = prepare.zero_memory.GB
+        with unittest.mock.patch.object(prepare.zero_family, "is_swbf2", return_value=True):
+            # The 12-core player computer with 2.6 GB free of 16 GB ran its 2005 maps two at a time.
+            self.assertEqual(prepare.extraction_workers(12, free=int(2.6 * GB), total=16 * GB), 4)
+            # Those running count as the tools' own, not as taken: the same answer with two running.
+            running = 2 * prepare.EXTRACTION_MB["swbf2"] * prepare.zero_memory.MB
+            self.assertEqual(prepare.extraction_workers(12, free=int(2.6 * GB) - running, total=16 * GB, running=2), 4)
+            # Nearly nothing free: two, as always.
+            self.assertEqual(prepare.extraction_workers(12, free=GB, total=16 * GB), 2)
+
+
+class RunOrderTests(unittest.TestCase):
+    def test_the_2005_core_starts_the_armies_first_and_the_effect_packs_last(self):
+        import zero_mission2
+        keys = ["effects:tat2", "map:tat2", "effects:cor1", "map:cor1", "side:rep", "side:all", "common"]
+        ordered = [item[0] for item in sorted(([key] for key in keys), key=zero_mission2.run_order)]
+        self.assertEqual(ordered, ["side:rep", "side:all", "map:tat2", "map:cor1", "common", "effects:tat2", "effects:cor1"])
+
+
 class ImportMigrationTests(unittest.TestCase):
     def test_old_maps_are_rebuilt_without_reextracting_armies_or_audio(self):
         import json
@@ -309,6 +363,33 @@ class ImportMigrationTests(unittest.TestCase):
             state.mark('map:yav1')
             resumed = prepare.State(path)
             self.assertTrue(resumed.done('map:yav1'))
+
+    def test_a_copy_that_moved_keeps_its_work_and_is_recorded_where_it_is_now(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / '.prepare.json'
+            done = ['catalog', 'side:rep', 'common', 'map:yav1']
+            game = Path(root) / 'new' / 'GameData' / 'Data' / '_LVL_PC'
+            game.mkdir(parents=True)
+            with unittest.mock.patch.object(prepare, 'GAME', game):
+                for gone in (str(Path(root) / 'old' / 'GameData' / 'Data' / '_LVL_PC'),
+                             'Q:\\Games\\Star Wars Battlefront\\GameData\\Data\\_LVL_PC'):
+                    with self.subTest(gone=gone):
+                        path.write_text(json.dumps({'version': prepare.STATE_VERSION, 'game': gone, 'addOns': [],
+                            'mapImportVersion': prepare.MAP_IMPORT_VERSION, 'muzzleVersion': prepare.SIDE_EXPORT_VERSION,
+                            'commonVersion': prepare.COMMON_VERSION, 'done': done}))
+                        state = prepare.State(path, installed=[], skipped=[])
+                        self.assertEqual(state.data['done'], done)
+                        state.mark('shell')
+                        saved = json.loads(path.read_text())
+                        self.assertEqual(saved['game'], str(game))
+                        self.assertTrue(prepare.State(path, installed=[], skipped=[]).done('map:yav1'))
+                # Another copy that is still there: its work is not this copy's.
+                other = Path(root) / 'other'
+                other.mkdir()
+                path.write_text(json.dumps({'version': prepare.STATE_VERSION, 'game': str(other), 'done': done}))
+                self.assertEqual(prepare.State(path, installed=[], skipped=[]).data['done'], [])
 
     def test_old_muzzles_rebuild_only_side_steps(self):
         import json

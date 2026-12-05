@@ -3,7 +3,8 @@ pub(crate) mod assets;
 mod body;
 pub(crate) mod cloth;
 mod drape;
-mod near;
+pub(crate) mod highlight;
+pub(crate) mod near;
 mod network;
 #[cfg(test)]
 mod probe;
@@ -30,6 +31,9 @@ use three::{Matrix4, Quaternion, Vector3};
 /// Where in time a slot is shown: the player's own 2005 soldier while he is
 /// ahead at the prediction's clock, every other soldier at `base`, the clock
 /// the replicated world is shown at.
+/// Enhanced: how long a soldier taken off the field alive fades out, and his next body fades in (ticks).
+const FADE_TICKS: f64 = 30.;
+
 fn clock_of(ahead: Option<network::Ahead>, base: f64, id: Option<(u32, u32)>) -> f64 {
     ahead.filter(|ahead| id == Some(ahead.id)).map_or(base, |ahead| ahead.shown(base))
 }
@@ -55,6 +59,8 @@ fn saber_global_on(state: &State, combo_active: bool, flying: bool) -> bool {
 }
 
 const THROWN_HISTORY: usize = 16;
+/// Lives remembered as come apart (a few battles' worth of droids).
+const BLOWN: usize = 256;
 
 #[derive(Clone, Copy, Default)]
 struct ThrownSample {
@@ -306,6 +312,12 @@ struct Slot {
     aim_bones: Option<AimBones>,
     /// The cloth restarts from its rest shape (a new life, a teleport, another body).
     cloth_cut: bool,
+    /// Enhanced: the clock the soldier left the field alive (no corpse) and fades out from.
+    leaving: Option<f64>,
+    /// Enhanced: the clock the soldier came in and fades in from (the player's own next body after he left).
+    arrive: Option<f64>,
+    /// When this body's death began, if it has.
+    died_at: Option<f64>,
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct Drawn {
@@ -349,10 +361,11 @@ impl Slot {
         shown: f64,
         hidden: Option<(u32, u32)>,
         hidden_crew: &[(u32, u32)],
+        blown: &[(u32, u32)],
         camera: &bfe_render::core::Camera,
     ) -> Option<State> {
         let id = self.id?;
-        if hidden == Some(id) || hidden_crew.contains(&id) {
+        if hidden == Some(id) || hidden_crew.contains(&id) || blown.contains(&id) {
             return None;
         }
         let state = self.actor.state_at(shown);
@@ -407,6 +420,8 @@ pub(crate) struct Characters {
     /// the camera follows him (`network::Ahead`).
     ahead: Option<network::Ahead>,
     hidden_crew: Vec<(u32, u32)>,
+    /// Lives that came apart (a droid's pieces fly instead): never drawn again.
+    blown: Vec<(u32, u32)>,
     chairs: Vec<rider::ChairSeat>,
     /// Soldiers working a remote turret chair: the soldier, its seat's world
     /// frame and the chair's seat.
@@ -419,6 +434,10 @@ pub(crate) struct Characters {
     /// Whether the game's soldier near rule applies to this frame's view (not in first person).
     near_rule: bool,
     near_blends: near::Blends,
+    /// Enhanced: a soldier taken off the field alive fades out, and the player's own next body fades in.
+    arrivals: bool,
+    /// When the player's own soldier last left the field alive.
+    own_left: Option<f64>,
 }
 fn register(bridge: &mut Bridge, textures: &[u32], part: Part, skin: bool) -> Result<Row, String> {
     let (mut row, key) = material_row(bridge, textures, part.material, skin)?;
@@ -721,6 +740,9 @@ impl Characters {
                 weapon_pose: None,
                 aim_bones: None,
                 cloth_cut: false,
+                leaving: None,
+                arrive: None,
+                died_at: None,
             })
             .collect();
         Ok(Self {
@@ -742,7 +764,10 @@ impl Characters {
             telemetry: std::env::var_os("BFE_BENCH").is_some(),
             near_rule: true,
             near_blends: near::Blends::default(),
+            arrivals: false,
+            own_left: None,
             hidden_crew: Vec::with_capacity(64),
+            blown: Vec::with_capacity(BLOWN),
             chair_riders: Vec::with_capacity(chairs.len()),
             chairs,
             camera_at: bfe_render::shader::FRAME_OFFSETS[bfe_render::shader::FRAME_MEMBERS
@@ -768,10 +793,18 @@ impl Characters {
         let Some(model) = self.classes.get(class).copied().flatten() else {
             return 0..0;
         };
-        self.preview.draw(bridge, model, &self.models[model], parent, dt, view, projection, theme, build)
+        self.preview.draw(bridge, class, model, &self.models[model], parent, dt, view, projection, theme, build)
+    }
+    /// The next draw of the stage shows its body from the start.
+    pub fn restart_preview(&mut self) {
+        self.preview.restart();
     }
     /// The saberEffects setting: Enhanced tints each blade's glow strip with
     /// its colour and lengthens the swing trail, on the stage and in battle.
+    /// Enhanced: soldiers taken off the field alive fade out and the player's own next body fades in.
+    pub fn set_arrivals(&mut self, enhanced: bool) {
+        self.arrivals = enhanced;
+    }
     pub fn set_saber_enhanced(&mut self, enhanced: bool) {
         self.ribbons.enhanced = enhanced;
         self.preview.saber_enhanced = enhanced;
@@ -804,7 +837,7 @@ impl Characters {
                 s.id?;
                 let shown = clock_of(self.ahead, self.shown, s.id);
                 let model = &self.models[s.model];
-                let body_state = s.visible(shown, self.hidden_own, &self.hidden_crew, &camera);
+                let body_state = s.visible(shown, self.hidden_own, &self.hidden_crew, &self.blown, &camera);
                 let thrown_visible = s.thrown.matrix_at(shown).is_some_and(|m| {
                     camera
                         .frustum
@@ -860,6 +893,7 @@ impl Characters {
     }
     pub fn clear(&mut self) {
         self.leases.clear();
+        self.blown.clear();
         self.vacant.clear();
         self.vacant.extend((0..self.slots.len()).rev());
         for slot in &mut self.slots {
@@ -901,7 +935,11 @@ impl Characters {
             s.weapon_pose = None;
             s.aim_bones = None;
             s.cloth_cut = true;
+            s.leaving = None;
+            s.arrive = None;
+            s.died_at = None;
         }
+        s.leaving = None;
         s.seen = true;
         Some(i)
     }
@@ -912,6 +950,9 @@ impl Characters {
     }
     fn sample(&mut self, i: usize, state: State, thrown: Option<&ThrownSaberPose>) {
         let slot = &mut self.slots[i];
+        if state.action == Action::Death {
+            slot.died_at.get_or_insert(f64::from(state.tick));
+        }
         let model = &self.models[slot.model];
         let mut pose = self.poses.slot(i, model.class.animation.rig.joints.len());
         let before = slot.actor.fallback_deaths;
@@ -1006,6 +1047,13 @@ impl Characters {
         let in_prediction = replay.is_some_and(|_| receiver.control_family == bfe_family::GameFamily::Swbf2 && receiver.infantry_view.is_none());
         self.ahead = in_prediction.then(|| network::Ahead::frame(self.ahead, receiver.epoch, own_life, receiver.own.tick, receiver.clock.shown,
             predicted.map(|(_, (tick, displayed), rounds, _)| network::Predicted { tick, displayed, root: Matrix4::default(), rounds, reloading: false }))).flatten();
+        // A local 2005 battle draws his body from the world's ticks but his
+        // shots from his own trigger (`Replay::present_local`): his gun fires
+        // at those, on the clock his soldier is drawn at, and the world's word
+        // of the same rounds is not played a second time.
+        let local_shots = replay
+            .filter(|replay| receiver.infantry_view.is_some() && replay.shots_ahead())
+            .map(|replay| replay.shots.iter().map(|shot| shot.button).collect::<Vec<_>>());
         // Where the camera follows him: the prediction and its smoothing offset.
         let (ahead_body, ahead_offset) = (predicted.map(|(body, ..)| body), predicted.map_or([0.; 3], |(.., offset)| offset));
         for s in &mut self.slots {
@@ -1025,12 +1073,38 @@ impl Characters {
                     .is_some_and(Option::is_some);
             }
         }
+        let (shown, arrivals) = (self.shown, self.arrivals);
+        let mut own_left = self.own_left.filter(|at| shown - at < 600.);
         for (i, s) in self.slots.iter_mut().enumerate().filter(|(_, s)| !s.seen) {
-            if let Some(id) = s.id.take() {
-                self.leases.remove(&id);
-                self.vacant.push(i);
+            let Some(id) = s.id else { continue };
+            // Enhanced: a soldier gone without a corpse (alive, or dead for under half a second: taken off
+            // for the hero or a change of unit) fades out before his slot goes.
+            if arrivals {
+                match s.leaving {
+                    None if s.died_at.is_none_or(|at| shown - at < FADE_TICKS) => {
+                        s.leaving = Some(shown);
+                        if id == own_life {
+                            own_left = Some(shown);
+                        }
+                        continue;
+                    }
+                    Some(at) if shown - at < FADE_TICKS => continue,
+                    _ => {}
+                }
+            }
+            s.id = None;
+            self.leases.remove(&id);
+            self.vacant.push(i);
+        }
+        // The player's own next body after he left the field alive fades in.
+        if let Some(&i) = own_left.and_then(|_| self.leases.get(&own_life)) {
+            let s = &mut self.slots[i];
+            if s.leaving.is_none() {
+                s.arrive.get_or_insert(shown);
+                own_left = None;
             }
         }
+        self.own_left = own_left;
         for row in receiver
             .active()
             .filter(|row| row[r::KIND] as u32 == k::SOLDIER)
@@ -1078,6 +1152,9 @@ impl Characters {
                 // that starts the throw, so the server's word of the press is kept.
                 let fired = matches!(e.action, Action::Fire | Action::FireSecondary | Action::FireSecondary2);
                 if fired && !e.prepare && self.ahead.is_some_and(|ahead| ahead.id == e.owner) {
+                    continue;
+                }
+                if fired && !e.prepare && local_shots.is_some() && e.owner == own_life {
                     continue;
                 }
                 if let Some(&i) = self.leases.get(&e.owner) {
@@ -1153,6 +1230,15 @@ impl Characters {
             let Some(tick) = slot.clocks.sample_tick(row, record_tick, snapshot_tick) else {
                 continue;
             };
+            if let Some(buttons) = local_shots.as_ref().filter(|_| own) {
+                slot.clocks.fired_elsewhere(row[r::FIRE_COUNTER]);
+                for &button in buttons {
+                    // A thrown round is the throw already playing from its press.
+                    if !slot.clocks.throwing(tick) {
+                        slot.clocks.event(if button == 1 { Action::FireSecondary } else { Action::Fire }, tick);
+                    }
+                }
+            }
             let model = &self.models[slot.model];
             let weapon = model
                 .weapons
@@ -1500,6 +1586,45 @@ impl Characters {
         let m = self.weapon_fire_matrix(id, weapon_registry, fallback_local)?;
         Some([m.elements[12], m.elements[13], m.elements[14]])
     }
+    /// The lives drawn now that are dead: each one's class (registry id) and
+    /// where it lies, for a droid's coming apart.
+    pub(crate) fn dead(&self) -> Vec<((u32, u32), usize, [f64; 3])> {
+        self.slots
+            .iter()
+            .filter_map(|s| {
+                let id = s.id?;
+                let state = s.actor.state_at(clock_of(self.ahead, self.shown, s.id));
+                (state.action == Action::Death && !self.blown.contains(&id)).then(|| (id, self.models[s.model].registry, state.position))
+            })
+            .collect()
+    }
+    /// A life came apart: its body is never drawn again (the oldest such
+    /// life is forgotten when the list is full).
+    pub(crate) fn blow_away(&mut self, id: (u32, u32)) {
+        if self.blown.contains(&id) {
+            return;
+        }
+        if self.blown.len() == BLOWN {
+            self.blown.remove(0);
+        }
+        self.blown.push(id);
+    }
+    /// A life's skeleton as posed now: each joint's name hash, its parent
+    /// (-1 none) and its world matrix (16 numbers a joint).
+    pub(crate) fn skeleton(&mut self, id: (u32, u32)) -> Option<(Vec<u32>, Vec<i32>, Vec<f64>)> {
+        let &i = self.leases.get(&id)?;
+        if self.slots[i].id != Some(id) {
+            return None;
+        }
+        self.place_slot(i);
+        let rig = &self.models[self.slots[i].model].class.animation.rig;
+        let joints = rig.joints.len();
+        let crcs = rig.joints.iter().map(|j| j.crc).collect();
+        let parents = rig.joints.iter().map(|j| j.parent.map_or(-1, |p| p as i32)).collect();
+        let pose = self.poses.slot(i, joints);
+        let world = pose.world.iter().take(joints).flat_map(|m| m.elements).collect();
+        Some((crcs, parents, world))
+    }
     pub(crate) fn is_alive(&self, id: (u32, u32)) -> bool {
         let Some(&i) = self.leases.get(&id) else {
             return false;
@@ -1807,10 +1932,16 @@ impl Characters {
             let Some(id) = s.id else { continue };
             let shown = clock_of(self.ahead, self.shown, s.id);
             let m = &self.models[s.model];
-            let body_visible = s.visible(shown, self.hidden_own, &self.hidden_crew, &camera);
+            let body_visible = s.visible(shown, self.hidden_own, &self.hidden_crew, &self.blown, &camera);
             let fade = match &body_visible {
-                Some(state) if self.near_rule => near::fade(near::torso(s.feet(state), state.crouch), eye, forward, near),
+                Some(state) if self.near_rule => near::fade(near::torso(s.feet(state), usize::from(state.crouch)), eye, forward, near),
                 _ => 0.,
+            };
+            // Enhanced: leaving the field alive and arriving (see `Slot::leaving`), over half a second.
+            let fade = match (s.leaving, s.arrive) {
+                (Some(at), _) => fade.max(((self.shown - at) / FADE_TICKS).clamp(0., 1.)),
+                (None, Some(at)) => fade.max(1. - ((self.shown - at) / FADE_TICKS).clamp(0., 1.)),
+                _ => fade,
             };
             let body_visible = body_visible.filter(|_| fade < 1.);
             let raw_thrown = s.thrown.matrix_at(shown);

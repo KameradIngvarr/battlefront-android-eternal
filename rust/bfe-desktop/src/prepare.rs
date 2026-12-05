@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -229,6 +230,10 @@ pub fn tool_env(opts: &ToolEnvOptions) -> BTreeMap<String, String> {
     set_var(&mut next, is_win, "PYTHONUNBUFFERED", "1".to_string());
     set_var(&mut next, is_win, "PYTHONDONTWRITEBYTECODE", "1".to_string());
     set_var(&mut next, is_win, "PYTHONIOENCODING", "utf-8".to_string());
+    // UTF-8 mode: files, pipes and the other programs' output read and written as UTF-8 whatever
+    // the system's code page, so a user or folder name in other than English letters reads back
+    // as it was written (Windows would otherwise use its ANSI code page, cp1252 in Western Europe).
+    set_var(&mut next, is_win, "PYTHONUTF8", "1".to_string());
 
     // Strip ambient Python variables that could hijack the bundled interpreter.
     take_var(&mut next, is_win, "PYTHONHOME");
@@ -324,11 +329,48 @@ pub fn prepared_from(state: Option<&PrepareState>, game: Option<&Path>, platform
     };
     let recorded = comparable_path(Path::new(state_game), platform);
     let expected = game_dir.join("GameData").join("Data").join("_LVL_PC");
+    let swbf1 = crate::discover::find_swbf1_lvl_pc(game_dir);
+    // On a disk that ignores letter case (Windows, macOS) the 2004 spelling of a 2005 copy's
+    // folder, `GameData/Data/_LVL_PC`, names its `GameData/data/_lvl_pc`: a copy that holds the
+    // 2005 game there and not the 2004 game is not this game's, and no record of it (the 2005
+    // game's) is this game's, whatever the spelling rule.
+    if swbf1.is_none() && crate::discover::is_swbf2_lvl_pc(&expected) {
+        return false;
+    }
     if recorded == comparable_path(&expected, platform) {
         return true;
     }
-    crate::discover::find_swbf1_lvl_pc(game_dir)
-        .is_some_and(|actual| recorded == comparable_path(&actual, platform))
+    // Only a folder found to hold the 2004 game is compared further, by its spellings and then
+    // by what it is.
+    let Some(actual) = swbf1 else {
+        return false;
+    };
+    if recorded == comparable_path(&actual, platform) {
+        return true;
+    }
+    // The same 2004 folder by another spelling (a short 8.3 name, a link or a junction on the
+    // way, a long-path prefix): its prepared files are this copy's, not outputs to clear.
+    if same_file::is_same_file(state_game, &actual).unwrap_or(false) {
+        return true;
+    }
+    // The copy moved here: the folder the record names is gone. Never for a record that says it
+    // is of another game (a 2005 record); the released comparisons above keep their reading.
+    record_family(st).is_none_or(|named| named == GameFamily::Swbf1.as_str()) && moved_here(state_game)
+}
+
+/// The game a record says it is of, when it names one.
+fn record_family(st: &PrepareState) -> Option<&str> {
+    st.family.as_ref().and_then(serde_json::Value::as_str)
+}
+
+/// Whether the copy a record names moved away: the folder it names, absolute in either system's
+/// spelling, is gone (the game reinstalled elsewhere, another drive letter, a renamed user, the
+/// library taken to another computer). The copy found now is then the one the library was
+/// prepared from: what was prepared is kept, never cleared or prepared again because a path
+/// changed (the tools check what they read from the copy, and record its new place). A folder
+/// that is still there is another copy.
+fn moved_here(recorded: &str) -> bool {
+    swbf2_tree::absolute_game(recorded) && fs::symlink_metadata(recorded).is_err()
 }
 
 /// Checks whether `state` was prepared for `family` from the given `game`
@@ -351,6 +393,11 @@ pub fn prepared_from_for(
     let expected = game_lvl_pc_path(game_dir, family);
     comparable_path_swbf2(Path::new(state_game), platform)
         == comparable_path_swbf2(&expected, platform)
+        // The copy moved here (see [`moved_here`]): a record that says it is the 2005 game's, a
+        // 2005 copy being found where it is now.
+        || record_family(st) == Some(family.as_str())
+            && crate::discover::is_swbf2_lvl_pc(&expected)
+            && moved_here(state_game)
 }
 
 /// [`comparable_path`] with a Windows verbatim spelling (`\\?\C:\...`,
@@ -511,9 +558,9 @@ pub fn clear_prepared_for(content: Option<&Path>, game: Option<&Path>, platform:
     for entry in PREPARED_OUTPUTS {
         let target = content_dir.join(entry);
         if target.is_dir() {
-            let _ = fs::remove_dir_all(&target);
+            let _ = crate::busy::remove_dir_all(&target);
         } else if target.exists() {
-            let _ = fs::remove_file(&target);
+            let _ = crate::busy::remove_file(&target);
         }
     }
     true
@@ -647,6 +694,36 @@ pub fn create_snapshot() -> PrepareSnapshot {
 }
 
 /// Appends one line to the run's log file, when there is one.
+/// The first line of a preparation's log: the program's version, the system, the cores, the
+/// free space where the content goes and when the run started (Unix seconds, as the tools'
+/// events count time). Nothing about the player.
+pub fn run_header(content_dir: &Path) -> String {
+    let version = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .and_then(|dir| crate::launch::read_release_info(&dir).version)
+        .unwrap_or_else(|| "development build".into());
+    let cores = thread::available_parallelism().map_or(0, usize::from);
+    let mut at = content_dir;
+    while !at.exists() {
+        match at.parent() {
+            Some(parent) => at = parent,
+            None => break,
+        }
+    }
+    let free = fs4::available_space(at)
+        .map(|bytes| format!("{:.1} GB free", bytes as f64 / 1_073_741_824.))
+        .unwrap_or_else(|_| "free space unknown".into());
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0., |d| d.as_secs_f64());
+    format!(
+        "Battlefront Eternal {version} on {} {}, {cores} logical cores, content drive {free}, started {started:.0}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
 fn log_line(log: &Option<Arc<Mutex<fs::File>>>, line: &str) {
     if let Some(file) = log {
         if let Ok(mut file) = file.lock() {
@@ -668,6 +745,35 @@ pub fn push_log(snapshot: &mut PrepareSnapshot, line: &str) {
     let mut next: Vec<String> = snapshot.logs[start..].to_vec();
     next.push(text.to_string());
     snapshot.logs = next;
+}
+
+/// How many logs of earlier runs are kept beside a run's log.
+const EARLIER_LOGS: u32 = 3;
+
+/// The name `log` is kept under once `age` newer runs have written theirs: `prepare.log` becomes
+/// `prepare.1.log`, then `prepare.2.log`.
+fn earlier_log(log: &Path, age: u32) -> PathBuf {
+    let stem = log.file_stem().and_then(|s| s.to_str()).unwrap_or("log");
+    let name = match log.extension().and_then(|e| e.to_str()) {
+        Some(extension) => format!("{stem}.{age}.{extension}"),
+        None => format!("{stem}.{age}"),
+    };
+    log.with_file_name(name)
+}
+
+/// Before a run writes its log: the logs of the runs before it move one place back, the oldest
+/// of [`EARLIER_LOGS`] dropped. A run used to write over the last one's log, so TRY AGAIN after
+/// a failure (a check, then the preparation) destroyed the only record of that failure before
+/// anybody could send it. A log that cannot be moved (another program has it open) is written
+/// over as before.
+fn keep_earlier_logs(log: &Path) {
+    if fs::metadata(log).map_or(true, |meta| meta.len() == 0) {
+        return;
+    }
+    for age in (1..EARLIER_LOGS).rev() {
+        let _ = fs::rename(earlier_log(log, age), earlier_log(log, age + 1));
+    }
+    let _ = fs::rename(log, earlier_log(log, 1));
 }
 
 /// Recomputes `total`, `done`, and `percent` from `snapshot.steps`.
@@ -1008,6 +1114,29 @@ pub fn record_timing(timings: &StepTimings, step: &PrepareStep, seconds: f64) ->
     next
 }
 
+/// A stderr line worth showing a player: an error's own line (`OSError: ... 'GameData/...'`), not a traceback's
+/// frames, carets or a blank line. At most 300 characters.
+fn plain_last_line(line: &str) -> Option<String> {
+    let line = line.trim();
+    let frame = ["Traceback", "File \"", "^", "~", "During handling", "The above exception"];
+    if line.is_empty() || frame.iter().any(|start| line.starts_with(start)) {
+        return None;
+    }
+    Some(line.chars().take(300).collect())
+}
+
+/// What a player reads when the preparation tools ended without saying why in an event: the step's last
+/// words where there are some, and what to do; never a bare exit code.
+fn stopped_message(code: Option<i32>, last_words: Option<&str>) -> String {
+    let how = code.map_or_else(|| "it was stopped".to_string(), |n| format!("exit {n}"));
+    let what = last_words.map_or_else(String::new, |words| format!(": {words}"));
+    format!(
+        "Preparation stopped with an error ({how}){what}. Check that the game folder is complete (repair it in \
+         Steam or GOG, or install it again from its disc) and that the drive has free space, then choose TRY \
+         AGAIN. The preparation log has the details."
+    )
+}
+
 /// Computed ETA and phase label for a [`PrepareSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EstimateResult {
@@ -1306,8 +1435,15 @@ pub fn resolve_startup_content(
         .next()
         .map(|p: &PreparationRecord| PathBuf::from(&p.game_dir))
         .or_else(|| saved.game_dir_for(family).map(PathBuf::from));
+    // That copy moved (its folder is gone) and the search found one copy: the same game, where
+    // it is now. The library it prepared continues from there without a question.
+    let moved_to = prepared_game_dir
+        .as_ref()
+        .filter(|dir| crate::moved::gone(&dir.to_string_lossy()) && installs.len() == 1)
+        .and(installs.first())
+        .map(|install| install.dir.clone());
 
-    if let Some(cand) = prepared_game_dir {
+    if let Some(cand) = moved_to.or(prepared_game_dir) {
         if let Some(valid) = inspect_install_for(&cand, family) {
             if installs.len() <= 1 {
                 let matched = installs.first().cloned().unwrap_or(GameInstall {
@@ -1386,6 +1522,17 @@ pub struct PrepareSpawnOptions {
     pub plan_only: bool,
 }
 
+/// What a run of `prepare.py` is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    /// The steps (or the read-only check) of a preparation from an installation.
+    Preparation,
+    /// `--maintain-sound`: the prepared sound files' own upkeep.
+    SoundMaintenance,
+    /// `--additions`: files added to content already prepared, nothing else.
+    Additions,
+}
+
 /// Handle to a running `prepare.py` child process and its live [`PrepareSnapshot`].
 pub struct PrepareSession {
     /// Shared live snapshot updated as JSON lines arrive from stdout.
@@ -1393,6 +1540,10 @@ pub struct PrepareSession {
     /// Receiver that yields a cloned [`PrepareSnapshot`] after each event.
     pub events: Receiver<PrepareSnapshot>,
     child: Arc<Mutex<Option<Child>>>,
+    /// Set once the tools have exited and their output is read: the 2005 tree's lock is released.
+    exited: Arc<AtomicBool>,
+    /// The run's log (`logs/prepare.log`), where the client adds what it saw ([`PrepareSession::note`]).
+    log: Option<Arc<Mutex<fs::File>>>,
 }
 
 impl PrepareSession {
@@ -1413,16 +1564,24 @@ impl PrepareSession {
         timings_file: Option<PathBuf>,
         log_file: Option<PathBuf>,
     ) -> Result<Self, String> {
-        Self::spawn(opts, timings_file, log_file, false)
+        Self::spawn(opts, timings_file, log_file, Run::Preparation)
     }
 
     /// Check prepared audio metadata after the menu opens. The optional steps use prepared banks.
     pub fn start_sound_maintenance(opts: PrepareSpawnOptions, log_file: PathBuf) -> Result<Self, String> {
-        Self::spawn(opts, None, Some(log_file), true)
+        Self::spawn(opts, None, Some(log_file), Run::SoundMaintenance)
+    }
+
+    /// Adds to prepared content of either game the files added since it was prepared that one quick tool
+    /// makes from the installation (`prepare.py --additions`): no step runs, nothing is cleared
+    /// and the preparation's record stays as it is.
+    pub fn start_additions(opts: PrepareSpawnOptions, log_file: PathBuf) -> Result<Self, String> {
+        Self::spawn(opts, None, Some(log_file), Run::Additions)
     }
 
     fn spawn(opts: PrepareSpawnOptions, timings_file: Option<PathBuf>, log_file: Option<PathBuf>,
-             sound_maintenance: bool) -> Result<Self, String> {
+             run: Run) -> Result<Self, String> {
+        let preparation = run == Run::Preparation;
         // Validate the shared content-version.json before launching the Python preparer.
         let _version = read_content_version(&opts.toolchain.tools)?;
 
@@ -1431,18 +1590,27 @@ impl PrepareSession {
         let mut checked_dir = None;
         match opts.family {
             GameFamily::Swbf1 => {
-                if !sound_maintenance && inspect_install_for(&opts.game_dir, opts.family).is_none() {
+                if preparation && inspect_install_for(&opts.game_dir, opts.family).is_none() {
                     return Err(format!(
                         "That folder does not look like a {} install.",
                         game_profile(opts.family).display_name
                     ));
                 }
-                if !opts.plan_only && !sound_maintenance {
+                if !opts.plan_only && preparation {
                     clear_prepared_for(Some(&opts.content_dir), Some(&opts.game_dir), &opts.platform);
                 }
             }
             // Sound maintenance of a 2005 tree validates no install, but it takes the tree's lock like every other writer.
-            GameFamily::Swbf2 if sound_maintenance => {
+            GameFamily::Swbf2 if run == Run::SoundMaintenance => {
+                let tools = swbf2_tree::swbf2_tools(Some(&opts.toolchain.tools))?;
+                let session = swbf2_tree::complete_session(&opts.content_dir, &tools)?;
+                checked_dir = Some(session.tree.dir);
+                swbf2_lock = Some(session.lock);
+            }
+            // Files added to a 2005 tree that plays: its lock is taken as it is, nothing of its record changes,
+            // and the tools read the copy the player has now.
+            GameFamily::Swbf2 if run == Run::Additions => {
+                child_game = swbf2_tree::identify_install(&opts.game_dir)?.root.clone();
                 let tools = swbf2_tree::swbf2_tools(Some(&opts.toolchain.tools))?;
                 let session = swbf2_tree::complete_session(&opts.content_dir, &tools)?;
                 checked_dir = Some(session.tree.dir);
@@ -1503,10 +1671,17 @@ impl PrepareSession {
                 .map_or(1, usize::from)
                 .to_string(),
         );
-        if sound_maintenance {
-            cmd.arg("--maintain-sound");
-        } else if opts.plan_only {
-            cmd.arg("--check");
+        match run {
+            Run::SoundMaintenance => {
+                cmd.arg("--maintain-sound");
+            }
+            Run::Additions => {
+                cmd.arg("--additions");
+            }
+            Run::Preparation if opts.plan_only => {
+                cmd.arg("--check");
+            }
+            Run::Preparation => (),
         }
         if !opts.enhanced_sound {
             cmd.arg("--no-enhanced-sound");
@@ -1540,8 +1715,13 @@ impl PrepareSession {
 
         let log = log_file.and_then(|path| {
             fs::create_dir_all(path.parent()?).ok()?;
+            keep_earlier_logs(&path);
             fs::File::create(path).ok().map(|file| Arc::new(Mutex::new(file)))
         });
+        // What a stranger's log needs first: this program's version, the system, its cores and
+        // the room on the drive the content goes to (the tools' first line adds the system's
+        // version, memory and the drive's kind).
+        log_line(&log, &run_header(&opts.content_dir));
         log_line(
             &log,
             &format!(
@@ -1589,8 +1769,18 @@ impl PrepareSession {
 
         let stderr_snapshot = Arc::clone(&snapshot);
         let stderr_log = log.clone();
+        let session_log = log.clone();
+        // The tools' last words on stderr (an error's own line, not a traceback frame): what a run that ends
+        // without an error event tells the player.
+        let last_words = Arc::new(Mutex::new(None::<String>));
+        let stderr_words = Arc::clone(&last_words);
         let stderr_reader = thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(words) = plain_last_line(&line) {
+                    if let Ok(mut last) = stderr_words.lock() {
+                        *last = Some(words);
+                    }
+                }
                 log_line(&stderr_log, &line);
                 if let Ok(mut snap) = stderr_snapshot.lock() {
                     push_log(&mut snap, &line);
@@ -1599,6 +1789,8 @@ impl PrepareSession {
         });
         let snap_clone = Arc::clone(&snapshot);
         let child_wait = Arc::clone(&child_arc);
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_flag = Arc::clone(&exited);
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
@@ -1636,7 +1828,7 @@ impl PrepareSession {
                     guard.phase_label = est.phase_label;
                     // The menu releases its maintenance session on completion. Send that
                     // notification after wait() below, so dropping it cannot kill the worker.
-                    if !sound_maintenance || !matches!(guard.status.as_str(), "done" | "failed" | "cancelled") {
+                    if preparation || !matches!(guard.status.as_str(), "done" | "failed" | "cancelled") {
                         let _ = tx.send(guard.clone());
                     }
                 }
@@ -1651,6 +1843,7 @@ impl PrepareSession {
             drop(held_lock);
             // Preserve the final diagnostic lines before publishing failure.
             let _ = stderr_reader.join();
+            exited_flag.store(true, Ordering::Release);
             if let Ok(mut snap) = snap_clone.lock() {
                 if let Some(Ok(status)) = result {
                     if !status.success()
@@ -1659,12 +1852,8 @@ impl PrepareSession {
                         && snap.status != "cancelled"
                     {
                         snap.status = "failed".into();
-                        snap.error = Some(format!(
-                            "Preparation failed (exit {}). See the log.",
-                            status
-                                .code()
-                                .map_or_else(|| "signal".into(), |n| n.to_string())
-                        ));
+                        let words = last_words.lock().ok().and_then(|last| last.clone());
+                        snap.error = Some(stopped_message(status.code(), words.as_deref()));
                     } else if status.success() && snap.status != "done" && snap.status != "failed" {
                         snap.status = "failed".into();
                         snap.error = Some(
@@ -1681,7 +1870,21 @@ impl PrepareSession {
             snapshot,
             events: rx,
             child: child_arc,
+            exited,
+            log: session_log,
         })
+    }
+
+    /// Whether the tools have exited and their last output is read (the 2005 tree's lock with
+    /// them): another run may start in the same folder.
+    pub fn exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    /// Adds a line of the client's own to the run's log (what it saw: a run past its time, one
+    /// that stopped reporting, the player's PLAY NOW).
+    pub fn note(&self, line: &str) {
+        log_line(&self.log, &format!("client: {line}"));
     }
 
     /// Terminates the running `prepare.py` process if it is still active.
@@ -1697,6 +1900,7 @@ impl PrepareSession {
                 unsafe {
                     libc::kill(-(child.id() as i32), libc::SIGTERM);
                 }
+                end_tree_on_windows(child.id());
                 let _ = child.kill();
             }
         }
@@ -1705,6 +1909,35 @@ impl PrepareSession {
             snap.error = Some("Preparation cancelled.".to_string());
         }
     }
+}
+
+/// The command that ends process `pid` and every process it started (`taskkill /T /F`).
+/// Windows ends only the process it is asked to: the tools' own workers (the sound service, its
+/// encoders) would live on, writing and holding files in the folder.
+pub fn tree_stop_command(pid: u32) -> Command {
+    let mut command = Command::new("taskkill");
+    command
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
+/// On Windows, ends process `pid` and its whole tree ([`tree_stop_command`]); elsewhere the
+/// process group signal does it.
+fn end_tree_on_windows(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = tree_stop_command(pid).status();
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
 }
 
 /// Inspects a content folder after preparation for `family` and verifies it: for 2004 with
@@ -1802,6 +2035,51 @@ mod tool_protocol_tests {
         );
         assert_eq!(snap.done, 1);
         assert_eq!(snap.percent, 1.);
+    }
+
+    /// The tools' plan says which steps an earlier run left done: they are done from the first
+    /// moment, so a continued or updated preparation is never counted as if every step were still
+    /// to do. A later plan keeps what this run has done since.
+    #[test]
+    fn a_plan_says_which_steps_an_earlier_run_left_done() {
+        let mut snap = create_snapshot();
+        let plan = json!({"event":"plan","steps":[
+            {"key":"map:nab2","phase":"core","label":"Naboo","weight":3,"available":true,"status":"done","cached":true},
+            {"key":"map:tat2","phase":"core","label":"Tatooine","weight":3,"available":true},
+            {"key":"audio:tat","phase":"extra","label":"Sound","weight":6,"available":true,"status":"off"}
+        ]});
+        apply_event(&mut snap, &plan, 10);
+        let states: Vec<_> = snap.steps.iter().map(|s| (s.id.as_str(), s.status.as_str(), s.cached)).collect();
+        assert_eq!(states, [("map:nab2", "done", true), ("map:tat2", "pending", false), ("audio:tat", "off", false)]);
+        assert_eq!((snap.done, snap.total), (1, 2));
+        assert_eq!(snap.steps[0].seconds, None);
+        apply_event(&mut snap, &json!({"event":"step","key":"map:tat2","status":"start"}), 20);
+        apply_event(&mut snap, &plan, 30);
+        assert_eq!((snap.steps[0].status.as_str(), snap.steps[1].status.as_str()), ("done", "running"));
+    }
+
+    /// TRY AGAIN after a failure must not destroy the failure's log: a run's log moves one place
+    /// back when the next run starts, and three earlier ones are kept.
+    #[test]
+    fn a_runs_log_is_kept_when_the_next_run_starts() {
+        let dir = std::env::temp_dir().join(format!("bfe-earlier-logs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("prepare.log");
+        // Nothing to keep before the first run, and an empty log is not worth a place.
+        keep_earlier_logs(&log);
+        fs::write(&log, "").unwrap();
+        keep_earlier_logs(&log);
+        assert!(!dir.join("prepare.1.log").exists());
+        for run in 1..=5 {
+            fs::write(&log, format!("run {run}")).unwrap();
+            keep_earlier_logs(&log);
+            assert!(!log.exists(), "the next run starts a new log");
+        }
+        let kept = |age: u32| fs::read_to_string(earlier_log(&log, age)).unwrap_or_default();
+        assert_eq!([kept(1), kept(2), kept(3)], ["run 5", "run 4", "run 3"]);
+        assert!(!dir.join("prepare.4.log").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1963,6 +2241,26 @@ print('@@{"event":"finished","failed":[]}', flush=True)
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn additions_run_beside_prepared_content_without_clearing_it() {
+        let (root, mut options) = fixture();
+        // Not an installation, and content another copy prepared: neither stops it or clears a file.
+        options.game_dir = root.join("moved");
+        fs::create_dir_all(options.content_dir.join("common")).unwrap();
+        let marker = options.content_dir.join("common/common.json");
+        fs::write(&marker, "prepared").unwrap();
+        fs::write(&options.toolchain.script, r#"import sys
+assert '--additions' in sys.argv and '--check' not in sys.argv and '--maintain-sound' not in sys.argv
+print('@@{"event":"finished","failed":[]}', flush=True)
+"#).unwrap();
+        let session = PrepareSession::start_additions(options.clone(), root.join("additions.log")).unwrap();
+        assert_eq!(terminal(&session).status, "done");
+        assert_eq!(fs::read_to_string(marker).unwrap(), "prepared");
+        drop(session);
+        options.family = GameFamily::Swbf2;
+        assert!(PrepareSession::start_additions(options, root.join("additions.log")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn real_child_arguments_environment_and_framed_output_reach_the_snapshot() {
         let (root, mut options) = fixture();
         options.env.insert("BFE_FAMILY".to_string(), "swbf2".to_string());
@@ -2009,11 +2307,15 @@ for event in [{'event':'plan','steps':[{'key':'map:nab2','phase':'maps','label':
         let session = PrepareSession::start_with_timings(options, None, Some(log.clone())).unwrap();
         let snap = terminal(&session);
         assert_eq!(snap.status, "failed");
-        assert!(snap.error.unwrap().contains("Preparation failed (exit"));
+        let error = snap.error.unwrap();
+        // The player reads the step's own last words (here Python's complaint naming the missing file) and what
+        // to do, never a bare exit code.
+        assert!(error.starts_with("Preparation stopped with an error (exit") && error.contains("prepare.py"), "{error}");
+        assert!(error.contains("TRY AGAIN"), "{error}");
         drop(session);
         // The player can send the log: Python's own complaint and how the run ended are in it.
         let text = fs::read_to_string(&log).unwrap();
-        assert!(text.contains("prepare.py") && text.contains("finished: Preparation failed (exit"), "{text}");
+        assert!(text.contains("prepare.py") && text.contains("finished: Preparation stopped with an error (exit"), "{text}");
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -2352,5 +2654,110 @@ open(os.path.join(content,'written-without-the-lock'),'w').close()
         let tree = bfe_content::layout::family_dir(&options.content_dir, GameFamily::Swbf2);
         assert!(!tree.join("written-without-the-lock").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tree_stop_tests {
+    use super::*;
+
+    /// prepare.log's first line names the system, its cores and the free space where the content
+    /// goes (a folder not made yet is measured at its nearest existing parent).
+    #[test]
+    fn the_log_header_names_the_system_cores_and_free_space() {
+        let header = run_header(&std::env::temp_dir().join("bfe-not-made-yet").join("game-data"));
+        eprintln!("{header}");
+        assert!(header.starts_with("Battlefront Eternal "), "{header}");
+        assert!(header.contains(&format!(" on {} {},", std::env::consts::OS, std::env::consts::ARCH)), "{header}");
+        let cores = thread::available_parallelism().map_or(0, usize::from);
+        assert!(header.contains(&format!(", {cores} logical cores,")), "{header}");
+        assert!(header.contains(" GB free, started "), "{header}");
+    }
+
+    #[test]
+    fn the_windows_stop_names_the_whole_tree_by_its_first_process() {
+        let command = tree_stop_command(4242);
+        assert_eq!(command.get_program(), "taskkill");
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["/T", "/F", "/PID", "4242"]);
+    }
+
+    /// Not a test by itself: with `BFE_TREE_SLEEPER` set it is the grandchild of
+    /// [`stopping_on_windows_ends_the_grandchildren_too`], writing the time to that file until it is
+    /// ended (at most a minute).
+    #[test]
+    fn tree_sleeper() {
+        let Some(path) = std::env::var_os("BFE_TREE_SLEEPER") else {
+            return;
+        };
+        for tick in 0..600 {
+            let _ = fs::write(&path, tick.to_string());
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// The client ends a preparation with its whole tree on Windows: `cmd` stands for the tools'
+    /// Python, the sleeper it starts for an encoder the tools started.
+    #[cfg(windows)]
+    #[test]
+    fn stopping_on_windows_ends_the_grandchildren_too() {
+        let marker = std::env::temp_dir().join(format!("bfe-tree-sleeper-{}", std::process::id()));
+        let _ = fs::remove_file(&marker);
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new("cmd")
+            .arg("/c")
+            .arg(&exe)
+            .args(["prepare::tree_stop_tests::tree_sleeper", "--exact", "--test-threads", "1"])
+            .env("BFE_TREE_SLEEPER", &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let read = || fs::read_to_string(&marker).unwrap_or_default();
+        let started = std::time::Instant::now();
+        while read().is_empty() && started.elapsed().as_secs() < 60 {
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let first = read();
+        assert!(!first.is_empty(), "the grandchild never started");
+        end_tree_on_windows(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        thread::sleep(std::time::Duration::from_millis(1500));
+        let after_stop = read();
+        thread::sleep(std::time::Duration::from_millis(1500));
+        assert_eq!(read(), after_stop, "the grandchild kept running after the tree was stopped");
+        let _ = fs::remove_file(&marker);
+    }
+
+    /// The control: ending only the first process (what CANCEL did before) leaves the grandchild
+    /// running on Windows. The tree stop then ends it.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_ending_only_the_first_process_leaves_the_grandchild() {
+        let marker = std::env::temp_dir().join(format!("bfe-tree-control-{}", std::process::id()));
+        let _ = fs::remove_file(&marker);
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new("cmd")
+            .arg("/c")
+            .arg(&exe)
+            .args(["prepare::tree_stop_tests::tree_sleeper", "--exact", "--test-threads", "1"])
+            .env("BFE_TREE_SLEEPER", &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let read = || fs::read_to_string(&marker).unwrap_or_default();
+        let started = std::time::Instant::now();
+        while read().is_empty() && started.elapsed().as_secs() < 60 {
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        thread::sleep(std::time::Duration::from_millis(1500));
+        let a = read();
+        thread::sleep(std::time::Duration::from_millis(1500));
+        // The orphaned sleeper ends by itself within a minute.
+        assert!(read() != a, "ending the first process alone already ended the grandchild here");
     }
 }

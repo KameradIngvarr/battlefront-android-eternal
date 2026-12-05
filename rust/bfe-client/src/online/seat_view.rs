@@ -10,11 +10,14 @@ pub struct View {
     pivot: [f64; 3],
     up: [f64; 3],
     pub turret: bool,
+    pub force_mode: u8,
     pitch: [f64; 2],
     yaw: Option<[f64; 2]>,
     wrap: bool,
     turn_rate: f64,
     filter: f64,
+    /// A 2005 turret's turn rule (bfe_content::odf::swbf2_turret_turn): its speeds and ramps.
+    pub slew: Option<[f64; 4]>,
 }
 fn vector(v: &Value) -> [f64; 3] {
     std::array::from_fn(|i| v[i].as_f64().unwrap_or(0.))
@@ -42,6 +45,7 @@ impl View {
             pivot: vector(&row["pivot"]),
             up: vector(&row["up"]),
             turret: !row["turret"].is_null(),
+            force_mode: row["forceMode"].as_u64().unwrap_or(0) as u8,
             pitch: [row["pitchLimits"][0].as_f64().unwrap_or(-1.5), row["pitchLimits"][1].as_f64().unwrap_or(1.5)],
             yaw: row["yawLimits"]
                 .is_array()
@@ -49,6 +53,7 @@ impl View {
             wrap: row["wrapYaw"].as_bool().unwrap_or(false),
             turn_rate: row["turnRate"].as_f64().unwrap_or(2.),
             filter: row["filter"].as_f64().unwrap_or(10.),
+            slew: None,
         }
     }
     // The common camera phase consumes the same generated seat fields for
@@ -74,6 +79,14 @@ impl View {
     // publishes only class limits, preserving optional full-circle yaw arcs.
     // A passenger's canonical baseline and a turret's six checkpoint scalars
     // are supplied separately by the currently qualified mounted lease.
+    /// A 2005 turret's top turn speed over its mouse gain (`bfe_pose::slew::Rule`): the share of a
+    /// tick's mouse that turns it at its top speed in that tick. None for a turret without the rule.
+    pub fn mouse_speed_share(&self) -> Option<f64> {
+        let [yaw_speed, ..] = self.slew?;
+        let gain = if self.turn_rate.is_finite() && self.turn_rate > 0. { self.turn_rate } else { yaw_speed };
+        Some(yaw_speed / gain).filter(|share| share.is_finite() && *share > 0.)
+    }
+
     pub fn preview(&self, x: &mut [f64], turret: bool) {
         let (has, low, high, wrap, pitch_low, pitch_high) = if turret {
             (p::HAS_YAW_ARC, p::ARC_LOW, p::ARC_HIGH, p::WRAP_YAW, p::TURRET_PITCH_LOW, p::TURRET_PITCH_HIGH)
@@ -97,6 +110,13 @@ impl View {
         if turret {
             x[p::TURN_RATE] = self.turn_rate;
             x[p::FILTER] = self.filter;
+            if let Some([yaw_speed, pitch_speed, yaw_ramp, pitch_ramp]) = self.slew {
+                x[p::SLEW] = 1.;
+                x[p::YAW_SPEED] = yaw_speed;
+                x[p::PITCH_SPEED] = pitch_speed;
+                x[p::YAW_RAMP] = yaw_ramp;
+                x[p::PITCH_RAMP] = pitch_ramp;
+            }
         }
     }
 }

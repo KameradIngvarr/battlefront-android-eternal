@@ -8,18 +8,11 @@ use bfe_client::{
     scene::{Scene, View},
 };
 use glow::HasContext;
-#[cfg(not(target_os = "macos"))]
-use glutin::{
-    config::{ConfigSurfaceTypes, ConfigTemplateBuilder},
-    context::{ContextApi, ContextAttributesBuilder, Version},
-    prelude::*,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::CString,
     fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
@@ -39,7 +32,7 @@ const FAMILY_ORDER: [&str; 6] = [
 ];
 
 /// Expected total variant count across all six shader families.
-const EXPECTED_TOTAL_VARIANTS: usize = 1675;
+const EXPECTED_TOTAL_VARIANTS: usize = 1676;
 
 /// Expected variant count for each individual shader family.
 /// If a family manifest gains or loses variants without updating the native
@@ -48,7 +41,7 @@ const EXPECTED_TOTAL_VARIANTS: usize = 1675;
 const EXPECTED_FAMILY_COUNTS: [(&str, usize); 6] = [
     ("world", 916),
     ("actors", 554),
-    ("effects", 152),
+    ("effects", 153),
     ("interface", 15),
     ("post-hud", 14),
     ("utility", 24),
@@ -103,6 +96,13 @@ struct Args {
     png: Option<PathBuf>,
     /// Optional directory path for per-family PNGs (`family-<name>.png`).
     png_dir: Option<PathBuf>,
+    /// `--context desktop` (`Some(true)`) or `--context es` (`Some(false)`): that kind of
+    /// context alone; `None` takes OpenGL ES 3.0 where there is one, else desktop OpenGL.
+    desktop: Option<bool>,
+    /// `--scene-only`: no catalog compile; the scene, its family draws and the driver's limits
+    /// alone. For the runs under the developer switch that withholds a driver feature
+    /// (`bfe_render::driver`), whose answer is in the scene and not in the catalog.
+    scene_only: bool,
 }
 
 /// On-disk shader manifest structure (`rust/bfe-render/shaders/*/manifest.json`).
@@ -246,7 +246,92 @@ impl JsonlSink {
     }
 }
 
+/// `--dump-shaders DIR`: every catalog program's two stages as a driver's compiler gets them,
+/// one file a stage, in each of the six forms a context can make the builder ask for. Four are
+/// GLSL ES 3.00 as authored (an embedded context, or a desktop one with ES 3 compatibility):
+/// `es/`, and with texture gather (`es-gather/`), depth clamping (`es-clamp/`) or both
+/// (`es-gather-clamp/`), which each change a few programs. Two are desktop GLSL 3.30, with
+/// and without the half-float packing extension (`gl330/`, `gl330-nopack/`): a desktop context
+/// always clamps depth and never has gather without ES compatibility. The few programs built
+/// outside the catalog are written beside them (`other__NAME`).
+/// Needs no display: tools/renderer-smoke-native.py lints these with a strict preprocessor,
+/// against every name GLSL keeps for itself in any version, and with the reference compiler.
+/// A key's `/` becomes `__` in the file name.
+fn dump_shaders(dir: &Path) -> Result<(), String> {
+    use bfe_render::programs::{driver_sources, specs, Dialect};
+    let dialects = [
+        ("es", Dialect { es: true, packing: false, gather: false, depth_clamp: false }),
+        ("es-gather", Dialect { es: true, packing: false, gather: true, depth_clamp: false }),
+        ("es-clamp", Dialect { es: true, packing: false, gather: false, depth_clamp: true }),
+        ("es-gather-clamp", Dialect { es: true, packing: false, gather: true, depth_clamp: true }),
+        ("gl330", Dialect { es: false, packing: true, gather: false, depth_clamp: true }),
+        ("gl330-nopack", Dialect { es: false, packing: false, gather: false, depth_clamp: true }),
+    ];
+    let mut files = 0usize;
+    for (name, dialect) in dialects {
+        let folder = dir.join(name);
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        for spec in specs() {
+            let (vertex, fragment) = driver_sources(spec, dialect).map_err(|e| format!("{}: {e}", spec.key))?;
+            let stem = spec.key.replace('/', "__");
+            for (suffix, text) in [("vert", vertex), ("frag", fragment)] {
+                let path = folder.join(format!("{stem}.{suffix}"));
+                std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+                files += 1;
+            }
+        }
+    }
+    // The programs outside the catalog, which a driver compiles as well: the ones a Battlefront II
+    // battle makes from the catalog's particle programs, the depth prepass, and the stages the
+    // window and the movie player compile themselves. `other__NAME` in the GLSL ES folder and the
+    // two desktop ones (gather and depth clamping change none of them; the last two kinds have
+    // one desktop form).
+    let mut others = 0usize;
+    for (name, es, packing) in [("es", true, false), ("gl330", false, true), ("gl330-nopack", false, false)] {
+        let mut stages = Vec::new();
+        for built in bfe_client::online::particles::built_program_sources()? {
+            let (vertex, fragment) = bfe_render::shader::for_driver(&built.vertex, &built.fragment, built.kind, built.lamps, !es, packing)
+                .map_err(|e| format!("{}: {e}", built.name))?;
+            stages.push((built.name, vertex, fragment));
+        }
+        let (vertex, fragment) = bfe_render::shader::for_driver(
+            bfe_render::world::DEPTH_VERTEX,
+            bfe_render::world::DEPTH_FRAGMENT,
+            bfe_render::shader::Kind::Plain,
+            false,
+            !es,
+            packing,
+        )?;
+        stages.push(("depth-prepass", vertex, fragment));
+        if name != "gl330-nopack" {
+            stages.extend(bfe_client::app::own_shader_stages(es));
+            stages.extend(bfe_shell::movie_gpu::shader_stages(es));
+        }
+        for (stem, vertex, fragment) in stages {
+            for (suffix, text) in [("vert", vertex), ("frag", fragment)] {
+                let path = dir.join(name).join(format!("other__{stem}.{suffix}"));
+                std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+                others += 1;
+            }
+        }
+    }
+    println!("{} programs, {files} shader files and {others} of the programs outside the catalog in {}", specs().len(), dir.display());
+    Ok(())
+}
+
 fn main() {
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some("--dump-shaders") {
+        let result = match arguments.next() {
+            Some(dir) => dump_shaders(Path::new(&dir)),
+            None => Err("missing --dump-shaders directory".into()),
+        };
+        if let Err(err) = result {
+            eprintln!("render-smoke failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(err) = run() {
         eprintln!("render-smoke failed: {err}");
         std::process::exit(1);
@@ -266,6 +351,8 @@ fn parse_args() -> Result<Args, String> {
     let mut output = None;
     let mut png = None;
     let mut png_dir = None;
+    let mut desktop = None;
+    let mut scene_only = false;
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -299,6 +386,14 @@ fn parse_args() -> Result<Args, String> {
             "--png-dir" => {
                 png_dir = Some(PathBuf::from(it.next().ok_or("missing --png-dir value")?))
             }
+            "--context" => {
+                desktop = Some(match it.next().as_deref() {
+                    Some("desktop") => true,
+                    Some("es") => false,
+                    _ => return Err("--context takes es or desktop".into()),
+                })
+            }
+            "--scene-only" => scene_only = true,
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -316,6 +411,8 @@ fn parse_args() -> Result<Args, String> {
         output,
         png,
         png_dir,
+        desktop,
+        scene_only,
     })
 }
 
@@ -476,104 +573,30 @@ fn default_view(width: u32, height: u32) -> View {
     View { values }
 }
 
+// The windowless context (surfaceless EGL, or CGL on macOS) is the library's, shared with the
+// launcher icon bake.
+use bfe_client::headless::headless;
+
 /// Runs the complete shader compile/link sweep and the 6 representative family draws.
-/// The windowless context of a run, current on this thread until dropped, and its symbol lookup.
-struct Headless {
-    kind: &'static str,
-    symbol: Box<dyn Fn(&str) -> *const std::ffi::c_void>,
-}
-
-/// A surfaceless EGL context via `EGL_EXT_device_enumeration` + `EGL_EXT_platform_device`.
-/// Under `LIBGL_ALWAYS_SOFTWARE=1`, Mesa enumerates the software `llvmpipe` device;
-/// when hardware GL is requested on a GPU VM, EGL selects the NVIDIA/DRI device.
-#[cfg(not(target_os = "macos"))]
-fn headless() -> Result<Headless, String> {
-    let device = glutin::api::egl::device::Device::query_devices()
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("no EGL device")?;
-    let display = unsafe { glutin::api::egl::display::Display::with_device(&device, None) }
-        .map_err(|e| e.to_string())?;
-    let template = ConfigTemplateBuilder::new()
-        .with_surface_type(ConfigSurfaceTypes::empty())
-        .build();
-    let config = unsafe { display.find_configs(template) }
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("no EGL config")?;
-    let gles_attrs = ContextAttributesBuilder::new()
-        .with_context_api(ContextApi::Gles(Some(Version::new(3, 0))))
-        .build(None);
-    let gl_core_attrs = ContextAttributesBuilder::new()
-        .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
-        .build(None);
-    let not_current = unsafe {
-        display
-            .create_context(&config, &gles_attrs)
-            .or_else(|_| display.create_context(&config, &gl_core_attrs))
-            .map_err(|e| e.to_string())?
-    };
-    let context = not_current
-        .make_current_surfaceless()
-        .map_err(|e| e.to_string())?;
-    let context = std::rc::Rc::new(glutin::context::PossiblyCurrentContext::Egl(context));
-    bfe_client::scene::set_particle_loading_context(&context);
-    Ok(Headless {
-        kind: "egl-surfaceless",
-        symbol: Box::new(move |name| {
-            // The context lives as long as the lookup that needs it.
-            let _ = &context;
-            display.get_proc_address(&CString::new(name).unwrap()).cast()
-        }),
-    })
-}
-
-/// macOS has no EGL of its own: an offscreen context of the system's OpenGL, the 4.1 core
-/// profile the game's window gets there.
-#[cfg(target_os = "macos")]
-fn headless() -> Result<Headless, String> {
-    use std::ffi::c_void;
-    #[link(name = "OpenGL", kind = "framework")]
-    extern "C" {
-        fn CGLChoosePixelFormat(attributes: *const i32, format: *mut *mut c_void, count: *mut i32) -> i32;
-        fn CGLCreateContext(format: *mut c_void, share: *mut c_void, context: *mut *mut c_void) -> i32;
-        fn CGLDestroyPixelFormat(format: *mut c_void) -> i32;
-        fn CGLSetCurrentContext(context: *mut c_void) -> i32;
-    }
-    // kCGLPFAOpenGLProfile = kCGLOGLPVersion_GL4_Core, kCGLPFAAccelerated, kCGLPFAColorSize 24, kCGLPFADepthSize 24.
-    let attributes = [99, 0x4100, 73, 8, 24, 12, 24, 0];
-    let (mut format, mut count, mut context) = (std::ptr::null_mut(), 0, std::ptr::null_mut());
-    // SAFETY: CGL's C signatures; the context stays current on this thread for the whole run.
-    unsafe {
-        if CGLChoosePixelFormat(attributes.as_ptr(), &mut format, &mut count) != 0 || format.is_null() {
-            return Err("no accelerated OpenGL 4.1 pixel format (is there a desktop session?)".into());
-        }
-        let created = CGLCreateContext(format, std::ptr::null_mut(), &mut context);
-        CGLDestroyPixelFormat(format);
-        if created != 0 || CGLSetCurrentContext(context) != 0 {
-            return Err("cannot create an OpenGL context".into());
-        }
-    }
-    let library = unsafe { libloading::Library::new("/System/Library/Frameworks/OpenGL.framework/OpenGL") }
-        .map_err(|e| e.to_string())?;
-    Ok(Headless {
-        kind: "cgl-offscreen",
-        symbol: Box::new(move |name| {
-            let name = CString::new(name).unwrap();
-            // SAFETY: only the address is taken; glow gives each its real signature.
-            unsafe { library.get::<unsafe extern "C" fn()>(name.as_bytes_with_nul()) }
-                .map_or(std::ptr::null(), |symbol| *symbol as *const c_void)
-        }),
-    })
-}
-
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let mut sink = JsonlSink::new(args.output.as_deref())?;
     let families = load_shader_manifests()?;
 
-    let headless = headless()?;
-    let mut load = || unsafe { glow::Context::from_loader_function(|name| (headless.symbol)(name)) };
+    // `--context es|desktop` asks for one kind of context and no other (a driver compiles a
+    // shader with a different compiler for each); without it, as the icon bake asks.
+    #[cfg(not(target_os = "macos"))]
+    let headless = match args.desktop {
+        Some(desktop) => bfe_client::headless::headless_of(desktop)?,
+        None => headless()?,
+    };
+    // (macOS gives one kind: the system's core profile.)
+    #[cfg(target_os = "macos")]
+    let headless = {
+        let _ = args.desktop;
+        headless()?
+    };
+    let mut load = || headless.gl();
 
     // Query the active OpenGL strings so the JSONL log records the exact
     // software (`llvmpipe`) or hardware (`NVIDIA ...`) driver under test.
@@ -610,6 +633,10 @@ fn run() -> Result<(), String> {
     // Running on a cold `Bridge` guarantees `cached == false`, `shaders == 2`,
     // and `links == 1` for every variant in the catalog.
     let mut cold_bridge = Bridge::new_boxed(load(), Ranges::new(load()));
+    cold_bridge.r.core.driver_notes = Some(Vec::new());
+    // Every program is held to the textures one fragment shader may read on any driver the
+    // game runs on, whatever this driver takes: one that reads more is refused here.
+    cold_bridge.r.core.fragment_units = Some(bfe_render::driver::UNITS_PROMISED);
     sink.emit(&json!({
         "stage": "fixtures",
         "backend": args.backend,
@@ -627,7 +654,7 @@ fn run() -> Result<(), String> {
     let mut linked_programs = 0u32;
     let mut total_compile_ms = 0.0f64;
 
-    for (family, keys, sub_families) in &families {
+    for (family, keys, sub_families) in families.iter().filter(|_| !args.scene_only) {
         let family_start = Instant::now();
         let mut family_compile_ms = 0.0f64;
         let mut variants = Vec::with_capacity(keys.len());
@@ -647,6 +674,8 @@ fn run() -> Result<(), String> {
             let res = cold_bridge.add_owned_program(key);
             let ms = round_ms(t0.elapsed().as_secs_f64() * 1000.0);
             family_compile_ms += ms;
+            // What the driver's compiler and linker said about a program they accepted.
+            let driver_log = cold_bridge.r.core.driver_notes.as_mut().map(std::mem::take).unwrap_or_default();
 
             // Check both the GL error state and `Core::fault` after every link.
             let gl_err = unsafe { cold_bridge.r.core.gl.get_error() };
@@ -702,7 +731,8 @@ fn run() -> Result<(), String> {
                 "links": record.links,
                 "cached": record.cached,
                 "fallback": record.fallback,
-                "error": record.error
+                "error": record.error,
+                "driverLog": driver_log
             }))?;
             variants.push(record);
         }
@@ -860,8 +890,28 @@ fn run() -> Result<(), String> {
         write_contact_sheet(png_path, args.width, args.height, &family_panels)?;
     }
 
+    // Phase 3: what a Battlefront II battle asks of the driver, asked of this one, less what
+    // the developer switch withholds.
+    let (limits_ok, limits) = driver_limits(&mut scene)?;
+    sink.emit(&limits)?;
+
+    // Phase 4: a unit body under each game's plain white light.
+    let (unit_light_ok, unit_light) = unit_light(&mut scene, solid_core_tex)?;
+    sink.emit(&unit_light)?;
+
     // Build structured assertion results.
     let mut results = Vec::new();
+    results.push(AssertionResult {
+        name: "The driver's limits gave every target and image a battle asks for".into(),
+        ok: limits_ok,
+        details: limits,
+    });
+    results.push(AssertionResult {
+        name: "Each game's unit body shows its own game's white light".into(),
+        ok: unit_light_ok,
+        details: unit_light,
+    });
+    if !args.scene_only {
     results.push(AssertionResult {
         name: format!("All {EXPECTED_TOTAL_VARIANTS} manifest shader variants compiled and linked uncached"),
         ok: total_variants == EXPECTED_TOTAL_VARIANTS
@@ -904,6 +954,7 @@ fn run() -> Result<(), String> {
             .all(|k| program_kinds.contains(k)),
         details: json!({ "programKinds": program_kinds }),
     });
+    }
 
     for draw in &family_draws {
         results.push(AssertionResult {
@@ -969,6 +1020,197 @@ fn run() -> Result<(), String> {
         return Err(format!("smoke assertions failed: {}", failed.join("; ")));
     }
     Ok(())
+}
+
+/// What a Battlefront II battle asks of the driver, asked of this one (less what the developer
+/// switch `BFE_DEV_DRIVER_WITHOUT` withholds): the scene's half-float colour target with the
+/// default four samples, the same with none, an 8-bit one with eight, and the temporal
+/// upscaler's images. Each has to be made (a missing format refuses no battle) and be what the
+/// driver's limits say: half-float where it draws into half-float and 8-bit elsewhere, with the
+/// samples asked for or the most it takes on that kind. The images the scene loaded went the
+/// way the limits name too: storage in one call, or level by level without it.
+fn driver_limits(scene: &mut Scene) -> Result<(bool, Value), String> {
+    const SIZE: [i32; 2] = [64, 36];
+    let asked = scene.resources.limits();
+    let mut ok = true;
+    let mut targets = Vec::new();
+    for (half_float, wanted) in [(true, 4), (true, 0), (false, 8)] {
+        let source = scene.resources.source(
+            &json!({"width":SIZE[0],"height":SIZE[1],"depth":1,"target":glow::TEXTURE_2D,"format":1023,"dataType":if half_float { 1016 } else { 1009 },"srgb":false,"renderTarget":true}).to_string(),
+        )?;
+        let colour = scene.resources.sample(source, r#"{"wrapS":1001,"wrapT":1001,"wrapR":1001,"min":1006,"mag":1006,"anisotropy":1,"flip":false,"premultiply":false,"alignment":1,"mipmaps":false,"compare":null}"#)?;
+        let made = scene.resources.target(
+            &json!({"width":SIZE[0],"height":SIZE[1],"color":colour,"depth":null,"depthBuffer":true,"stencil":true,"samples":wanted,"resolveDepth":false,"resolveStencil":false,"cube":false}).to_string(),
+        );
+        // The limits as they stand once the target is made: a count the driver did not
+        // complete after all has lowered them.
+        let limits = scene.resources.limits();
+        let kept = half_float && limits.half_float;
+        let (samples, colour_half_float, error) = match made {
+            Ok(target) => (scene.resources.target_samples(target)?, scene.resources.half_float_image(colour)?, None),
+            Err(error) => (-1, false, Some(error)),
+        };
+        let right = error.is_none() && colour_half_float == kept && samples == wanted.min(limits.samples_for(kept));
+        ok &= right;
+        targets.push(json!({"asked": {"halfFloat": half_float, "samples": wanted}, "given": {"halfFloat": colour_half_float, "samples": samples}, "ok": right, "error": error}));
+    }
+    // The upscaler a new player starts with: the temporal one where the driver draws into its
+    // half-float images, the spatial one in its place elsewhere, and no error either way.
+    let upscaler = scene.set_post_effects(false, false, false, "temporal");
+    let temporal = scene.temporal_upscaler();
+    let limits = scene.resources.limits();
+    ok &= upscaler.is_ok() && temporal == limits.half_float;
+    let (stored, levelled) = scene.resources.storage_counts();
+    ok &= if limits.storage { stored > 0 } else { stored == 0 && levelled > 0 };
+    let gl_error = unsafe { scene.bridge.r.core.gl.get_error() };
+    ok &= gl_error == glow::NO_ERROR;
+    // The switch never gives a driver something it lacks: what it withholds is gone.
+    let without = limits.without;
+    ok &= !(without.half_float && limits.half_float)
+        && !(without.half_float_samples && limits.half_float_samples > 0)
+        && !(without.storage && limits.storage)
+        && !(without.units && limits.fragment_units > bfe_render::driver::UNITS_PROMISED);
+    Ok((ok, json!({
+        "stage": "driver-limits",
+        "ok": ok,
+        "line": limits.line(),
+        "without": without.names(),
+        "asked": {"halfFloat": asked.half_float, "samples": asked.samples, "halfFloatSamples": asked.half_float_samples, "storage": asked.storage, "fragmentUnits": asked.fragment_units},
+        "halfFloat": limits.half_float,
+        "samples": limits.samples,
+        "halfFloatSamples": limits.half_float_samples,
+        "storage": limits.storage,
+        "fragmentUnits": limits.fragment_units,
+        "targets": targets,
+        "temporalUpscaler": temporal,
+        "upscalerError": upscaler.err(),
+        "imagesStored": stored,
+        "levelsGivenAlone": levelled,
+        "glError": gl_error
+    })))
+}
+
+/// A unit body under each game's plain white light. A white square, skinned to one bone, is
+/// drawn through the instance pass by the program a battle of that game draws its unit bodies
+/// with (`bfe_client::scene::unit_body_program`), under the game's white light and under no
+/// light (`bfe_client::scene::plain_light`). It has to come out white under the white light, black
+/// under none. A body drawn by a program blind to its game's light is black under both:
+/// a 2005 battle's droidekas were, on the 2004 game's program, wherever a map kept its light in
+/// its shade regions. That mistake is drawn too (the 2004 program under the 2005 game's white
+/// light) and has to stay black, or this check would prove nothing.
+fn unit_light(scene: &mut Scene, white: u32) -> Result<(bool, Value), String> {
+    use bfe_content_native::geometry::{Attribute, Geometry, Group, Scalar};
+    use bfe_render::{instances as I, shader};
+    const IDENTITY: [f64; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+    let floats = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    // Two metres across, three metres ahead of an eye at the origin that looks down -Z, facing it.
+    let square = Geometry {
+        buffers: vec![
+            floats(&[-1., -1., -3., 1., -1., -3., 1., 1., -3., -1., 1., -3.]),
+            floats(&[0., 0., 1., 0., 0., 1., 0., 0., 1., 0., 0., 1.]),
+            floats(&[0., 0., 1., 0., 1., 1., 0., 1.]),
+            [0u16; 16].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            floats(&[1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.]),
+        ],
+        attributes: [
+            ("position", 3, Scalar::Float),
+            ("normal", 3, Scalar::Float),
+            ("uv", 2, Scalar::Float),
+            ("skinIndex", 4, Scalar::U16),
+            ("skinWeight", 4, Scalar::Float),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(buffer, (name, size, scalar))| Attribute { name: name.into(), buffer, size, scalar, normalized: false, stride: 0, offset: 0 })
+        .collect(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        vertices: 4,
+        groups: vec![Group { first: 0, count: 6, material: 0 }],
+    };
+    // How bright the middle of the frame is (0 black, 1 white) with the square drawn by
+    // `program` under the plain light of a game at a level.
+    let brightness = |scene: &mut Scene, program: u32, geometry: u32, swbf2: bool, level: f64| -> Result<f64, String> {
+        let (ambient, block) = bfe_client::scene::plain_light(swbf2, level);
+        clear_canvas(scene);
+        let size = [scene.size[0] as usize, scene.size[1] as usize];
+        let core = &mut scene.bridge.r.core;
+        core.input[..shader::FRAME_FLOATS].fill(0.);
+        // A 90 degree lens (near 0.1, far 100) and an eye at the origin.
+        core.input[..16].copy_from_slice(&[size[1] as f64 / size[0] as f64, 0., 0., 0., 0., 1., 0., 0., 0., 0., -100.1 / 99.9, -1., 0., 0., -20. / 99.9, 0.]);
+        core.input[16..32].copy_from_slice(&IDENTITY);
+        for (name, values) in [
+            ("ambient", &ambient[..]),
+            ("ambientTop", &ambient[..]),
+            ("ambientBottom", &ambient[..]),
+            ("characterAmbient", &ambient[..]),
+            ("sunDirection", &[0., -1., 0.][..]),
+            ("fade", &[500., 1000.][..]),
+            ("resolution", &[size[0] as f64, size[1] as f64][..]),
+        ] {
+            let member = shader::FRAME_MEMBERS.iter().position(|(n, _)| *n == name).ok_or("unknown frame member")?;
+            let at = shader::FRAME_OFFSETS[member];
+            core.input[at..at + values.len()].copy_from_slice(values);
+        }
+        let row = &mut core.input[I::IN_RECORDS..I::IN_RECORDS + I::REC_STRIDE];
+        row.fill(0.);
+        row[I::REC_KIND] = 1.;
+        row[I::REC_PROGRAM] = program as f64;
+        row[I::REC_GEOMETRY] = geometry as f64;
+        row[I::REC_GROUPS] = 1.;
+        row[I::REC_TEXTURES..I::REC_TEXTURES + 4].fill(-1.);
+        row[I::REC_TEXTURES] = white as f64;
+        for at in [I::REC_WORLD, I::REC_BIND, I::REC_BIND_INVERSE] {
+            row[at..at + 16].copy_from_slice(&IDENTITY);
+        }
+        row[I::REC_BONES] = 1.;
+        row[I::REC_SPHERE + 2] = -3.;
+        row[I::REC_SPHERE + 3] = 2.;
+        row[I::REC_LOOK] = 1.;
+        row[I::REC_LOOK + 3] = 1.;
+        // Depth written, both faces drawn.
+        row[I::REC_FLAGS] = 10.;
+        core.bones[..16].copy_from_slice(&IDENTITY.map(|v| v as f32));
+        if let Some(block) = block {
+            core.set_light2(&block);
+        }
+        core.bind_light2();
+        core.upload_frame(0);
+        core.opaque();
+        let camera = core.camera();
+        scene.bridge.r.instances.draw(&mut scene.bridge.r.core, &camera, 1);
+        // (The read fails on a GL error of the draw.)
+        let pixels = scene.pixels()?;
+        // The middle fifth of the frame each way lies well inside the square.
+        let (mut sum, mut count) = (0f64, 0f64);
+        for y in size[1] * 2 / 5..size[1] * 3 / 5 {
+            for x in size[0] * 2 / 5..size[0] * 3 / 5 {
+                let at = (y * size[0] + x) * 4;
+                sum += pixels[at..at + 3].iter().map(|v| f64::from(*v)).sum::<f64>();
+                count += 3.;
+            }
+        }
+        Ok(sum / (count.max(1.) * 255.))
+    };
+    let mut ok = true;
+    let mut cases = Vec::new();
+    let mut programs = Vec::new();
+    for (game, swbf2) in [("2004", false), ("2005", true)] {
+        let key = bfe_client::scene::unit_body_program(swbf2, 0)?;
+        let program = scene.bridge.add_owned_program(&key)?;
+        let geometry = square.register(&mut scene.bridge.r, &key)?;
+        let lit = brightness(scene, program, geometry, swbf2, 1.)?;
+        let dark = brightness(scene, program, geometry, swbf2, 0.)?;
+        let shows = lit >= 0.9 && dark <= 0.02;
+        ok &= shows;
+        cases.push(json!({"game": game, "program": key, "underWhiteLight": lit, "underNoLight": dark, "ok": shows}));
+        programs.push((program, geometry, key));
+    }
+    // The mistake itself: the 2004 game's program under the 2005 game's white light.
+    let (program, geometry, key) = &programs[0];
+    let blind = brightness(scene, *program, *geometry, true, 1.)?;
+    ok &= blind <= 0.02 && programs[0].2 != programs[1].2;
+    cases.push(json!({"game": "2005 light on the 2004 game's program", "program": key, "underWhiteLight": blind, "ok": blind <= 0.02}));
+    Ok((ok, json!({"stage": "unit-light", "ok": ok, "cases": cases})))
 }
 
 /// Sums the per-pass draw counters recorded in `scene.bridge.r.frames.stats`.
@@ -1098,7 +1340,7 @@ fn draw_effects_family(
     // `R::TRANSPARENT` with `FX_WORDS = 42` so both `WaterPass` and `EffectsPass` execute.
     // The textured water pass (effects/water-textured-s2) is what the low water quality draws; the higher
     // qualities read a scene copy only the whole frame plan makes.
-    scene.set_water_settings(&bfe_client::scene::WaterSettings { quality: "low".into(), ocean: "classic".into() })?;
+    scene.set_water_settings(&bfe_client::scene::WaterSettings { quality: "low".into(), ocean: "classic".into(), environment: "classic".into() })?;
     scene.draw_component(view, "water")?;
     // The water step starts the effect list (no battle builds one) with its own surface rows; the two quads
     // are appended after them.

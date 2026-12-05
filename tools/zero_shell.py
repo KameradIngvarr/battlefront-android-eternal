@@ -42,9 +42,11 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import wave
 import zlib
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import zero_addon
@@ -63,7 +65,8 @@ from zero_spawn_screen import display_text
 from zero_texture import decode_texture, safe_name
 
 ROOT = Path(__file__).resolve().parents[1]
-from zero_paths import GAME, resolve, write_text_lf  # noqa: E402
+from zero_paths import GAME, install_root, resolve, write_text_lf  # noqa: E402
+from zero_retry import replace  # noqa: E402
 from zero_paths import PUBLIC  # noqa: E402
 
 
@@ -175,8 +178,11 @@ def write_picture(path, width, height, rgba):
         return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
 
     header = struct.pack(">IIBBBBB", width, height, 8, 2 if opaque else 6, 0, 0, 0)
-    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+    # Through a file of its own, so a stopped run never leaves a cut picture that a later one keeps.
+    part = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.part")
+    part.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
                      + chunk(b"IEND", b""))
+    replace(part, path)
 
 
 # ---------------------------------------------------------------- text
@@ -461,7 +467,7 @@ def write_movie_index(catalog, game=GAME, public=PUBLIC):
     WebM copies an earlier version of the preparation made are removed."""
     out = public / "common" / "shell" / "movies"
     out.mkdir(parents=True, exist_ok=True)
-    install = game.parents[2] if len(game.parents) > 2 else game.parent
+    install = install_root(game)
     from zero_addon import mod_add_ons
     mod_folders = [(add_on.name, add_on.folder) for add_on in mod_add_ons()]
     movies = {}
@@ -479,7 +485,7 @@ def write_movie_index(catalog, game=GAME, public=PUBLIC):
     manifest_path = out / "manifest.json"
     part = manifest_path.with_suffix(".json.part")
     write_text_lf(part, json.dumps(manifest, indent=1) + "\n")
-    part.replace(manifest_path)
+    replace(part, manifest_path)
     removed = 0
     for old in out.glob("*.webm"):
         old.unlink(missing_ok=True)
@@ -567,7 +573,7 @@ def extracted_missions(public=PUBLIC):
     its world; an older extraction's one), for every map.json."""
     found = {}
     for path in sorted((public / "maps").glob("*/map.json")):
-        world = json.loads(path.read_text())
+        world = json.loads(path.read_text(encoding="utf-8"))
         battles = world.get("missions")
         if battles is None:
             battles = {(world.get("mission") or {}).get("name"): world}
@@ -697,6 +703,18 @@ def loading_screen(entries, locl):
     return screen, maps
 
 
+# Pictures decoded and compressed at once (each holds its decoded image and the decoder's tables).
+PICTURES_AT_ONCE = 8
+
+
+def usable_cores():
+    """The cores this process may run on (its CPU set where the system says), not every core there is."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
 def write_load_pictures(screen, maps, game=GAME, public=PUBLIC):
     """The loading screen's pictures: the simple backdrop, and each map's
     planet and stage pictures from Load/<map>.lvl (the galaxy, which every
@@ -711,14 +729,30 @@ def write_load_pictures(screen, maps, game=GAME, public=PUBLIC):
         if entry["planetTexture"]:
             names.add(Path(entry["planetTexture"]).stem)
         wanted.setdefault(resolve(game, zero_family.profile().load_dir, f"{map_id}.lvl"), set()).update(names)
-    written = []
-    for archive, names in wanted.items():
-        missing = {name for name in names if not (out / f"{name}.png").exists()}
-        if not missing or not archive.exists():
-            continue
+    def write_from(archive, missing):
+        done = []
         for name, (width, height, rgba) in textures_named(archive.read_bytes(), missing).items():
             write_picture(out / f"{name}.png", width, height, rgba)
-            written.append(name)
+            done.append(name)
+        return done
+
+    work = []
+    claimed = set()
+    for archive, names in wanted.items():
+        # A picture two archives hold (the galaxy) is written from the first, as before.
+        missing = {name for name in names if not (out / f"{name}.png").exists()} - claimed
+        if missing and archive.exists():
+            work.append((archive, missing))
+            claimed |= missing
+    # Every map's pictures side by side: the catalog runs alone at the start, and decoding and
+    # compressing them let go of the interpreter.
+    with ThreadPoolExecutor(max(1, min(len(work), PICTURES_AT_ONCE, usable_cores()))) as pool:
+        written = [name for done in pool.map(lambda item: write_from(*item), work) for name in done]
+    # A name its first archive did not hold after all: from the next that does, in order.
+    for archive, names in wanted.items():
+        missing = {name for name in names if not (out / f"{name}.png").exists()}
+        if missing and archive.exists():
+            written += write_from(archive, missing)
     return written
 
 
@@ -1007,7 +1041,7 @@ def refresh_common(locl, game=GAME, public=PUBLIC):
     if not path.exists():
         print("common: no common.json; tools/extract.py writes it", flush=True)
         return None
-    common = json.loads(path.read_text())
+    common = json.loads(path.read_text(encoding="utf-8"))
     textures = shell_textures(game)
     added = write_textures(textures, set(textures) - set(common["textures"]), out / "textures")
     common["textures"] = dict(sorted({**common["textures"], **added}.items()))
@@ -1038,7 +1072,7 @@ def write_catalog(locl, game=GAME, public=PUBLIC, music=None, whooshes=None):
     out = public / "common" / "shell"
     out.mkdir(parents=True, exist_ok=True)
     path = out / "shell.json"
-    old = json.loads(path.read_text()) if path.exists() else {}
+    old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     sources = movie_sources(game)
     catalog, config = sources if sources else ({}, {})
     if sources:

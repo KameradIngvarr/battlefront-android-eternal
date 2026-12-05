@@ -37,10 +37,6 @@ use super::runtime::{Engine, HostCounters, Runtime};
 /// 64 entries cover more than a full second of 60 Hz input steps without allocation.
 pub const COMMAND_CAPACITY: usize = 64;
 
-/// Wall-clock speed scale for live Instant Action simulation (`0.85` = 51 ticks/s,
-/// keeping each tick's internal physics step fixed at `1/60 s`).
-pub const LOCAL_SIM_SPEED: f64 = 0.85;
-
 /// Number of pre-allocated publication slots recycled between the world and render threads
 /// (over a second of 60 Hz ticks; a longer render stall grows the queue, see [`PublicationQueue`]).
 pub const PUBLICATION_SLOTS: usize = 64;
@@ -145,6 +141,12 @@ pub enum WorldMessage {
     /// The player declines the hero offered to them (the Decline key): the battle's character list place the
     /// offer names. The battle passes the hero on at once.
     DeclineHero(usize),
+    /// The player takes the hero offered to them (the Accept key): their soldier leaves the field without a
+    /// death and their deployment screen opens with the hero.
+    AcceptHero(usize),
+    /// The deployment screen's choice after the Enter/Use key at a command post: the player's soldier changes to the
+    /// class where they stand.
+    ChangeUnit { team: u8, class_name: String },
     /// Terminates the 60 Hz world thread cleanly.
     Shutdown,
 }
@@ -220,6 +222,7 @@ pub struct PublicationSlot {
     pub mission_view: Option<Box<super::mission_view::Observation>>,
     pub infantry: Option<bfe_sim::units::infantry::Sample>,
     pub doors: Vec<bfe_sim::space::SpaceDoorSnapshot>,
+    pub world_anim_clocks: Option<Vec<(u16, u8, u32)>>,
     pub mission_score: Option<bfe_sim::battle::script::MissionScore>,
     pub contacts: Option<Box<bfe_sim::units::infantry::contact::Contacts>>,
     pub powers: Option<Box<bfe_sim::combat::powers::PowerFrame>>,
@@ -248,6 +251,7 @@ impl PublicationSlot {
             space: Default::default(),
             infantry: None,
             doors: Vec::new(),
+            world_anim_clocks: None,
             mission_score: None, contacts: None, powers: None, hero_audio: None,
             tick: 0.0,
             client: 1,
@@ -285,7 +289,7 @@ impl PublicationQueue {
 
     fn acquire_slot(&mut self) -> PublicationSlot {
         // Slots beyond the preallocated ones take only the memory their publication uses.
-        self.free.pop().unwrap_or_else(|| PublicationSlot { doors: Vec::new(), space: Default::default(), tick: 0.0, client: 1, mission_score: None, mission_view: None, infantry: None, contacts: None, powers: None, hero_audio: None, block: Block { words: Vec::new(), heap: Vec::new() }, bytes: Vec::new() })
+        self.free.pop().unwrap_or_else(|| PublicationSlot { doors: Vec::new(), world_anim_clocks: None, space: Default::default(), tick: 0.0, client: 1, mission_score: None, mission_view: None, infantry: None, contacts: None, powers: None, hero_audio: None, block: Block { words: Vec::new(), heap: Vec::new() }, bytes: Vec::new() })
     }
 
     fn full(&self) -> bool {
@@ -348,6 +352,7 @@ struct SharedState {
     combat_records_published: AtomicU64,
     context_poisoned: AtomicBool,
     fault: Mutex<Option<String>>,
+    change_refused: Mutex<Option<String>>,
 }
 
 impl SharedState {
@@ -396,6 +401,7 @@ impl SharedState {
             combat_records_published: AtomicU64::new(0),
             context_poisoned: AtomicBool::new(false),
             fault: Mutex::new(None),
+            change_refused: Mutex::new(None),
         }
     }
 
@@ -643,7 +649,7 @@ impl WorldThread {
                     let mut slot0 = {
                         let mut queue = thread_shared.publications.lock()
                             .map_err(|_| "publication queue poisoned".to_string())?;
-                        if info.space_counts.fighters > 0 {
+                        if info.space_counts.any() {
                             for slot in &mut queue.free { slot.space = super::space::Frame::reserved(info.space_counts); }
                         }
                         if prepared.engine.infantry {
@@ -748,6 +754,8 @@ impl WorldThread {
                 | WorldMessage::Spawn { .. }
                 | WorldMessage::Respawn
                 | WorldMessage::Spectate
+                | WorldMessage::AcceptHero(_)
+                | WorldMessage::ChangeUnit { .. }
                 | WorldMessage::Shutdown
         );
         match self.shared.commands.lock() {
@@ -828,6 +836,7 @@ impl WorldThread {
             } else { receiver.hero_audio = None; }
             if let Some(view) = &mut receiver.infantry_view { view.publish(&receiver.own); }
             receiver.doors.publish(slot.tick, &slot.doors);
+            deliver_world_anim_clocks(slot, receiver);
             self.delivered += 1;
             count += 1;
         }
@@ -880,6 +889,11 @@ impl WorldThread {
         self.shared.paused.load(Ordering::Acquire)
     }
 
+    /// Takes and clears the latest post-change refusal reason from the world thread (non-blocking).
+    pub fn take_change_refused(&self) -> Option<String> {
+        self.shared.change_refused.try_lock().ok().and_then(|mut guard| guard.take())
+    }
+
     /// Cleanly stops the 60 Hz world thread and joins it.
     pub fn shutdown(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
@@ -899,7 +913,7 @@ impl Drop for WorldThread {
 
 /// Main loop executed on the dedicated 60 Hz world thread.
 fn run_world_loop<E: Engine>(mut runtime: Box<Runtime<E>>, shared: Arc<SharedState>) {
-    let tick_duration = Duration::from_secs_f64(1.0 / (60.0 * LOCAL_SIM_SPEED));
+    let tick_duration = Duration::from_nanos(16_666_667);
     let mut next_deadline = Instant::now() + tick_duration;
     let mut paused = shared.paused.load(Ordering::Acquire);
     let mut suspended = shared.suspended.load(Ordering::Acquire);
@@ -975,6 +989,20 @@ fn run_world_loop<E: Engine>(mut runtime: Box<Runtime<E>>, shared: Arc<SharedSta
                 WorldMessage::Spectate => runtime.spectate_human(),
                 WorldMessage::FriendlyFire(on) => runtime.set_friendly_fire(on),
                 WorldMessage::DeclineHero(place) => runtime.decline_hero_offer(place),
+                WorldMessage::AcceptHero(place) => runtime.accept_hero_offer(place),
+                WorldMessage::ChangeUnit { team, class_name } => {
+                    spawn_reply_pending = true;
+                    match runtime.change_unit(team, &class_name) {
+                        Ok(None) => Ok(()),
+                        Ok(Some(reason)) => {
+                            if let Ok(mut guard) = shared.change_refused.lock() {
+                                *guard = Some(reason);
+                            }
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
                 WorldMessage::Shutdown => {
                     shared.shutdown.store(true, Ordering::Release);
                     break 'battle;
@@ -1067,6 +1095,19 @@ fn run_world_loop<E: Engine>(mut runtime: Box<Runtime<E>>, shared: Arc<SharedSta
         if let Err(error) = writer.finish(runtime.tick() as u32) { eprintln!("replay save failed: {error}"); }
     }
     runtime.close();
+}
+
+/// A local battle's world animation clocks, from the world thread's slot to
+/// the receiver the scene and the client's own collision read them from.
+pub(crate) fn deliver_world_anim_clocks(slot: &PublicationSlot, receiver: &mut Receiver) {
+    match (slot.world_anim_clocks.as_deref(), receiver.world_anim_clocks.as_mut()) {
+        (Some(clocks), Some(held)) => {
+            held.clear();
+            held.extend_from_slice(clocks);
+        }
+        (Some(clocks), None) => receiver.world_anim_clocks = Some(clocks.to_vec()),
+        (None, _) => receiver.world_anim_clocks = None,
+    }
 }
 
 #[cfg(test)]

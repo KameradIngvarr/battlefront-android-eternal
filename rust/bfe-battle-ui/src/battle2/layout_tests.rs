@@ -35,7 +35,7 @@ fn radar() -> (Screens, OwnedUiSurface, BattleView<'static>) {
         slots: [None; 2],
         reticle: "",
     });
-    (Screens::new(catalog, "eternal"), surface, view)
+    (Screens::new(catalog), surface, view)
 }
 
 #[test]
@@ -101,19 +101,22 @@ fn the_map_contacts_and_north_turn_under_the_upright_cone() {
     };
     view.contacts = std::slice::from_ref(&contact);
     let mut cone = None;
-    // The contact lies half way to the disc's rim.
+    // The contact lies east (+X) of the viewer, half way to the disc's rim.
+    // Engine yaw has forward (sin yaw, cos yaw): PI faces north (-Z), +PI/2
+    // faces east (+X), 0 faces south (+Z), and -PI/2 faces west (-X).
     let half = (0.25 * super::playing::MAP_ACROSS) as f32;
     for (yaw, dot, north) in [
-        (Sample::steady(0.), [230. + half, 170.], [230., 87.]),
-        (Sample::steady(FRAC_PI_2), [230., 170. - half], [147., 170.]),
         (
             Sample {
                 previous: PI - 0.1,
                 current: -PI + 0.1,
             },
-            [230. - half, 170.],
-            [230., 253.],
+            [230. + half, 170.],
+            [230., 87.],
         ),
+        (Sample::steady(FRAC_PI_2), [230., 170. - half], [147., 170.]),
+        (Sample::steady(0.), [230. - half, 170.], [230., 253.]),
+        (Sample::steady(-FRAC_PI_2), [230., 170. + half], [313., 170.]),
     ] {
         view.body.as_mut().unwrap().yaw = yaw;
         surface.batch.begin();
@@ -167,116 +170,6 @@ fn the_map_contacts_and_north_turn_under_the_upright_cone() {
             assert!((0.0..=1.).contains(&surface.batch.uv[i]));
             let diameter = super::playing::MAP_ACROSS as f32;
             assert!((surface.batch.mask_uv[i] - (0.5 + (xy[axis] - center) / diameter)).abs() < 1e-4);
-        }
-    }
-}
-
-#[test]
-fn long_captions_preserve_done_and_every_visible_score_row() {
-    let long = "i".repeat(620);
-    let title = Caption::Literal(&long);
-    let rows: Vec<_> = (0..64)
-        .map(|i| ScoreRow {
-            player: i,
-            team: if i % 2 == 0 { 7 } else { 12 },
-            name: &long,
-            score: 29,
-            kills: 58,
-            deaths: 46,
-            assists: 0,
-            ping: None,
-        })
-        .collect();
-    let mut view = super::screens_tests::view();
-    view.scores = &rows;
-    view.map_name = title;
-    for t in &mut view.teams {
-        t.name = title;
-    }
-    for look in ["bf1", "bf2", "eternal"] {
-        let mut screens = Screens::new(Catalog::default(), look);
-        for size in [[640., 360.], [1280., 720.], [4096., 2160.]] {
-            let mut surface = OwnedUiSurface::default();
-            for font in &mut surface.fonts {
-                for glyph in font.glyphs.values_mut() {
-                    glyph.advance = 1.;
-                }
-            }
-            surface.fonts[1]
-                .glyphs
-                .get_mut(&u16::from(b'6'))
-                .unwrap()
-                .page = 819;
-            {
-                let (phase, selection) = (Phase::Ended(Outcome::Draw), Hit::Done);
-                view.phase = phase;
-                surface.batch.begin();
-                screens.draw(&mut surface, &view, size, 0.);
-                // The action paints an accent stripe three plane units wide.
-                let (x, y) = (764., 666.);
-                let unit = (size[0] / 1024.).min(size[1] / 768.);
-                let at = [
-                    (x - 512.) * unit * 1024. / size[0],
-                    (384. - y) * unit * 768. / size[1],
-                ];
-                assert!(
-                    surface.batch.position[..surface.batch.count * 12]
-                        .as_chunks::<12>()
-                        .0
-                        .iter()
-                        .any(|q| (q[0] as f64 - at[0]).abs() < 0.01
-                            && (q[1] as f64 - at[1]).abs() < 0.01
-                            && ((q[6] - q[0]) as f64 - 3. * unit * 1024. / size[0]).abs() < 0.01),
-                    "{look} {size:?} {selection:?}"
-                );
-                if selection == Hit::Done {
-                    let shown: usize = surface
-                        .batch
-                        .draws
-                        .iter()
-                        .filter(|d| d.texture == 819)
-                        .map(|d| d.count / 6)
-                        .sum();
-                    assert_eq!(
-                        shown,
-                        2 * screens.menu.board_rows * if look == "bf2" { 3 } else { 2 }
-                    );
-                }
-                assert!(screens.omitted_quads > 0);
-            }
-        }
-    }
-}
-
-#[test]
-fn a_narrow_heading_stroke_covers_a_device_pixel() {
-    let mut s = OwnedUiSurface::new(640, 360);
-    let catalog = Catalog::default();
-    s.fonts[0].height = 24.;
-    let g = s.fonts[0].glyphs.get_mut(&u16::from(b'l')).unwrap();
-    g.bounds = [0., 1., 1.1, 19.];
-    g.page = 881;
-    for look in ["eternal", "bf1", "bf2"] {
-        s.batch.begin();
-        let mut p =
-            super::paint::Painter::new(&mut s, &catalog, Style::for_theme(look), [640., 360.]);
-        p.text(
-            [301.3, 17.],
-            190.,
-            17.,
-            1,
-            0,
-            super::paint::WHITE,
-            format_args!("lull"),
-        );
-        for d in s.batch.draws.iter().filter(|d| d.texture == 881) {
-            for q in d.first / 6..(d.first + d.count) / 6 {
-                let pos = &s.batch.position[q * 12..];
-                assert!(
-                    (pos[6] - pos[0]) * 640. / 1024. >= 0.999,
-                    "{look}: subpixel stroke"
-                );
-            }
         }
     }
 }
@@ -381,7 +274,7 @@ fn projected_reticle_moves_with_aim_colors_by_relation_and_shows_hit_and_scope()
         ("clipseg".into(), 906),
         ("optic_quad".into(), 907),
     ]);
-    let mut screens = Screens::new(catalog, "bf2");
+    let mut screens = Screens::new(catalog);
     let mut view = super::screens_tests::view();
     view.tick = 100;
     view.body = Some(Body {
@@ -485,6 +378,134 @@ fn projected_reticle_moves_with_aim_colors_by_relation_and_shows_hit_and_scope()
     assert!(!surface.batch.draws.iter().any(|d| d.texture == 903));
 }
 
+// The Enhanced reticle asks for each piece's sharp picture at the piece's own screen size and draws
+// it in place of the HUD's picture, its corner on a whole pixel at rest; the rings' segments too.
+// Classic asks for none. A lock on an enemy pops the reticle larger for a moment.
+#[test]
+fn the_enhanced_reticle_draws_sharp_pictures_at_their_screen_size_and_moves_on_a_lock() {
+    let mut catalog = Catalog::default();
+    catalog.layout = Layout::read(
+        br#"{"file":"1playerhud","entries":[
+            {"name":"group","values":["player1reticule"],"children":[
+                {"name":"position","values":[0.5,0.5,0.0,"Viewport"]},
+                {"name":"Scale","values":[0.75,0.75,0.75]},
+                {"name":"Model3D","values":["player1reticule_shape"],"children":[
+                    {"name":"Mesh","values":["hud_main_reticule"]},
+                    {"name":"Scale","values":[0.30,0.30,0.30]},
+                    {"name":"alpha","values":[0.44]}
+                ]},
+                {"name":"Model3D","values":["player1reticule_outline"],"children":[
+                    {"name":"Mesh","values":["hud_main_reticule_outline"]},
+                    {"name":"Scale","values":[0.30,0.30,0.30]},
+                    {"name":"alpha","values":[0.40]},
+                    {"name":"color","values":[0.0,0.0,0.0]}
+                ]},
+                {"name":"BarSegmented","values":["clipring"],"children":[
+                    {"name":"AngleStart","values":[-120.0]},
+                    {"name":"AngleEnd","values":[120.0]},
+                    {"name":"NumSegments","values":[4.0]},
+                    {"name":"EventValue","values":["player1.weapon1.totalClipFraction"]},
+                    {"name":"Rect","values":[80.0,80.0,"Center","Center"]},
+                    {"name":"Segment","values":["Segment"],"children":[
+                        {"name":"Bitmap","values":["clipseg"]},
+                        {"name":"BitmapRect","values":[8.0,8.0,"Center","Center"]}
+                    ]}
+                ]}
+            ]}
+        ]}"#.as_slice(),
+        br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
+    ).unwrap();
+    catalog.meshes.extend([
+        ("hud_main_reticule".into(), "mesh.ret".into()),
+        ("hud_main_reticule_outline".into(), "mesh.out".into()),
+    ]);
+    for key in ["mesh.ret", "mesh.out"] {
+        catalog.bounds.insert(key.into(), [-1.25, -1.25, 1.25, 1.25]);
+    }
+    let mut surface = OwnedUiSurface::default();
+    surface.textures.extend([("mesh.ret".into(), 901), ("mesh.out".into(), 902), ("clipseg".into(), 906)]);
+    surface.sharp.extend([("mesh.ret".into(), 991), ("mesh.out".into(), 992), ("clipseg".into(), 996)]);
+    let mut screens = Screens::new(catalog);
+    let mut view = super::screens_tests::view();
+    view.tick = 100;
+    view.body = Some(Body {
+        subject: Subject::default(),
+        role: Role::Trooper,
+        health: Gauge::default(),
+        stamina: Gauge::default(),
+        blocking: false,
+        map: [Sample::steady(0.5); 2],
+        yaw: Sample::default(),
+        slots: [
+            Some(Slot {
+                kind: SlotKind::Weapon,
+                name: Caption::Literal("Carbine"),
+                icon: "carbine",
+                changed_at: Some(1),
+                rounds: Some(12),
+                reserve: Some(48),
+                charge: None,
+                ready_at: None,
+                clip: Some(Gauge { value: Sample::steady(0.75), maximum: 1. }),
+                heat: None,
+                overheated: false,
+                refire: None,
+            }),
+            None,
+        ],
+        reticle: "",
+    });
+    view.aim = Aim { position: Some([0.5, 0.5]), visible: true, relation: AimRelation::None, hit: None, scope: None };
+    // Classic: the HUD's own pictures, no sharp picture asked for.
+    screens.draw(&mut surface, &view, [1024., 768.], 0.);
+    assert!(surface.asked.is_empty());
+    assert!(surface.batch.draws.iter().any(|d| d.texture == 901));
+    // Enhanced at rest: the shape is 2.5 units at a scale of 0.75 x 0.30, one screen pixel a unit here.
+    screens.reticle.enhanced = true;
+    surface.batch.begin();
+    screens.draw(&mut surface, &view, [1024., 768.], 0.);
+    let side = 2.5 * 0.75 * 0.30 * super::paint::MODEL_UNIT;
+    let px = side.round() as u32;
+    assert!(surface.asked.contains(&("mesh.ret".into(), [px, px])), "{:?}", surface.asked);
+    assert!(surface.asked.contains(&("mesh.out".into(), [px, px])));
+    assert!(surface.asked.iter().any(|(name, _)| name == "clipseg"));
+    assert!(!surface.batch.draws.iter().any(|d| matches!(d.texture, 901 | 902 | 906)));
+    let q = quad(&surface, 991);
+    let corner = plane_corner(&surface, q, 0);
+    assert!(corner.iter().all(|v| (v - v.round()).abs() < 1e-3), "a whole pixel: {corner:?}");
+    let rest = f64::from(plane_corner(&surface, q, 3)[0] - corner[0]);
+    assert!((rest - side).abs() < 0.01, "{rest} {side}");
+    assert!(surface.batch.draws.iter().any(|d| d.texture == 996));
+    // With motion: aimed at an enemy, the reticle pops larger, then settles back to rest.
+    screens.reticle.look.motion = Some(bfe_render::hud_model::LIVELY);
+    surface.batch.begin();
+    screens.draw(&mut surface, &view, [1024., 768.], 0.);
+    view.tick = 101;
+    view.aim.relation = AimRelation::Enemy;
+    surface.batch.begin();
+    screens.draw(&mut surface, &view, [1024., 768.], 0.);
+    // (It also turns into place: measured along the quad's diagonal.)
+    let q = quad(&surface, 991);
+    let [a, b] = [plane_corner(&surface, q, 0), plane_corner(&surface, q, 3)];
+    let popped = f64::from(b[0] - a[0]).hypot(f64::from(b[1] - a[1])) / std::f64::consts::SQRT_2;
+    assert!(popped > rest * 1.02, "pops on a lock: {popped} vs {rest}");
+    assert!(f64::from(b[0] - a[0]).abs() < popped, "turned");
+    view.tick = 160;
+    surface.batch.begin();
+    screens.draw(&mut surface, &view, [1024., 768.], 0.);
+    let q = quad(&surface, 991);
+    let settled = f64::from(plane_corner(&surface, q, 3)[0] - plane_corner(&surface, q, 0)[0]);
+    assert!((settled - side).abs() < 0.01, "settled: {settled}");
+    // Without sharp pictures (a library without the reticle pack, or with one cut off half way: the
+    // client makes none), Enhanced draws the HUD's own pictures, as Classic does.
+    surface.sharp.clear();
+    surface.batch.begin();
+    screens.draw(&mut surface, &view, [1024., 768.], 0.);
+    for texture in [901, 902, 906] {
+        assert!(surface.batch.draws.iter().any(|d| d.texture == texture), "{texture} drawn");
+    }
+}
+
 /// Every drawn quad as `[left, top, right, bottom]` in window pixels.
 fn window_quads(surface: &OwnedUiSurface, size: [f64; 2]) -> Vec<[f64; 4]> {
     surface.batch.position[..surface.batch.count * 12]
@@ -518,7 +539,7 @@ fn groups_keep_their_size_and_follow_their_screen_edge_at_any_aspect() {
         br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
     )
     .unwrap();
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut view = super::screens_tests::view();
     let full = Gauge {
         value: Sample::steady(1.),
@@ -612,7 +633,7 @@ fn a_bar_draws_its_backing_and_takes_the_team_colour_through_its_group_tint() {
         br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
     )
     .unwrap();
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     surface.textures.extend([("slab".into(), 941), ("pin".into(), 942)]);
     let mut view = super::screens_tests::view();
@@ -674,7 +695,7 @@ fn a_lost_or_neutral_target_bar_is_neutral_and_a_lost_one_fades_and_a_shield_add
         br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
     )
     .unwrap();
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut view = super::screens_tests::view();
     view.aim.visible = false;
     let other = view.team.wrapping_add(1);
@@ -733,7 +754,7 @@ fn hud_text_uses_its_own_font_at_the_games_size_and_counters_read_points_over_ta
         br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
     )
     .unwrap();
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     for (ch, page) in [(b'1', 951), (b'/', 952), (b'8', 953)] {
         let glyph = surface.fonts[3].glyphs.get_mut(&u16::from(ch)).unwrap();
@@ -760,6 +781,112 @@ fn hud_text_uses_its_own_font_at_the_games_size_and_counters_read_points_over_ta
     assert!((tint[0] - 20. / 255.).abs() < 1e-4 && (tint[2] - 60. / 255.).abs() < 1e-4);
 }
 
+/// The tint of the first `7` drawn on a team counter at `tick`.
+fn counter_tint(screens: &mut Screens, view: &mut BattleView<'static>, tick: u32) -> [f32; 3] {
+    view.tick = tick;
+    let mut surface = OwnedUiSurface::default();
+    let glyph = surface.fonts[3].glyphs.get_mut(&u16::from(b'7')).unwrap();
+    glyph.page = 967;
+    glyph.advance = 7.;
+    screens.draw(&mut surface, view, [1024., 768.], 0.);
+    let d = surface.batch.draws.iter().find(|d| d.texture == 967).unwrap();
+    let quad = d.first / 6;
+    <[f32; 3]>::try_from(&surface.batch.tint[quad * 16..quad * 16 + 3]).unwrap()
+}
+
+#[test]
+fn a_bleeding_teams_counter_turns_white_once_per_bled_reinforcement_and_eases_back() {
+    let mut catalog = Catalog::default();
+    // The 2005 definition's counter: blue, pulsing with the team's bleed rate, no change colour or rate of its own.
+    catalog.layout = Layout::read(
+        br#"{"file":"1playerhud","entries":[{"name":"group","values":["player1teams"],"children":[
+            {"name":"position","values":[0.5,0.1,0,"Viewport"]},
+            {"name":"text","values":["ours"],"children":[{"name":"position","values":[-150,0]},{"name":"TextFont","values":["gamefont_large"]},
+                {"name":"TextAlignment","values":["Center","Top"]},{"name":"color","values":[1,86,213]},
+                {"name":"EventNumber","values":["player1.team1.reinforcements"]},{"name":"EventPulseRate","values":["player1.team1.bleedRate"]}]}
+        ]}]}"#
+        .as_slice(),
+        br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
+    )
+    .unwrap();
+    let mut screens = Screens::new(catalog);
+    let mut view = super::screens_tests::view();
+    view.aim.visible = false;
+    view.team = view.teams[0].id;
+    view.teams[0].show_score = false;
+    view.teams[0].reinforcements = Some(7);
+    let blue = [1. / 255., 86. / 255., 213. / 255.];
+    let near = |a: [f32; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (f64::from(*x) - y).abs() < 1e-3);
+    // Not bleeding: its own colour, whenever.
+    for tick in [10, 100, 1000] {
+        assert!(near(counter_tint(&mut screens, &mut view, tick), blue));
+    }
+    // A reinforcement every 4 s from tick 1000 on: the count starts there, a pulse every 240 frames.
+    view.teams[0].bleed = 0.25;
+    assert!(near(counter_tint(&mut screens, &mut view, 1000), blue));
+    assert!(near(counter_tint(&mut screens, &mut view, 1239), blue), "no pulse before 4 s");
+    assert!(near(counter_tint(&mut screens, &mut view, 1240), [1.; 3]), "the pulse turns it white");
+    // Each frame after, 1/60 / 0.3 of the way back: after 18 frames (17/18)^18 of the white is left.
+    let left = (17f64 / 18.).powi(18);
+    let eased = std::array::from_fn(|i| blue[i] + (1. - blue[i]) * left);
+    assert!(near(counter_tint(&mut screens, &mut view, 1258), eased));
+    assert!(near(counter_tint(&mut screens, &mut view, 1480), [1.; 3]), "the next pulse 240 frames later");
+    // The bleeding stops at 2000: no more pulses; the last one (1960) eases out.
+    view.teams[0].bleed = 0.;
+    counter_tint(&mut screens, &mut view, 2000);
+    assert!(near(counter_tint(&mut screens, &mut view, 2400), blue));
+    assert!(near(counter_tint(&mut screens, &mut view, 2401), blue));
+}
+
+#[test]
+fn the_players_own_reinforcements_count_on_the_left_in_blue_whatever_the_team_number() {
+    let mut catalog = Catalog::default();
+    // The 2005 definition's counters: `player1.team1` left of centre in blue, `player1.team2` right in red.
+    catalog.layout = Layout::read(
+        br#"{"file":"1playerhud","entries":[{"name":"group","values":["player1teams"],"children":[
+            {"name":"position","values":[0.5,0.1,0,"Viewport"]},
+            {"name":"text","values":["ours"],"children":[{"name":"position","values":[-150,0]},{"name":"TextFont","values":["gamefont_large"]},
+                {"name":"TextAlignment","values":["Center","Top"]},{"name":"color","values":[1,86,213]},{"name":"EventNumber","values":["player1.team1.reinforcements"]}]},
+            {"name":"text","values":["theirs"],"children":[{"name":"position","values":[150,0]},{"name":"TextFont","values":["gamefont_large"]},
+                {"name":"TextAlignment","values":["Center","Top"]},{"name":"color","values":[150,30,30]},{"name":"EventNumber","values":["player1.team2.reinforcements"]}]}
+        ]}]}"#
+        .as_slice(),
+        br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
+    )
+    .unwrap();
+    let mut screens = Screens::new(catalog);
+    let mut view = super::screens_tests::view();
+    view.aim.visible = false;
+    // The mission's first team has 7 left, its second 3.
+    for (team, count) in view.teams.iter_mut().zip([7, 3]) {
+        team.show_score = false;
+        team.reinforcements = Some(count);
+    }
+    let blue = [1. / 255., 86. / 255., 213. / 255.];
+    let red = [150. / 255., 30. / 255., 30. / 255.];
+    for (own, left, right) in [(view.teams[0].id, '7', '3'), (view.teams[1].id, '3', '7')] {
+        view.team = own;
+        let mut surface = OwnedUiSurface::default();
+        for (ch, page) in [(b'3', 963), (b'7', 967)] {
+            let glyph = surface.fonts[3].glyphs.get_mut(&u16::from(ch)).unwrap();
+            glyph.page = page;
+            glyph.advance = 7.;
+        }
+        screens.draw(&mut surface, &view, [1024., 768.], 0.);
+        let drawn = |ch: char| {
+            let page = if ch == '3' { 963 } else { 967 };
+            let d = surface.batch.draws.iter().find(|d| d.texture == page).unwrap();
+            let quad = d.first / 6;
+            (surface.batch.position[quad * 12], <[f32; 3]>::try_from(&surface.batch.tint[quad * 16..quad * 16 + 3]).unwrap())
+        };
+        let ((left_x, left_tint), (right_x, right_tint)) = (drawn(left), drawn(right));
+        assert!(left_x < right_x, "team {own}: its own count {left} shows left of the other's");
+        for (tint, colour) in [(left_tint, blue), (right_tint, red)] {
+            assert!(tint.iter().zip(colour).all(|(a, b)| (a - b).abs() < 1e-4), "team {own}: {tint:?}");
+        }
+    }
+}
+
 #[test]
 fn a_bar_takes_the_ramp_its_own_value_feeds() {
     let mut catalog = Catalog::default();
@@ -776,7 +903,7 @@ fn a_bar_takes_the_ramp_its_own_value_feeds() {
             .as_slice(),
     )
     .unwrap();
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     let mut view = super::screens_tests::view();
     view.aim.visible = false;
@@ -814,7 +941,7 @@ fn own_points_and_kills_show_when_they_change_and_fade_after_the_hold() {
         br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
     )
     .unwrap();
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     surface.textures.insert("tally".into(), 961);
     for (ch, page) in [(b'3', 962), (b'+', 963), (b'4', 964)] {
@@ -854,6 +981,7 @@ fn own_points_and_kills_show_when_they_change_and_fade_after_the_hold() {
 #[test]
 fn command_posts_show_on_the_small_map_and_far_ones_rest_on_its_rim() {
     let (_, mut surface, mut view) = radar();
+    view.body.as_mut().unwrap().yaw = Sample::steady(std::f32::consts::PI);
     let mut catalog = Catalog::default();
     catalog.layout = Layout::read(
         br#"{"file":"1playerhud","entries":[{"name":"map","values":["player1map"],"children":[
@@ -864,7 +992,7 @@ fn command_posts_show_on_the_small_map_and_far_ones_rest_on_its_rim() {
         br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
     )
     .unwrap();
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     surface.textures.insert("ring".into(), 971);
     let post = |team, x| Contact {
         subject: Subject::default(),
@@ -914,7 +1042,7 @@ fn message_lines_stack_from_the_top_of_the_list_oldest_first() {
         br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
     )
     .unwrap();
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     for (ch, page) in [(b'O', 981), (b'N', 982)] {
         surface.fonts[1].glyphs.get_mut(&u16::from(ch)).unwrap().page = page;
@@ -955,7 +1083,7 @@ fn space_assault_group_puts_own_ship_right_marks_where_the_mission_says_and_colo
         br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
     )
     .unwrap();
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     for (name, id) in [("hull_a", 991), ("hull_b", 992), ("ward_a", 993), ("ward_b", 994), ("gem", 995)] {
         surface.textures.insert(name.into(), id);
@@ -1055,7 +1183,7 @@ fn the_tooltip_strip_draws_its_box_background_in_nine_pieces_grown_by_the_border
         br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
     )
     .unwrap();
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     surface.textures.insert("band".into(), 40);
     surface.assets[40] = bfe_render::interface::Asset {
@@ -1118,7 +1246,7 @@ fn leaving_the_battlefield_shows_the_red_warning_at_the_centre_and_pulses_while_
     use super::playing::{LEAVING_KEY, LEAVING_REST, LEAVING_START, LEAVING_STIFFNESS, WARNING_RED};
     let mut catalog = Catalog::default();
     catalog.push_language([(LEAVING_KEY, "Go back")]);
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     let mut view = super::screens_tests::view();
     view.aim.visible = false;
@@ -1211,7 +1339,7 @@ fn a_message_wider_than_its_box_breaks_at_a_space_and_the_list_keeps_its_line_co
     )
     .unwrap();
     catalog.push_language([("game.infomsg.killed", "%s got %s")]);
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     for (ch, page) in [(b'O', 981), (b'N', 982), (b'W', 983), (b'P', 984)] {
         surface.fonts[1].glyphs.get_mut(&u16::from(ch)).unwrap().page = page;
@@ -1228,7 +1356,7 @@ fn a_message_wider_than_its_box_breaks_at_a_space_and_the_list_keeps_its_line_co
         },
     };
     // Each line is wider than the box (0.12 of the plane): it breaks after "got". Three rows:
-    // the older message keeps only its first row, the newer takes two.
+    // the older message has lost its first row and keeps its last, the newer takes two.
     let events = [kill(1, "Oak", "Wren"), kill(2, "Nettle", "Pine")];
     let mut view = super::screens_tests::view();
     view.mode = Mode::Other;
@@ -1242,8 +1370,8 @@ fn a_message_wider_than_its_box_breaks_at_a_space_and_the_list_keeps_its_line_co
     };
     let line = (surface.fonts[1].height * super::paint::TEXT_SCALE) as f32;
     let row = |y: f32| ((y - 60.) / line).floor() as i32;
-    assert_eq!(top(&surface, 981).map(row), Some(0), "Oak got");
-    assert_eq!(top(&surface, 983), None, "Wren has no row left");
+    assert_eq!(top(&surface, 981), None, "Oak got has left the list");
+    assert_eq!(top(&surface, 983).map(row), Some(0), "Wren");
     assert_eq!(top(&surface, 982).map(row), Some(1), "Nettle got");
     assert_eq!(top(&surface, 984).map(row), Some(2), "Pine");
     // In a box wide enough, two names at the longest a player may choose are drawn whole on
@@ -1260,7 +1388,7 @@ fn a_message_wider_than_its_box_breaks_at_a_space_and_the_list_keeps_its_line_co
     )
     .unwrap();
     wide.push_language([("game.infomsg.killed", "%s got %s")]);
-    let mut screens = Screens::new(wide, "eternal");
+    let mut screens = Screens::new(wide);
     let mut surface = OwnedUiSurface::default();
     let (killer, victim) = ("Q".repeat(32), "R".repeat(32));
     let events = [kill(3, &killer, &victim)];
@@ -1300,7 +1428,7 @@ fn flag_hud() -> (Catalog, OwnedUiSurface) {
 }
 
 #[test]
-fn the_flag_marks_show_each_flag_state_for_the_players_team_in_every_theme() {
+fn the_flag_marks_show_each_flag_state_for_the_players_team() {
     let drawn = |surface: &OwnedUiSurface, texture: u32| surface.batch.draws.iter().any(|d| d.texture == texture && d.count > 0);
     let flag = |team, carrier_team, dropped| Flag {
         team,
@@ -1314,9 +1442,9 @@ fn the_flag_marks_show_each_flag_state_for_the_players_team_in_every_theme() {
         screen_distance: 0.0,
         home_in: None,
     };
-    for look in ["eternal", "bf1", "bf2"] {
+    {
         let (catalog, mut surface) = flag_hud();
-        let mut screens = Screens::new(catalog, look);
+        let mut screens = Screens::new(catalog);
         let mut base = super::screens_tests::view();
         base.body = Some(Body {
             subject: Subject::default(),
@@ -1335,18 +1463,18 @@ fn the_flag_marks_show_each_flag_state_for_the_players_team_in_every_theme() {
         surface.batch.begin();
         screens.draw(&mut surface, &view, [1024., 768.], 0.);
         let shown = [902, 903, 904, 905, 906, 907, 908].map(|t| drawn(&surface, t));
-        assert_eq!(shown, [false, true, true, false, false, true, true], "{look}: carried own flag, lying enemy flag, both on the small map");
+        assert_eq!(shown, [false, true, true, false, false, true, true], "carried own flag, lying enemy flag, both on the small map");
         // The player carries the other team's flag home.
         let flags = [Flag { carried_by_player: true, ..flag(base.team + 1, Some(base.team), false) }];
         let view = BattleView { flags: &flags, ..base };
         surface.batch.begin();
         screens.draw(&mut surface, &view, [1024., 768.], 0.);
         let shown = [902, 903, 904, 905, 906, 907].map(|t| drawn(&surface, t));
-        assert_eq!(shown, [true, false, false, false, true, false], "{look}: the player's own carried flag");
+        assert_eq!(shown, [true, false, false, false, true, false], "the player's own carried flag");
         // Without flags nothing of the group is drawn.
         surface.batch.begin();
         screens.draw(&mut surface, &base, [1024., 768.], 0.);
-        assert!(!(902..=908).any(|t| drawn(&surface, t)), "{look}: no flags, no marks");
+        assert!(!(902..=908).any(|t| drawn(&surface, t)), "no flags, no marks");
     }
 }
 
@@ -1366,7 +1494,7 @@ fn on_screen_flag_marker_draws_over_other_carrier_and_countdown_over_dropped_fla
     };
     let (catalog, mut surface) = flag_hud();
     surface.textures.insert("hud_target_flag_onscreen".into(), 950);
-    let mut screens = Screens::new(catalog, "bf2");
+    let mut screens = Screens::new(catalog);
     let mut base = super::screens_tests::view();
     base.body = Some(Body {
         subject: Subject::default(),
@@ -1423,9 +1551,9 @@ fn on_screen_flag_marker_draws_over_other_carrier_and_countdown_over_dropped_fla
 }
 
 #[test]
-fn the_hero_offer_shows_the_games_two_lines_and_its_seconds_in_every_theme() {
+fn the_hero_offer_shows_the_games_two_lines_and_its_seconds() {
     let glyphs = |s: &OwnedUiSurface| s.batch.draws.iter().filter(|d| d.texture == 1).map(|d| d.count / 6).sum::<usize>();
-    for look in ["eternal", "bf1", "bf2"] {
+    {
         let mut catalog = Catalog::default();
         catalog.layout = Layout::read(
             br#"{"file":"1playerhud","entries":[{"name":"group","values":["player1.heroSelect"],"children":[
@@ -1438,7 +1566,7 @@ fn the_hero_offer_shows_the_games_two_lines_and_its_seconds_in_every_theme() {
             br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
         ).unwrap();
         catalog.push_language([(super::playing::HERO_OFFER_KEY, "You may weave as %s\r\nPress [W] or [X]")]);
-        let mut screens = Screens::new(catalog, look);
+        let mut screens = Screens::new(catalog);
         let mut surface = OwnedUiSurface::default();
         let mut base = super::screens_tests::view();
         base.body = Some(Body {
@@ -1460,11 +1588,11 @@ fn the_hero_offer_shows_the_games_two_lines_and_its_seconds_in_every_theme() {
         let view = BattleView { hero_offer: Some(HeroOffer { hero: "Linden", seconds: 26.4 }), ..base };
         surface.batch.begin();
         screens.draw(&mut surface, &view, [1024., 768.], 0.);
-        assert_eq!(glyphs(&surface) - without, "You may weave as Linden".len() + "Press [W] or [X]".len() + "27".len(), "{look}");
+        assert_eq!(glyphs(&surface) - without, "You may weave as Linden".len() + "Press [W] or [X]".len() + "27".len());
     }
 }
 
-// Show Player Names: a player's name over the player's soldier, in every theme, with the game's
+// Show Player Names: a player's name over the player's soldier, with the game's
 // fade (whole to 20 m, then 335 - 4 x the whole metres in 255ths, gone from 84 m) and a drop shadow;
 // a name faded out draws nothing.
 #[test]
@@ -1475,8 +1603,8 @@ fn a_players_name_shows_over_the_soldier_and_fades_with_distance() {
     assert_eq!([84., 500.].map(|d| name_alpha(d, 20.)), [0.; 2]);
     assert_eq!(name_alpha(300., 350.), 1.);
     let glyphs = |s: &OwnedUiSurface| s.batch.draws.iter().filter(|d| d.texture == 1).map(|d| d.count / 6).sum::<usize>();
-    for look in ["eternal", "bf1", "bf2"] {
-        let mut screens = Screens::new(Catalog::default(), look);
+    {
+        let mut screens = Screens::new(Catalog::default());
         let mut surface = OwnedUiSurface::default();
         let base = super::screens_tests::view();
         surface.batch.begin();
@@ -1490,7 +1618,7 @@ fn a_players_name_shows_over_the_soldier_and_fades_with_distance() {
         let view = BattleView { names: &tags, ..base };
         surface.batch.begin();
         screens.draw(&mut surface, &view, [1024., 768.], 0.);
-        assert_eq!(glyphs(&surface) - without, 2 * ("Kestrel".len() + "Wren".len()), "{look}: each name and its shadow");
+        assert_eq!(glyphs(&surface) - without, 2 * ("Kestrel".len() + "Wren".len()), "each name and its shadow");
     }
 }
 
@@ -1505,9 +1633,9 @@ fn the_hero_offer_names_the_players_own_keys() {
     assert_eq!(with_keys(text, &keys("K", "PAGE DOWN")), "A seat for %s\nBoard with [K] or wait with [PAGE DOWN].");
     assert_eq!(with_keys(text, &keys("", "")), text);
     assert_eq!(with_keys("Play as %s?", &keys("K", "L")), "Play as %s?");
-    // Drawn: the substituted line's glyphs, in every theme.
+    // Drawn: the substituted line's glyphs, on screen.
     let glyphs = |s: &OwnedUiSurface| s.batch.draws.iter().filter(|d| d.texture == 1).map(|d| d.count / 6).sum::<usize>();
-    for look in ["eternal", "bf1", "bf2"] {
+    {
         let mut catalog = Catalog::default();
         catalog.layout = Layout::read(
             br#"{"file":"1playerhud","entries":[{"name":"group","values":["player1.heroSelect"],"children":[
@@ -1518,7 +1646,7 @@ fn the_hero_offer_names_the_players_own_keys() {
             br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
         ).unwrap();
         catalog.push_language([(super::playing::HERO_OFFER_KEY, "Take %s\nPress [F1] or [F2]")]);
-        let mut screens = Screens::new(catalog, look);
+        let mut screens = Screens::new(catalog);
         let mut surface = OwnedUiSurface::default();
         let base = super::screens_tests::view();
         let view = BattleView { hero_offer: Some(HeroOffer { hero: "Linden", seconds: 12. }), ..base };
@@ -1528,21 +1656,21 @@ fn the_hero_offer_names_the_players_own_keys() {
         screens.hero_keys = keys("PAGE UP", "PAGE DOWN");
         surface.batch.begin();
         screens.draw(&mut surface, &view, [1024., 768.], 0.);
-        assert_eq!(glyphs(&surface) - game_keys, "PAGE UP".len() + "PAGE DOWN".len() - 4, "{look}");
+        assert_eq!(glyphs(&surface) - game_keys, "PAGE UP".len() + "PAGE DOWN".len() - 4);
         // Both lines of the supplied message contribute their full glyph counts.
-        let mut screens = Screens::new(catalog_with(look, text), look);
+        let mut screens = Screens::new(catalog_with(text));
         surface.batch.begin();
         screens.draw(&mut surface, &super::screens_tests::view(), [1024., 768.], 0.);
         let none = glyphs(&surface);
         surface.batch.begin();
         screens.draw(&mut surface, &view, [1024., 768.], 0.);
         let shown = text.replace("%s", "Linden").replace('\n', "").len() + "12".len();
-        assert_eq!(glyphs(&surface) - none, shown, "{look}: the whole offer");
+        assert_eq!(glyphs(&surface) - none, shown, "the whole offer");
     }
 }
 
 // A catalog whose HUD has the hero offer's message and timer, and whose offer text is `text`.
-fn catalog_with(_look: &str, text: &str) -> Catalog {
+fn catalog_with(text: &str) -> Catalog {
     let mut catalog = Catalog::default();
     catalog.layout = Layout::read(
         br#"{"file":"1playerhud","entries":[{"name":"group","values":["player1.heroSelect"],"children":[
@@ -1612,7 +1740,7 @@ fn seated() -> (Screens, OwnedUiSurface, BattleView<'static>) {
     surface.textures.extend([("mesh.empty".into(), 931), ("mesh.self".into(), 932), ("mesh.ai".into(), 933)]);
     let mut view = super::screens_tests::view();
     view.tick = 600;
-    (Screens::new(catalog, "eternal"), surface, view)
+    (Screens::new(catalog), surface, view)
 }
 
 fn seat_view<'a>(seats: &'a [SeatRow<'a>], seat: Seat, seated_at: u32, boarded_at: u32) -> Vehicle<'a> {
@@ -1921,9 +2049,9 @@ fn every_seat_kind_and_on_foot_board_prompt_renders_across_all_three_themes() {
         refire: refire.map(|r| Gauge { value: Sample::steady(r), maximum: 1. }),
     };
 
-    for theme in ["eternal", "bf1", "bf2"] {
+    {
         let (catalog, mut surface) = full_seated_catalog();
-        let mut screens = Screens::new(catalog, theme);
+        let mut screens = Screens::new(catalog);
         screens.takeoff_key = "SPACE".into();
         let mut base = super::screens_tests::view();
         base.tick = 600;
@@ -1945,15 +2073,15 @@ fn every_seat_kind_and_on_foot_board_prompt_renders_across_all_three_themes() {
         surface.batch.begin();
         v.tooltip = Some((super::tips::slot::SWITCH_SEATS, 1.));
         screens.draw(&mut surface, &v, [1024., 768.], 0.);
-        assert_eq!(drawn(&surface, 12), 1, "{theme}: primary vehicle weapon");
-        assert_eq!(drawn(&surface, 13), 1, "{theme}: secondary vehicle weapon");
-        assert_eq!(drawn(&surface, 14), 2, "{theme}: both infinity discs");
-        assert!(drawn(&surface, 22) >= 5, "{theme}: heat segments");
-        assert_eq!(drawn(&surface, 23), 0, "{theme}: no primary refire");
-        assert!(drawn(&surface, 24) >= 2, "{theme}: secondary refire marks");
-        assert_eq!(drawn(&surface, 21), 1, "{theme}: energy bar");
-        assert!(last_tint(&surface, 20)[1] > 0.7 && last_tint(&surface, 20)[0] < 0.1, "{theme}: green healthy hull bar");
-        assert_eq!(drawn(&surface, 25), 9, "{theme}: switch-seats tooltip strip");
+        assert_eq!(drawn(&surface, 12), 1, "primary vehicle weapon");
+        assert_eq!(drawn(&surface, 13), 1, "secondary vehicle weapon");
+        assert_eq!(drawn(&surface, 14), 2, "both infinity discs");
+        assert!(drawn(&surface, 22) >= 5, "heat segments");
+        assert_eq!(drawn(&surface, 23), 0, "no primary refire");
+        assert!(drawn(&surface, 24) >= 2, "secondary refire marks");
+        assert_eq!(drawn(&surface, 21), 1, "energy bar");
+        assert!(last_tint(&surface, 20)[1] > 0.7 && last_tint(&surface, 20)[0] < 0.1, "green healthy hull bar");
+        assert_eq!(drawn(&surface, 25), 9, "switch-seats tooltip strip");
 
         // 2. Low-health hull turns red per player1vehiclehealthcolor ramp; gunner seat shows primary refire & AI pilot.
         let atte_seats = [
@@ -1969,13 +2097,13 @@ fn every_seat_kind_and_on_foot_board_prompt_renders_across_all_three_themes() {
         });
         surface.batch.begin();
         screens.draw(&mut surface, &v, [1024., 768.], 0.);
-        assert!(last_tint(&surface, 20)[0] > 0.7 && last_tint(&surface, 20)[1] < 0.1, "{theme}: red damaged hull bar");
-        assert_eq!(drawn(&surface, 21), 0, "{theme}: no energy bar when hull has none");
-        assert_eq!(drawn(&surface, 12), 1, "{theme}: gunner primary weapon");
-        assert_eq!(drawn(&surface, 13), 0, "{theme}: no secondary weapon");
-        assert!(drawn(&surface, 23) >= 2, "{theme}: gunner primary refire bar");
-        assert_eq!(drawn(&surface, 18), 1, "{theme}: AI seat icon");
-        assert_eq!(drawn(&surface, 17), 2, "{theme}: player + own seat icons");
+        assert!(last_tint(&surface, 20)[0] > 0.7 && last_tint(&surface, 20)[1] < 0.1, "red damaged hull bar");
+        assert_eq!(drawn(&surface, 21), 0, "no energy bar when hull has none");
+        assert_eq!(drawn(&surface, 12), 1, "gunner primary weapon");
+        assert_eq!(drawn(&surface, 13), 0, "no secondary weapon");
+        assert!(drawn(&surface, 23) >= 2, "gunner primary refire bar");
+        assert_eq!(drawn(&surface, 18), 1, "AI seat icon");
+        assert_eq!(drawn(&surface, 17), 2, "player + own seat icons");
 
         // 3. Weaponless mount (tauntaun): hull + energy + seating chart, 0 weapon boxes, no switch hint.
         let mount = [SeatRow { position: PILOT_POSITION, occupant: Occupant::Own, name: Caption::Literal("ref") }];
@@ -1988,8 +2116,8 @@ fn every_seat_kind_and_on_foot_board_prompt_renders_across_all_three_themes() {
         surface.batch.begin();
         v.tooltip = None;
         screens.draw(&mut surface, &v, [1024., 768.], 0.);
-        assert_eq!(drawn(&surface, 10), 0, "{theme}: mount draws no weapon backdrop");
-        assert_eq!(drawn(&surface, 25), 0, "{theme}: single-seat mount shows no switch hint");
+        assert_eq!(drawn(&surface, 10), 0, "mount draws no weapon backdrop");
+        assert_eq!(drawn(&surface, 25), 0, "single-seat mount shows no switch hint");
 
         // 4. Ground-map flyer (snowspeeder): takeoff prompt wins tooltip strip without overlapping switch-seats hint.
         v.vehicle = Some(Vehicle {
@@ -2003,7 +2131,7 @@ fn every_seat_kind_and_on_foot_board_prompt_renders_across_all_three_themes() {
         surface.batch.begin();
         v.tooltip = Some((super::tips::slot::TAKE_OFF, 1.));
         screens.draw(&mut surface, &v, [1024., 768.], 0.);
-        assert_eq!(drawn(&surface, 25), 9, "{theme}: single tooltip strip, no overlap");
+        assert_eq!(drawn(&surface, 25), 9, "single tooltip strip, no overlap");
 
         // 5. On-foot player near a vehicle sees Enter/Exit vehicle prompt in tooltip strip.
         let mut foot = base;
@@ -2022,14 +2150,14 @@ fn every_seat_kind_and_on_foot_board_prompt_renders_across_all_three_themes() {
         foot.tooltip = Some((super::tips::slot::ENTER_VEHICLE, 1.));
         surface.batch.begin();
         screens.draw(&mut surface, &foot, [1024., 768.], 0.);
-        assert_eq!(drawn(&surface, 25), 9, "{theme}: on-foot board prompt border");
+        assert_eq!(drawn(&surface, 25), 9, "on-foot board prompt border");
     }
 }
 
 #[test]
 fn seated_hud_pins_edges_on_wide_screens_like_the_soldier_hud() {
     let (catalog, mut surface) = full_seated_catalog();
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let seats = [
         SeatRow { position: PILOT_POSITION, occupant: Occupant::Own, name: Caption::Literal("ref") },
         SeatRow { position: GUNNER_POSITION, occupant: Occupant::Empty, name: Caption::Literal("") },
@@ -2078,10 +2206,10 @@ fn seated_hud_pins_edges_on_wide_screens_like_the_soldier_hud() {
 }
 
 #[test]
-fn the_scripts_markers_draw_on_the_small_map_in_their_colour_in_every_theme() {
-    for look in ["eternal", "bf1", "bf2"] {
+fn the_scripts_markers_draw_on_the_small_map_in_their_colour() {
+    {
         let (catalog, mut surface) = flag_hud();
-        let mut screens = Screens::new(catalog, look);
+        let mut screens = Screens::new(catalog);
         let mut base = super::screens_tests::view();
         base.body = Some(Body {
             subject: Subject::default(),
@@ -2098,10 +2226,10 @@ fn the_scripts_markers_draw_on_the_small_map_in_their_colour_in_every_theme() {
         let view = BattleView { markers: &markers, ..base };
         surface.batch.begin();
         screens.draw(&mut surface, &view, [1024., 768.], 0.);
-        assert!(surface.batch.draws.iter().any(|d| d.texture == 908 && d.count > 0), "{look}: the marker's picture");
+        assert!(surface.batch.draws.iter().any(|d| d.texture == 908 && d.count > 0), "the marker's picture");
         surface.batch.begin();
         screens.draw(&mut surface, &base, [1024., 768.], 0.);
-        assert!(!surface.batch.draws.iter().any(|d| d.texture == 908 && d.count > 0), "{look}: no marker, no picture");
+        assert!(!surface.batch.draws.iter().any(|d| d.texture == 908 && d.count > 0), "no marker, no picture");
     }
 }
 
@@ -2109,7 +2237,7 @@ fn the_scripts_markers_draw_on_the_small_map_in_their_colour_in_every_theme() {
 fn the_capture_icon_drains_the_owner_and_flashes_a_contesting_team_at_the_right_edge() {
     let mut surface = OwnedUiSurface::default();
     surface.textures.insert("hud_flag_timer".into(), 900);
-    let mut screens = Screens::new(Catalog::default(), "eternal");
+    let mut screens = Screens::new(Catalog::default());
     let mut v = super::screens_tests::view();
     v.body = Some(Body {
         subject: Subject::default(),
@@ -2191,7 +2319,7 @@ fn a_word_breaking_text_wraps_inside_its_box_and_centres_the_block() {
     let take_off = super::tips::DEFS[super::tips::slot::TAKE_OFF].text;
     let steer = super::tips::DEFS[super::tips::slot::STEER].text;
     catalog.push_language([(take_off, "aa"), (steer, "aaaa bbbb cccc dddd")]);
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let rows = |screens: &mut Screens, slot: usize| {
         let mut surface = OwnedUiSurface::default();
         for glyph in surface.fonts[0].glyphs.values_mut() {
@@ -2235,7 +2363,7 @@ fn the_longest_hint_is_drawn_whole() {
     let long = "Wave the lantern twice: hold [K] and tap [L], or press [M] three times, then [N] to steady it again now.";
     let steer = super::tips::DEFS[super::tips::slot::STEER].text;
     catalog.push_language([(steer, long)]);
-    let mut screens = Screens::new(catalog, "eternal");
+    let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     for glyph in surface.fonts[0].glyphs.values_mut() {
         glyph.page = 981;

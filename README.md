@@ -123,6 +123,17 @@ Output APK: `android-packer/app/build/outputs/apk/release/app-release.apk`.
 
 ---
 
+## Updating from upstream
+
+The Rust simulation and its schema generator track the original Battlefront Eternal repository. The Android host and packers are integrated in this branch, so updates bring in the simulation and the matching client, content and schema changes together.
+
+```sh
+git fetch --no-tags upstream main
+git merge upstream/main
+```
+
+Run the simulation regression test and check the Android ARM64 build after resolving any conflicts. When `tools/content-version.json` changes, check existing packs against the new build and regenerate content with the matching packer where required.
+
 ## Upstream Docs & Multiplayer
 
 Most gameplay behavior, dedicated server setup, and modding support match upstream Battlefront Eternal:

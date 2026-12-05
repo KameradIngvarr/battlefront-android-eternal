@@ -379,6 +379,62 @@ impl WorldAnimations {
     }
 }
 
+/// The animated props of a 2005 battle on the ground, drawn where the
+/// battle's group clocks put them, by the simulation's own runtime: the
+/// battle's groups (the map's and its layers'), the placed props they move,
+/// and each prop's drawn parts. The clocks come from the server (the groups
+/// the mission played, paused or rewound, in the order they apply); a server
+/// that sends none runs only the groups on from the start, as before.
+pub struct GroundAnimView {
+    anims: bfe_sim::space::world_anim::SpaceWorldAnims,
+    /// Per drawn part: its animated object, its record and the record's
+    /// placed world matrix.
+    parts: Vec<(usize, usize, [f64; 16])>,
+    defaults: Vec<(u16, u8, u32)>,
+}
+
+impl GroundAnimView {
+    /// The view of a 2005 ground battle whose props `record_instances` names
+    /// (each record's prop instance); None when nothing drawn is animated.
+    pub fn new(
+        battle: &bfe_content::battle::Battle,
+        record_instances: &[Option<usize>],
+        records: &[[f64; I::REC_STRIDE]],
+    ) -> Option<Self> {
+        battle.swbf2.as_ref()?;
+        let (anims, _) = bfe_sim::space::build_space_world_anims(battle, &[], &[]);
+        let mut parts = Vec::new();
+        for (object, animated) in anims.objects.iter().enumerate() {
+            for (record, instance) in record_instances.iter().enumerate() {
+                if *instance == Some(animated.prop_instance) {
+                    let mut base = [0.0; 16];
+                    base.copy_from_slice(&records[record][I::REC_WORLD..I::REC_WORLD + 16]);
+                    parts.push((object, record, base));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let mut defaults = Vec::new();
+        anims.default_clocks(&mut defaults);
+        Some(Self { anims, parts, defaults })
+    }
+
+    /// Places the parts as `clocks` put the props at `tick` (fractional
+    /// between ticks), or by the groups on from the start without clocks.
+    /// Allocates nothing.
+    pub fn apply(&mut self, clocks: Option<&[(u16, u8, u32)]>, tick: f64, records: &mut [[f64; I::REC_STRIDE]]) {
+        self.anims.pose_from_clocks(clocks.unwrap_or(&self.defaults), tick);
+        for &(object, record, ref base) in &self.parts {
+            let object = &self.anims.objects[object];
+            let delta = mul_mat4(&object.live_matrix, &object.base_inverse);
+            let world = mul_mat4(&delta, base);
+            records[record][I::REC_WORLD..I::REC_WORLD + 16].copy_from_slice(&world);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +446,45 @@ mod tests {
         m.set_position(pos[0], pos[1], pos[2]);
         r[I::REC_WORLD..I::REC_WORLD + 16].copy_from_slice(&m.elements);
         r
+    }
+
+    #[test]
+    fn utapau_fast_fan_turns_about_its_own_axis_once_every_one_and_a_half_seconds() {
+        // Utapau's own data: group fast_fans (on at the start) binds clip
+        // fan_fast (1.5 s, looping, 0 to -2 pi about Z) to fan01, placed
+        // turned about the vertical, and to fan05, which the world lacks.
+        let wa = json!({
+            "clips": {"fan_fast": {"duration": 1.5, "loop": true, "localTranslation": false, "positions": [],
+                "rotations": [
+                    {"time": 0.0, "value": [0.0, 0.0, 0.0], "type": 1, "tangents": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                    {"time": 1.5, "value": [0.0, 0.0, -std::f64::consts::TAU], "type": 1, "tangents": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+                ]}},
+            "groups": {"fast_fans": {"defaultOn": true, "stopWhenControlled": false, "disableHierarchies": false,
+                "bindings": [{"clip": "fan_fast", "object": "fan01"}, {"clip": "fan_fast", "object": "fan05"}]}},
+            "hierarchies": []
+        });
+        let (c, s) = (-0.9066, 0.422);
+        let mut base = [0.0; I::REC_STRIDE];
+        base[I::REC_WORLD..I::REC_WORLD + 16].copy_from_slice(&[
+            c, 0., -s, 0., 0., 1., 0., 0., s, 0., c, 0., -121.132, 50.038, 128.093, 1.,
+        ]);
+        let names = vec![Some("fan01".into())];
+        let mut recs = vec![base];
+        let anim = WorldAnimations::new(&wa, &names, &recs);
+        assert!(!anim.is_empty());
+        let near = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+        // A quarter turn in (0.375 s, tick 22.5): its own X axis now points
+        // down, its own Z axis (the fan's hub) is unchanged, it stays put.
+        for time in [0.375, 0.375 + 1.5 * 3.] {
+            anim.apply(time, &mut recs);
+            let m = &recs[0][I::REC_WORLD..I::REC_WORLD + 16];
+            assert!(near(&m[0..3], &[0., -1., 0.]), "{m:?}");
+            assert!(near(&m[8..11], &[s, 0., c]), "{m:?}");
+            assert!(near(&m[12..15], &[-121.132, 50.038, 128.093]), "{m:?}");
+        }
+        // A whole turn later it is where it was placed.
+        anim.apply(1.5, &mut recs);
+        assert!(near(&recs[0][I::REC_WORLD..I::REC_WORLD + 16], &base[I::REC_WORLD..I::REC_WORLD + 16]));
     }
 
     #[test]

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import prepare  # noqa: E402
@@ -109,6 +110,14 @@ def write(path, data=b"x"):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return path
+
+
+def recorder_env(script):
+    """The environment in which the tools run `script`, a Python script standing in for the mission
+    recorder: this Python with the script as the one argument before the recorder's command, as the
+    game's own program is run with the argument that makes it the recorder (BFE_SCRIPT_TOOL_ARG).
+    A script run as a program by its first line is POSIX's alone: Windows does not start one."""
+    return {"BFE_SCRIPT_TOOL": sys.executable, "BFE_SCRIPT_TOOL_ARG": str(script)}
 
 
 class Install:
@@ -344,6 +353,32 @@ class PreparedStateTests(unittest.TestCase):
             path.write_text(json.dumps({"version": prepare.STATE_VERSION, "game": str(prepare.GAME), "done": ["catalog", "common"],
                                         "mapImportVersion": prepare.MAP_IMPORT_VERSION, "muzzleVersion": prepare.SIDE_EXPORT_VERSION, "commonVersion": prepare.COMMON_VERSION}))
             self.assertEqual(prepare.State(path, installed=[]).data["done"], ["catalog", "common"])
+
+    def test_the_same_copy_by_another_spelling_keeps_its_progress(self):
+        """A 2004 preparation resumed through another spelling of the same copy (a link or junction on the way, a
+        short 8.3 name, another letter case on Windows) went back to the start."""
+        with tempfile.TemporaryDirectory() as root:
+            game = Path(root) / "Star Wars Battlefront" / "GameData" / "Data" / "_LVL_PC"
+            game.mkdir(parents=True)
+            alias = Path(root) / "another spelling"
+            try:
+                alias.symlink_to(game, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"Cannot create links here: {error}")
+            path = Path(root) / ".prepare.json"
+            record = {"version": prepare.STATE_VERSION, "game": str(alias), "done": ["catalog", "common"],
+                      "mapImportVersion": prepare.MAP_IMPORT_VERSION, "muzzleVersion": prepare.SIDE_EXPORT_VERSION,
+                      "commonVersion": prepare.COMMON_VERSION}
+            path.write_text(json.dumps(record), encoding="utf-8")
+            with mock.patch.object(prepare, "GAME", game):
+                state = prepare.State(path, installed=[])
+                self.assertEqual(state.data["done"], ["catalog", "common"])
+                self.assertEqual(state.data["game"], str(game))
+                # Another copy that is there (a folder that is gone is a copy that moved here).
+                other = Path(root) / "another copy"
+                other.mkdir()
+                path.write_text(json.dumps(dict(record, game=str(other))), encoding="utf-8")
+                self.assertEqual(prepare.State(path, installed=[]).data["done"], [])
 
 
 if __name__ == "__main__":

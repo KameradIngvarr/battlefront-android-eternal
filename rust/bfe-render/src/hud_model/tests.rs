@@ -391,3 +391,75 @@ fn expanded_map_keeps_classic_size_on_4_3_and_fits_widescreen() {
         );
     }
 }
+#[test]
+fn the_end_of_battle_is_the_pictures_half_at_the_middle_and_words_without_it() {
+    let mut h = model();
+    for (relation, uv, colour) in [(1., [0., 0., 1., 0.5], END_VICTORY), (2., [0., 0.5, 1., 1.], END_DEFEAT)] {
+        h.event(C::BANNER, 0., 0., 0., 0.);
+        h.event(C::BANNER, 1., relation, 40., 0.);
+        h.build(1);
+        assert_eq!(h.batch.count, 1);
+        assert_eq!(&h.batch.uv[..8], &[uv[0], uv[1], uv[0], uv[3], uv[2], uv[1], uv[2], uv[3]].map(|v: f64| v as f32));
+        assert_eq!(&h.batch.tint[..4], &colour.map(|v| v as f32));
+        // 256 by 64 about the middle of the plane.
+        let xs: Vec<f32> = h.batch.position.chunks(3).take(4).map(|p| p[0]).collect();
+        let ys: Vec<f32> = h.batch.position.chunks(3).take(4).map(|p| p[1]).collect();
+        assert_eq!((xs[0], xs[2]), (-128., 128.));
+        assert_eq!((ys[0], ys[1]), (32., -32.));
+    }
+    // No picture in the content: the words, as before (one glyph here).
+    h.fonts[3].height = 14.;
+    h.fonts[3].glyphs.insert(b'V' as u16, Glyph { page: 1, advance: 8., bounds: [0., 0., 8., 14.], uv: [0., 0., 1., 1.] });
+    let id = h.add_text("V", false);
+    h.event(C::BANNER, f64::from(id), 1., 0., 0.);
+    h.build(1);
+    assert!(h.batch.count >= 1);
+    assert_ne!(&h.batch.uv[..8], &[0., 0., 0., 0.5, 1., 0., 1., 0.5]);
+}
+#[test]
+fn spawn_protection_countdown_sits_left_of_health_bar_in_yellow_leaving_health_bar_unchanged() {
+    let setup = |left: f64| {
+        let mut h = model();
+        h.input[H::ARSENAL] = 1.;
+        h.input[H::HEALTH] = 1.;
+        h.input[H::SPAWN_PROTECTION] = left;
+        h.event(C::WAKE, 0., 0., 0., 0.);
+        h.input[H::DT] = 0.1;
+        h.update();
+        for d in b'0'..=b'9' {
+            h.fonts[2].glyphs.insert(
+                d as u16,
+                Glyph { page: 1, advance: 10., bounds: [0., 0., 10., 18.], uv: [0., 0., 1., 1.] },
+            );
+        }
+        h.build(0);
+        h
+    };
+    let bare = setup(0.);
+    let protected = setup(10.);
+    // Health bar quads are bit-for-bit identical whether spawn protection is active or not.
+    let base_quads = bare.batch.count;
+    assert!(base_quads > 0);
+    assert_eq!(protected.batch.count, base_quads + 2, "two digits for 10");
+    assert_eq!(&bare.batch.position[..base_quads * 12], &protected.batch.position[..base_quads * 12]);
+    assert_eq!(&bare.batch.tint[..base_quads * 16], &protected.batch.tint[..base_quads * 16]);
+    assert_eq!(&bare.batch.uv[..base_quads * 8], &protected.batch.uv[..base_quads * 8]);
+
+    // Countdown glyphs sit in the top-right quadrant just left of the health bar and are yellow.
+    let health_min_x = bare.batch.position[..base_quads * 12]
+        .chunks(3)
+        .map(|p| p[0])
+        .fold(f32::INFINITY, f32::min);
+    let digit_positions = &protected.batch.position[base_quads * 12..protected.batch.count * 12];
+    let digit_max_x = digit_positions.chunks(3).map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+    let digit_min_x = digit_positions.chunks(3).map(|p| p[0]).fold(f32::INFINITY, f32::min);
+    let digit_min_y = digit_positions.chunks(3).map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    assert!(digit_min_x > 0., "countdown sits in the right half of the HUD: {digit_min_x}");
+    assert!(digit_max_x < health_min_x, "countdown sits left of the health bar: {digit_max_x} vs {health_min_x}");
+    assert!(digit_min_y > 0., "countdown sits in the top half of the HUD: {digit_min_y}");
+    let tint = &protected.batch.tint[base_quads * 16..base_quads * 16 + 4];
+    let expected = alpha(YELLOW, 204. / 255.).map(|v| v as f32);
+    for (got, want) in tint.iter().zip(expected.iter()) {
+        assert!((got - want).abs() < 1e-6, "countdown tint {tint:?} vs {expected:?}");
+    }
+}

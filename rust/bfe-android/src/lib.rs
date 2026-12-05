@@ -1045,7 +1045,7 @@ impl RenderRuntime {
             EngineState::Battle(battle) => {
                 let bx = x_px as f64 * battle.size[0].max(1) as f64 / self.width.max(1) as f64;
                 let by = y_px as f64 * battle.size[1].max(1) as f64 / self.height.max(1) as f64;
-                battle.handle_cursor_move(bx, by);
+                battle.handle_cursor_move(bx, by, true);
                 if action == 0 {
                     battle.handle_mouse_button(0, true, &mut self.settings);
                 } else if action == 1 || action == 3 {

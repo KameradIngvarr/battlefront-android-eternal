@@ -1,14 +1,13 @@
 //! Map admission selects one presentation for the lifetime of the battle.
+mod end;
+pub use end::EndShow;
 mod playing;
 mod screens;
 mod space;
 pub use screens::Screens;
-mod menu;
 mod paint;
-pub use menu::{Action, Hit, Menu, Response};
-pub use paint::Style;
-pub use playing::POST_CONTACT;
-pub use space::{ENTER_TURRET, ENTER_VEHICLE, SWITCH_SEATS};
+pub use playing::{ReticleStyle, POST_CONTACT};
+pub use space::{CHANGE_UNIT, ENTER_TURRET, ENTER_VEHICLE, SWITCH_SEATS};
 pub mod tips;
 pub use tips::{Hints, Tips};
 mod state;

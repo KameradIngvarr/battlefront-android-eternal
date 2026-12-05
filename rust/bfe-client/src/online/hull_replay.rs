@@ -84,14 +84,14 @@ impl Fleet {
     pub fn new(content: &BattleContent, collision: &mut CollisionOwner, world: u32) -> Result<Self, String> {
         let defs = content.defs()?;
         let mut classes = vec![None; defs.registry.classes.len() + 1];let mut geometries=Vec::new();
-        let mut hulls = Vec::new();let water=super::water::new(content);
+        let mut hulls = Vec::new();let water=super::water::simulated(content);
         let height=content.content.battle.world.get("mission").and_then(|m|m.get("maxFlyHeight")).and_then(bfe_content::Value::as_f64).unwrap_or(200.);
         let mut flight=bfe_content::Object::new();flight.set(std::rc::Rc::from("ceiling"),bfe_content::Value::Number(height));
         let mut lo=[f64::INFINITY;3];let mut hi=[f64::NEG_INFINITY;3];for tree in std::iter::once(&content.buildings_bvh).chain(content.terrain_bvh.iter()){for root in &tree.roots{if root.len()<6{continue;}for i in 0..3{lo[i]=lo[i].min(f32::from_bits(root[i])as f64);hi[i]=hi[i].max(f32::from_bits(root[i+3])as f64);}}}
         if lo[0].is_finite(){let mut bounds=bfe_content::Object::new();bounds.set(std::rc::Rc::from("min"),bfe_content::Value::Array(std::rc::Rc::new(vec![lo[0],-300.,lo[2]].into_iter().map(bfe_content::Value::Number).collect())));bounds.set(std::rc::Rc::from("max"),bfe_content::Value::Array(std::rc::Rc::new(vec![hi[0],height,hi[2]].into_iter().map(bfe_content::Value::Number).collect())));flight.set(std::rc::Rc::from("bounds"),bfe_content::Value::Object(std::rc::Rc::new(bounds)));}
         if let Some(authored)=content.content.battle.world.get("flight").and_then(bfe_content::Value::as_object){for(key,value)in authored.entries(){flight.set(std::rc::Rc::from(key),value.clone());}}
         let mut environment=Environment::from_content(&bfe_content::Value::Object(std::rc::Rc::new(flight)),height);environment.assists=true;
-        let mut map=content.content.battle.world.as_object().ok_or("missing battle map")?.clone();if let(Some(water),Some(authored))=(&water,map.get("water").and_then(bfe_content::Value::as_object)){let mut authored=authored.clone();authored.set(std::rc::Rc::from("cells"),bfe_content::Value::Array(std::rc::Rc::new(water.cells.iter().map(|n|bfe_content::Value::Number(f64::from_bits(*n))).collect())));map.set(std::rc::Rc::from("water"),bfe_content::Value::Object(std::rc::Rc::new(authored)));}let map=bfe_content::Value::Object(std::rc::Rc::new(map));
+        let map_rules = build_map_rules(&content.content.battle.world, content.content.collision.kill_y)?;
 
         // ClientHull.configure resolves shapes and class constants while
         // loading. Each class owns one private solver; live wire identities
@@ -114,7 +114,6 @@ impl Fleet {
             let kernel = collision.body_new(tree, 1) as u32;
             let (lo, hi) = bfe_sim::vehicles::build::local_bounds(&t.shape.positions, &t.shape.indices);
             let bounds = [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]];
-            geometries.push((id as usize,tree,bounds));
             let matrix = Matrix4::default().elements;
             let io = collision.io_mut();
             io[20..26].copy_from_slice(&bounds);
@@ -131,6 +130,7 @@ impl Fleet {
                 template: t,
                 slot: index,
                 slot_matrix: &matrix,
+                swbf2: content.content.battle.family == bfe_family::GameFamily::Swbf2,
             };
             let (mut hull, _) = build(&source, index, Ref::new(index as u32, 0), index as u32);
             let mut strings = Strings::default();
@@ -157,8 +157,11 @@ impl Fleet {
                 },
             );
             queries.prepare(&collision.state);
-            let rules = MapRules::from_json(&map, content.content.collision.kill_y);
+            let rules = map_rules.clone();
             let speed=hull.speed;let flying=hull.flying;
+            // A ground hull's body leans with the ground (its record's tilt and roll); a flyer's
+            // quaternion is its whole frame.
+            geometries.push(super::collision::Geometry{class:id as usize,tree,bounds,leans:!flying});
             let owner=Session::new(hull,row,strings,queries,rules,environment.clone(),Tunings::default());
             let mut prediction = ClientPrediction::default();
             prediction.install_hull(owner);
@@ -413,10 +416,47 @@ impl Fleet {
     }
 }
 
+fn build_map_rules(world: &bfe_content::Value, kill_y: f64) -> Result<MapRules, String> {
+    let text = bfe_sim::world::admit::rows::fleet::map_rules(world)
+        .map_err(|e| format!("hull replay map rules: {e:?}"))?;
+    let parsed = bfe_content::json::parse(&text)
+        .map_err(|e| format!("hull replay map rules json: {e:?}"))?;
+    Ok(MapRules::from_json(&parsed, kill_y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bfe_presentation::network_layout::{net_kind as k, net_record as r};
+
+    #[test]
+    fn map_rules_match_server_for_2005_and_2004_worlds() {
+        let world_2005 = bfe_content::json::parse(r#"{
+            "family":"swbf2",
+            "regions":[
+                {"name":"damageregion damagerate=1000 personscale=200","type":"box","size":[10,5,10],"center":[0,0,0]},
+                {"name":"fall","type":"box","size":[10,5,10],"center":[50,0,0]}
+            ],
+            "deathRegions":[{"name":"deathregion1","type":"box","size":[10,5,10],"center":[100,0,0]}],
+            "mission":{"deathRegions":["fall"]}
+        }"#).unwrap();
+        let rules_2005 = build_map_rules(&world_2005, -110.0).unwrap();
+        assert_eq!(rules_2005.damage.len(), 1);
+        assert_eq!(rules_2005.named.len(), 1);
+        assert!(rules_2005.regions.is_empty(), "2005 worlds use script regions, not 2004 deathRegions");
+        assert!(rules_2005.in_script_death_region(&three::Vector3::new(50.0, 0.0, 0.0)));
+
+        let world_2004 = bfe_content::json::parse(r#"{
+            "water":{"cell":10,"offset":[20,20],"grid":4,"cells":[[0,0],[1,1]]},
+            "deathRegions":[{"name":"deathregion1","type":"box","size":[10,5,10],"center":[100,0,0]}]
+        }"#).unwrap();
+        let rules_2004 = build_map_rules(&world_2004, -110.0).unwrap();
+        assert_eq!(rules_2004.regions.len(), 1);
+        assert!(rules_2004.damage.is_empty());
+        assert!(rules_2004.water.as_ref().unwrap().over(-20.0, -20.0));
+        assert!(rules_2004.water.as_ref().unwrap().over(-5.0, -5.0));
+        assert!(!rules_2004.water.as_ref().unwrap().over(-5.0, -15.0));
+    }
 
     #[test]
     fn piloting_a_class_without_a_prediction_hull_shows_the_server_hull() {

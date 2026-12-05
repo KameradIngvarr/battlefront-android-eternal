@@ -312,6 +312,17 @@ wants more channels opens the device again at that width; a width the device
 will not open is struck off, and the layout plays as the widest one it does
 (else stereo).
 
+The mixer runs at 48 kHz. A device that will not take 48 kHz, or not the
+width asked for, is opened in its own format instead: Windows shared mode
+offers only what its Sound settings set (for example 24 bit at 96 kHz, in
+the speaker setup's channel count), so the client takes that rate and
+width, in any of 32-bit float, 64-bit float, 32, 16 or 8-bit integers, and
+resamples and maps the channels itself (stereo onto the front pair, the
+front pair's average on a mono device; `rust/bfe-client/src/audio/negotiate.rs`).
+The log names the format opened (`audio device: ...`). Only when the device
+offers nothing the client can write is there no sound; the log and the main
+menu then say so, with the device's format.
+
 Getting the channels to the device:
 
 - **Windows.** Set the output device's speaker setup (Sound control panel →
@@ -322,7 +333,7 @@ Getting the channels to the device:
   both. With Dolby Atmos for home theater on, Windows encodes its whole mix
   for the receiver, and the game's channels are a bed in it, not objects.
   (From the documentation; not tried on hardware.)
-- **macOS** (experimental, not supported yet). Audio MIDI Setup → the
+- **macOS** (Apple silicon). Audio MIDI Setup → the
   device → Configure Speakers.
 - **Linux.** The default device's channel count is usually the PulseAudio
   (or pipewire-pulse) default sample spec's, which is stereo even on a

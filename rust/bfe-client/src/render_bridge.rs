@@ -624,7 +624,7 @@ pub fn motion_history_commit_frame(&mut self)  { self.r.cameras.history.commit()
 pub fn motion_record_stride(&mut self) -> u32 { bfe_render::motion::REC_STRIDE as u32 }
 pub fn motion_records_at(&mut self) -> u32 { bfe_render::motion::IN_RECORDS as u32 }
 pub fn motion_extra(&mut self, program: u32, geometry: u32, max: u32, layout: &[u32]) -> u32 { self.r.motion.add_extra(&mut self.r.core, program, geometry, max, layout) }
-pub fn post_target(&mut self, texture: u32) -> u32 { self.r.post.add_target(&mut self.r.core, texture) }
+pub fn post_target(&mut self, texture: u32) -> Result<u32, String> { self.r.post.add_target(&mut self.r.core, texture) }
 pub fn post_chain_begin_frame(&mut self)  { self.r.post_chain.begin(); }
 pub fn post_chain_plan_frame(&mut self) -> u32 { self.r.post_chain.plan(&mut self.r.post.input) as u32 }
 pub fn scene_canopy_reserve(&mut self, count: u32, generation: u32)  { self.r.scene.canopies.reserve(count as usize,generation); }
@@ -1800,6 +1800,27 @@ impl BfeRenderer {
     /// How many static worlds `static_world_settings` revisits; a loading step
     /// goes through them one at a time (`static_world_setting`).
     pub fn static_world_count(&self) -> usize { self.static_recipes.len() }
+    /// Sets a near static world's (opaque or transparent) float material value
+    /// each frame in place of the last (a 2005 energy material's pulse in
+    /// `brightness`); `index` is its place in the static worlds
+    /// (`static_world_count` before it was added). False for any other world.
+    pub fn static_world_value(&mut self, index: usize, name: &str, values: &[f32]) -> bool {
+        match self.static_worlds.get(index) {
+            Some(slot) if !slot.far && !slot.transparent => self.r.world.world_uniform_set(&self.r.core, slot.item, name, values),
+            Some(slot) if !slot.far && slot.transparent => self.r.transparent.bucket_uniform_set(&self.r.core, slot.item, name, values),
+            _ => false,
+        }
+    }
+
+    /// Reads the current float material value stored on near static world
+    /// `index` for uniform `name`, if present.
+    pub fn static_world_value_get(&self, index: usize, name: &str) -> Option<[f32; 4]> {
+        match self.static_worlds.get(index) {
+            Some(slot) if !slot.far && !slot.transparent => self.r.world.world_uniform_get(&self.r.core, slot.item, name),
+            Some(slot) if !slot.far && slot.transparent => self.r.transparent.bucket_uniform_get(&self.r.core, slot.item, name),
+            _ => None,
+        }
+    }
     /// At most how many programs `static_world_setting` builds when lamp
     /// lighting changes: only a near, dynamic, lit world's material reads the
     /// lamps (`Material::new`), so only those can change program.

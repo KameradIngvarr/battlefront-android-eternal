@@ -41,7 +41,7 @@ pub use scoreboard::{
     DetailsSubject, Flight, FlightPoint, LogoPlacement, MatchStateFlags, NetworkEntitySummary,
     NetworkPlayerRow, PersonalStatRow, PlayerListRow, RowCursor, ScoreButtonBox, ScoreRect,
     ScoreRow, ScoreboardAction, ScoreboardController, ScoreboardEvent, ScoreboardHitTarget,
-    ScoreboardInput, ScoreboardModel, ScoreboardPort, SlotRecord, SortMode, StatsPage,
+    ScoreboardInput, ScoreboardPad, ScoreboardModel, ScoreboardPort, SlotRecord, SortMode, StatsPage,
     StatsPageLayout, StatsPageRow, StatsPageRowsConfig, TabHold, TeamHeader, TeamSideLayout,
     TeamStatsLayout, TimedEntry, WorldScoreboardPort, ABOVE_PLAYER, AWARDS, AWARDS_ROWS, COLUMN,
     DETAILS_ROWS, DISPLAY_PAD, DOUBLE_CLICK, HEADER, HOLD, ICON, IDLE_QUIT, IDLE_STEP, PERSONAL,
@@ -518,6 +518,7 @@ mod tests {
             ping: Some(24),
             link_kind: "direct4".to_string(),
             record: CharacterRecord::default(),
+            tally: Default::default(),
         };
         c0.record.slots[0].headshots = 5;
         c0.record.slots[0].vehicles_destroyed = 2;
@@ -547,6 +548,7 @@ mod tests {
             ping: None,
             link_kind: String::new(),
             record: CharacterRecord::default(),
+            tally: Default::default(),
         };
         c1.record.slots[1].deaths = 9;
         c1.record.slots[1].victims.insert(0, 3);
@@ -565,6 +567,7 @@ mod tests {
             ping: Some(42),
             link_kind: "relay6".to_string(),
             record: CharacterRecord::default(),
+            tally: Default::default(),
         };
 
         port.characters = vec![c0, c1, c2];
@@ -687,6 +690,111 @@ mod tests {
         assert_eq!(ctrl.model.page, BoardPage::Details);
     }
 
+    // The end table's DONE: Return (nothing pointed at, or the pointer on nothing), a click
+    // on it, the pad's back button and the 30 s idle clock; Return on a pointed control
+    // presses that control, and the pad's confirm and third button open AWARDS and DETAILS.
+    #[test]
+    fn test_scoreboard_end_table_done_by_key_pointer_and_pad() {
+        let surface = OwnedUiSurface::new(1024, 768);
+        let finished = || {
+            let mut port = sample_scoreboard_port();
+            port.can_restart = true;
+            port.state = MatchStateFlags { over: true, game_over: true, finished: true };
+            port
+        };
+        let open = |port: &mut WorldScoreboardPort| {
+            let mut ctrl = ScoreboardController::new(768.0);
+            ctrl.update(0.016, port, &surface, false, false);
+            assert_eq!(ctrl.model.state, BoardState::End);
+            ctrl
+        };
+        let enter = |ctrl: &mut ScoreboardController, port: &mut WorldScoreboardPort| {
+            let (model, view) = (&ctrl.model, &ctrl.view);
+            ctrl.input.key("Enter", true, false, true, true, |x, y| view.hit(x, y, model, port, &surface));
+            ctrl.input.key("Enter", false, false, true, true, |_, _| None);
+            ctrl.update(0.016, port, &surface, false, false);
+        };
+
+        // Return as the board opens: DONE, wherever the resting pointer is.
+        let mut port = finished();
+        let mut ctrl = open(&mut port);
+        enter(&mut ctrl, &mut port);
+        assert_eq!(port.restarted_count, 1);
+
+        // A held key's repeat presses nothing.
+        let mut port = finished();
+        let mut ctrl = open(&mut port);
+        ctrl.input.key("Enter", true, true, true, true, |_, _| None);
+        ctrl.update(0.016, &mut port, &surface, false, false);
+        assert_eq!(port.restarted_count, 0);
+
+        // The pointer moved onto DETAILS: Return presses it. On that page Return does not
+        // leave, and the pad's back returns to the table, then leaves.
+        let mut port = finished();
+        let mut ctrl = open(&mut port);
+        let details = (0..768)
+            .step_by(4)
+            .flat_map(|y| (0..1024).step_by(4).map(move |x| [f64::from(x), f64::from(y)]))
+            .find(|p| ctrl.view.hit(p[0], p[1], &ctrl.model, &port, &surface) == Some(ScoreboardHitTarget::Details))
+            .expect("the end table has DETAILS");
+        ctrl.input.move_cursor(details[0], details[1]);
+        enter(&mut ctrl, &mut port);
+        assert_eq!((ctrl.model.page, port.restarted_count), (BoardPage::Details, 0));
+        ctrl.input.move_cursor(1.0, 1.0);
+        enter(&mut ctrl, &mut port);
+        assert_eq!((ctrl.model.page, port.restarted_count), (BoardPage::Details, 0));
+        assert!(ctrl.pad(ScoreboardPad::Back, &mut port, 768.0));
+        assert_eq!((ctrl.model.page, port.restarted_count), (BoardPage::Table, 0));
+        // The pointer on nothing: Return is DONE.
+        ctrl.input.move_cursor(2.0, 2.0);
+        enter(&mut ctrl, &mut port);
+        assert_eq!(port.restarted_count, 1);
+
+        // A click on DONE.
+        let mut port = finished();
+        let mut ctrl = open(&mut port);
+        let done = (0..768)
+            .step_by(4)
+            .flat_map(|y| (0..1024).step_by(4).map(move |x| [f64::from(x), f64::from(y)]))
+            .find(|p| ctrl.view.hit(p[0], p[1], &ctrl.model, &port, &surface) == Some(ScoreboardHitTarget::Done))
+            .expect("the end table has DONE");
+        ctrl.input.move_cursor(done[0], done[1]);
+        let (model, view) = (&ctrl.model, &ctrl.view);
+        ctrl.input.button(0, true, true, |x, y| view.hit(x, y, model, &port, &surface));
+        ctrl.update(0.016, &mut port, &surface, false, false);
+        assert_eq!(port.restarted_count, 1);
+
+        // The pad: confirm is AWARDS, back leaves it and then is DONE, the third DETAILS.
+        let mut port = finished();
+        let mut ctrl = open(&mut port);
+        assert!(ctrl.pad(ScoreboardPad::Confirm, &mut port, 768.0));
+        assert_eq!(ctrl.model.page, BoardPage::Awards);
+        assert!(ctrl.pad(ScoreboardPad::Back, &mut port, 768.0));
+        assert!(ctrl.pad(ScoreboardPad::Details, &mut port, 768.0));
+        assert_eq!(ctrl.model.page, BoardPage::Details);
+        assert!(ctrl.pad(ScoreboardPad::Back, &mut port, 768.0));
+        assert!(ctrl.pad(ScoreboardPad::Back, &mut port, 768.0));
+        assert_eq!(port.restarted_count, 1);
+
+        // The table during play keeps the pad's buttons.
+        let mut port = sample_scoreboard_port();
+        let mut ctrl = ScoreboardController::new(768.0);
+        assert!(ctrl.peek(&port, &surface, false, false));
+        assert!(!ctrl.pad(ScoreboardPad::Back, &mut port, 768.0));
+
+        // Left alone, it leaves after 30 s.
+        let mut port = finished();
+        let mut ctrl = open(&mut port);
+        for _ in 0..59 {
+            ctrl.update(0.5, &mut port, &surface, false, false);
+        }
+        assert_eq!(port.restarted_count, 0);
+        for _ in 0..3 {
+            ctrl.update(0.5, &mut port, &surface, false, false);
+        }
+        assert_eq!(port.restarted_count, 1);
+    }
+
     // ------------------------------------------------------------------------
     // Pause menu tests
     // ------------------------------------------------------------------------
@@ -739,10 +847,11 @@ mod tests {
             "Escape within 250ms of pointer unlock is ignored"
         );
 
-        // Navigate down to RESPAWN (index 2) and press Enter -> opens confirm-suicide with NO (1) focused.
+        // Navigate down from RESUME GAME to RESPAWN (index 3, under the bug report row, RESUME GAME
+        // and OPTIONS) and press Enter -> opens confirm-suicide with NO (1) focused.
         menu.handle_key("ArrowDown", true, false, &surface, &settings);
         menu.handle_key("ArrowDown", true, false, &surface, &settings);
-        assert_eq!(menu.focused_row, 2);
+        assert_eq!(menu.focused_row, 3);
         menu.handle_key("Enter", true, false, &surface, &settings);
         assert_eq!(menu.top().map(|s| s.id()), Some("confirm-suicide"));
         // Pressing Enter immediately chooses NO (focused_button == 1), returning to Main without respawning.
@@ -756,6 +865,95 @@ mod tests {
         menu.handle_key("Enter", true, false, &surface, &settings);
         assert_eq!(menu.respawn_triggered, 1);
         assert!(!menu.is_open);
+    }
+
+    // The bug report row stands above the game's rows; the menu still opens on RESUME GAME, so
+    // Escape then Enter resumes as it always did. Its sheet takes Tab, the arrows and Enter,
+    // swallows every other key and is left by CANCEL or Escape, never by Backspace.
+    #[test]
+    fn the_bug_report_row_is_first_and_its_sheet_keeps_the_keys() {
+        use crate::pause::menu::{BUG_CANCEL, BUG_MESSAGE, BUG_SEND, RESUME_ROW};
+        let surface = OwnedUiSurface::new(1024, 768);
+        let settings: BTreeMap<String, String> = BTreeMap::new();
+        let focus = |menu: &PauseMenu| match menu.top() {
+            Some(PauseScreenState::BugReport { focus }) => Some(*focus),
+            _ => None,
+        };
+        let mut menu = PauseMenu::new();
+        menu.handle_key("Escape", true, false, &surface, &settings);
+        menu.handle_key("Escape", false, false, &surface, &settings);
+        let rows = menu.visible_rows(&surface);
+        assert_eq!(rows[0], (PauseRowId::BugReport, "SUBMIT BUG REPORT".to_string()));
+        assert_eq!(rows[RESUME_ROW].0, PauseRowId::Resume);
+        assert_eq!(menu.focused_row, RESUME_ROW, "the menu opens on RESUME GAME");
+        // Enter straight after opening resumes.
+        menu.handle_key("Enter", true, false, &surface, &settings);
+        assert!(!menu.is_open);
+
+        // Up from RESUME GAME is the bug report row; Enter opens its sheet on the message.
+        menu.open("key", 768.0);
+        menu.handle_key("ArrowUp", true, false, &surface, &settings);
+        assert_eq!(menu.focused_row, 0);
+        menu.handle_key("Enter", true, false, &surface, &settings);
+        assert_eq!(menu.top().map(|s| s.id()), Some("bugreport"));
+        assert_eq!(focus(&menu), Some(BUG_MESSAGE));
+        assert!(menu.is_open, "the battle stays paused under the sheet");
+
+        // Keys that are not the sheet's go nowhere: Backspace and W do not leave or move it.
+        for key in ["Backspace", "KeyW", "KeyS", "ArrowUp", "ArrowLeft"] {
+            assert!(menu.handle_key(key, true, false, &surface, &settings), "{key} is swallowed");
+            assert_eq!(focus(&menu), Some(BUG_MESSAGE), "{key}");
+        }
+        // Tab walks message, SEND, CANCEL and round; the arrows move between the parts.
+        menu.handle_key("Tab", true, false, &surface, &settings);
+        assert_eq!(focus(&menu), Some(BUG_SEND));
+        menu.handle_key("Tab", true, false, &surface, &settings);
+        assert_eq!(focus(&menu), Some(BUG_CANCEL));
+        menu.handle_key("Tab", true, false, &surface, &settings);
+        assert_eq!(focus(&menu), Some(BUG_MESSAGE));
+        menu.handle_key("ArrowDown", true, false, &surface, &settings);
+        assert_eq!(focus(&menu), Some(BUG_SEND));
+        menu.handle_key("ArrowRight", true, false, &surface, &settings);
+        assert_eq!(focus(&menu), Some(BUG_CANCEL));
+        menu.handle_key("ArrowLeft", true, false, &surface, &settings);
+        assert_eq!(focus(&menu), Some(BUG_SEND));
+        menu.handle_key("ArrowUp", true, false, &surface, &settings);
+        assert_eq!(focus(&menu), Some(BUG_MESSAGE));
+
+        // With the message lit Enter and Space are the box's (a new line, a word's space): they
+        // never press SEND. On SEND, Enter asks the client to send, once per press (a held key
+        // does not repeat it) and the sheet stays for the answer.
+        menu.handle_key("Enter", true, false, &surface, &settings);
+        menu.handle_key("Space", true, false, &surface, &settings);
+        assert_eq!((focus(&menu), menu.bug_send_triggered), (Some(BUG_MESSAGE), 0));
+        menu.handle_key("Tab", true, false, &surface, &settings);
+        menu.handle_key("Enter", true, false, &surface, &settings);
+        menu.handle_key("Enter", true, true, &surface, &settings);
+        assert_eq!((focus(&menu), menu.bug_send_triggered), (Some(BUG_SEND), 1));
+
+        // CANCEL and Escape both return to the pause menu, which stays open on the row it left.
+        menu.handle_key("ArrowRight", true, false, &surface, &settings);
+        menu.handle_key("Space", true, false, &surface, &settings);
+        assert_eq!(menu.top(), Some(&PauseScreenState::Main));
+        assert_eq!(menu.focused_row, 0);
+        menu.handle_key("Enter", true, false, &surface, &settings);
+        assert_eq!(focus(&menu), Some(BUG_MESSAGE));
+        menu.handle_key("Escape", true, false, &surface, &settings);
+        menu.handle_key("Escape", false, false, &surface, &settings);
+        assert_eq!(menu.top(), Some(&PauseScreenState::Main));
+        assert!(menu.is_open, "Escape on the sheet leaves the sheet, not the menu");
+
+        // A click: the parts light, SEND asks the client, CANCEL leaves; outside the sheet
+        // these do nothing.
+        menu.press_bug_report(true);
+        assert_eq!(menu.bug_send_triggered, 1, "no sheet, no send");
+        menu.handle_key("Enter", true, false, &surface, &settings);
+        menu.focus_bug_report(BUG_CANCEL);
+        assert_eq!(focus(&menu), Some(BUG_CANCEL));
+        menu.press_bug_report(true);
+        assert_eq!((focus(&menu), menu.bug_send_triggered), (Some(BUG_SEND), 2));
+        menu.press_bug_report(false);
+        assert_eq!(menu.top(), Some(&PauseScreenState::Main));
     }
 
 

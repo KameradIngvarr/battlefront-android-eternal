@@ -49,7 +49,7 @@ LOOKAHEAD = 256
 def _meminfo():
     """(total, available) bytes from /proc/meminfo, or (None, None)."""
     try:
-        info = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+        info = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines())
         return int(info["MemTotal"].split()[0]) * 1024, int(info["MemAvailable"].split()[0]) * 1024
     except (OSError, KeyError, ValueError, IndexError):
         return None, None
@@ -59,7 +59,7 @@ def _reclaimable(path):
     """The file cache a cgroup holds, which is given back when needed (as MemAvailable counts it);
     shared memory is counted as file but is not given back. 0 when the cgroup does not say."""
     try:
-        stat = dict(line.split() for line in (path / "memory.stat").read_text().splitlines() if line.count(" ") == 1)
+        stat = dict(line.split() for line in (path / "memory.stat").read_text(encoding="utf-8").splitlines() if line.count(" ") == 1)
         return max(0, int(stat.get("file", 0)) - int(stat.get("shmem", 0)))
     except (OSError, ValueError):
         return 0
@@ -70,16 +70,16 @@ def _cgroup_room(proc=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup"), *,
     and its parents (cgroup v2), or None without a limit; with limits, the
     tightest limit itself."""
     try:
-        line = next(line for line in proc.read_text().splitlines() if line.startswith("0::"))
+        line = next(line for line in proc.read_text(encoding="utf-8").splitlines() if line.startswith("0::"))
     except (OSError, StopIteration):
         return None
     path = root / line[3:].strip().lstrip("/")
     room = None
     while True:
         try:
-            limit = (path / "memory.max").read_text().strip()
+            limit = (path / "memory.max").read_text(encoding="utf-8").strip()
             if limit != "max":
-                current = 0 if limits else int((path / "memory.current").read_text().strip())
+                current = 0 if limits else int((path / "memory.current").read_text(encoding="utf-8").strip())
                 if current:
                     current -= _reclaimable(path)
                 left = max(0, int(limit) - current)
@@ -112,7 +112,8 @@ def _macos():
     import subprocess
     total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     try:
-        text = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5, check=True).stdout
+        text = subprocess.run(["vm_stat"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=5, check=True).stdout
     except (OSError, subprocess.SubprocessError):
         return total, None
     page = 4096
@@ -146,7 +147,7 @@ def own_private(fallback=256 * MB):
     largest resident size so far; Windows: its private bytes), or fallback where nothing says."""
     try:
         if sys.platform.startswith("linux"):
-            for line in Path("/proc/self/status").read_text().splitlines():
+            for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
                 if line.startswith("RssAnon:"):
                     return int(line.split()[1]) * 1024
         elif sys.platform == "darwin":
@@ -239,7 +240,7 @@ def width():
 
 
 def run_groups(pool, arrivals, ended, limit, *, most, free=available, keep=None, poll=0.25, report=None, every=60.,
-               grow=None, regrow=5.):
+               grow=None, regrow=5., least=1):
     """Runs groups of items (a battle's sound) through pool as they come, in order: a group's items
     after those of the groups before it, so one group's last items run beside the next one's first.
     The next item starts only when the cost of those running plus its own fits limit and (when free()
@@ -272,7 +273,8 @@ def run_groups(pool, arrivals, ended, limit, *, most, free=available, keep=None,
 
     grow(used), when given, is asked at most every `regrow` seconds for the limit now (used: the
     planned memory of the items running): a stage planned while other work held memory widens as
-    that work gives it back."""
+    that work gives it back. Up to `least` items run past the limit whenever the memory free now
+    keeps the reserve after each (a small plan on a computer that has the room: not one at a time)."""
     keep = reserve() if keep is None else keep
     grown = 0.
     pending = deque()
@@ -359,18 +361,26 @@ def run_groups(pool, arrivals, ended, limit, *, most, free=available, keep=None,
                 grown = time.monotonic()
                 limit = grow(used)
             waiting = None
+            fresh = 0  # the planned memory of the items this pass started
             held = None  # (the group, "limit" or "free") of the first item waiting for memory
             at = 0
             while at < len(pending) and at < LOOKAHEAD and (not running or len(running) < most):
                 group, item = pending[at]
                 need = group.cost(item)
                 if running:
-                    fits = used + need <= limit and (waiting is None or beside + need <= limit - waiting)
-                    cause = "limit"
-                    if fits:
+                    if len(running) < least:
+                        # A tight plan never holds the stage to fewer than `least` items while the
+                        # memory free now (less what this pass started) keeps the reserve after this.
                         room = free_now()
-                        fits = room is None or room - need >= keep
+                        fits = used + need <= limit if room is None else room - fresh - need >= keep
                         cause = "free"
+                    else:
+                        fits = used + need <= limit and (waiting is None or beside + need <= limit - waiting)
+                        cause = "limit"
+                        if fits:
+                            room = free_now()
+                            fits = room is None or room - need >= keep
+                            cause = "free"
                     if not fits:
                         if waiting is None:
                             waiting = need
@@ -384,6 +394,7 @@ def run_groups(pool, arrivals, ended, limit, *, most, free=available, keep=None,
                 running[pool.submit(fn, argument)] = (group, item, need, around)
                 group.running += 1
                 used += need
+                fresh += need
                 beside += need if around else 0
             if not running:
                 if closed and not groups:

@@ -5,12 +5,17 @@ This script exercises the native Rust renderer, shader catalog, content loader,
 and window host on Linux without prepared retail game files:
 
 1. Cross-checks the shader manifest catalog (`rust/bfe-render/shaders/*/manifest.json`)
-   across all 6 families (`world`: 916, `actors`: 554, `effects`: 152,
+   across all 6 families (`world`: 916, `actors`: 554, `effects`: 153,
    `interface`: 15, `post-hud`: 14, `utility`: 24; total 1,675).
 2. Runs `render-smoke` under software GL (`LIBGL_ALWAYS_SOFTWARE=1`) to compile
    and link all 1,675 shader variants through `bfe-render`'s own program builder
    and draw one representative scene for each family with RGBA8 framebuffer
    readback verification, written to a contact sheet PNG.
+
+Before either, `run_strict_shader_checks` reads every program's two stages, as a
+driver's compiler gets them in each form a context can ask for, the strict way
+(tools/shader_lint.py) and with the reference compiler when it is installed:
+software OpenGL compiles what several Windows drivers refuse.
 
 `write_synthetic_content` also builds the synthetic map that
 tools/platform-smoke-native.py runs the release client on.
@@ -39,11 +44,16 @@ import zlib
 # Expected shader family order, variant counts, and sub-family breakdown shared
 # with `tools/renderer-smoke-manifests.mjs`.
 EXPECTED_FAMILY_ORDER = ("world", "actors", "effects", "interface", "post-hud", "utility")
-EXPECTED_TOTAL_VARIANTS = 1675
+EXPECTED_TOTAL_VARIANTS = 1676
+# The stages of the programs outside the catalog that `render-smoke --dump-shaders` writes too
+# (`other__*`): the five a Battlefront II battle makes from the particle programs and the depth
+# prepass, in GLSL ES and both desktop forms (6 x 3 x 2), and the six the window and the movie
+# player compile themselves, in GLSL ES and desktop GLSL (6 x 2 x 2).
+EXPECTED_OTHER_STAGES = 60
 EXPECTED_FAMILY_COUNTS = {
     "world": 916,
     "actors": 554,
-    "effects": 152,
+    "effects": 153,
     "interface": 15,
     "post-hud": 14,
     "utility": 24,
@@ -76,6 +86,7 @@ EXPECTED_SUB_FAMILIES = {
         "sprite": 2,
         "square": 2,
         "storm": 8,
+        "sun": 1,
         "trail": 2,
         "view": 3,
         "volume": 4,
@@ -660,6 +671,105 @@ def write_synthetic_content(root: Path) -> None:
     (actors_dir / "trooper_index.bin").write_bytes(b"")
 
 
+def driver_messages(variant_results: list[dict]) -> dict:
+    """What the driver's compiler and linker said about the programs they accepted: how many
+    programs drew a message, and every distinct message with its numbers taken out (lines,
+    columns, counts), most frequent first. A driver that warns is one step from a driver that
+    refuses: a message about any program fails the smoke (run_render_smoke)."""
+    import re
+    from collections import Counter
+
+    distinct: Counter[str] = Counter()
+    programs = 0
+    for variant in variant_results:
+        log = variant.get("driverLog") or []
+        programs += bool(log)
+        for line in "\n".join(log).splitlines():
+            if line.strip():
+                distinct[re.sub(r"\d+", "N", line.strip())] += 1
+    return {"programsWithDriverMessages": programs,
+            "driverMessages": [{"count": count, "message": message} for message, count in distinct.most_common(40)]}
+
+
+# The developer switch that makes the renderer behave as if the driver had refused a feature
+# (rust/bfe-render/src/driver.rs), and what it can withhold: each alone, and all together.
+DRIVER_SWITCH = "BFE_DEV_DRIVER_WITHOUT"
+DRIVER_NAMES = ["half-float", "half-float-msaa", "texture-storage", "texture-units"]
+DRIVER_CASES = DRIVER_NAMES + ["all"]
+
+
+def driver_limits_row(events: list[dict], case: str) -> dict:
+    """The smoke's report of the driver's limits: every target and image a Battlefront II battle
+    asks for was made and is what the limits say, with exactly `case` withheld ("": nothing)."""
+    row = next((e for e in events if e.get("stage") == "driver-limits"), None)
+    if row is None:
+        raise RuntimeError("render-smoke did not report the driver's limits")
+    wanted = DRIVER_NAMES if case == "all" else [case] if case else []
+    if row.get("without") != wanted:
+        raise RuntimeError(f"the developer switch \"{case}\" withheld {row.get('without')}, not {wanted}")
+    if not row.get("ok"):
+        raise RuntimeError(f"without {case or 'nothing'}, the driver's limits did not give what a battle asks for: "
+                           f"{json.dumps(row)}")
+    return row
+
+
+def run_driver_cases(
+    render_smoke_bin: Path,
+    content_dir: Path,
+    work_dir: Path,
+    width: int,
+    height: int,
+    backend: str,
+    env: dict[str, str],
+    records: list[dict],
+    base_digests: dict[str, str],
+) -> None:
+    """The scene once more under each developer switch: as if the driver drew into no half-float
+    image, took no multisampled half-float buffer, had no texture storage call, took no more than
+    16 textures in a fragment shader, and all four at once. Each run has to make every target a
+    battle asks for (the missing thing is stepped around, never an error) and draw the six
+    families' pictures as the full driver does, pixel for pixel. The catalog is not compiled
+    again: the main run already holds every program to 16 textures."""
+    t0 = time.monotonic()
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(case: str):
+        out = work_dir / f"driver-{case}.jsonl"
+        proc = subprocess.run(
+            [str(render_smoke_bin), "--scene-only", "--content", str(content_dir), "--map", "room",
+             "--frame-json", str(work_dir / "frame.json"), "--width", str(width), "--height", str(height),
+             "--backend", backend, "--output", str(out),
+             *(["--context", env["BFE_SMOKE_CONTEXT"]] if env.get("BFE_SMOKE_CONTEXT") else [])],
+            env={**env, DRIVER_SWITCH: case}, text=True, encoding="utf-8", errors="replace", capture_output=True)
+        return case, proc, out
+
+    with ThreadPoolExecutor(max_workers=min(len(DRIVER_CASES), os.cpu_count() or 2)) as pool:
+        done = list(pool.map(one, DRIVER_CASES))
+    for case, proc, out in done:
+        if proc.returncode != 0:
+            raise RuntimeError(f"render-smoke without {case} failed (exit {proc.returncode}):\n"
+                               f"stderr: {proc.stderr.strip()[-2000:]}")
+        events = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines() if line.strip()]
+        row = driver_limits_row(events, case)
+        digests = {e["family"]: e["digest"] for e in events if e.get("stage") == "family-draw"}
+        if digests != base_digests:
+            changed = sorted(family for family in base_digests if digests.get(family) != base_digests[family])
+            raise RuntimeError(f"without {case}, these families draw another picture: {changed}")
+        records.append({
+            "step": "driver-case",
+            "ok": True,
+            "without": case,
+            "limits": row["line"],
+            "targets": [{"asked": t["asked"], "given": t["given"]} for t in row["targets"]],
+            "temporalUpscaler": row["temporalUpscaler"],
+            "imagesStored": row["imagesStored"],
+            "levelsGivenAlone": row["levelsGivenAlone"],
+            "samePictures": len(digests),
+        })
+    records.append({"step": "driver-cases", "ok": True, "cases": len(done),
+                    "elapsedMs": round((time.monotonic() - t0) * 1000.0, 1)})
+
+
 def run_render_smoke(
     repo_root: Path,
     render_smoke_bin: Path,
@@ -671,8 +781,9 @@ def run_render_smoke(
     env: dict[str, str],
     stream_lines: list[str],
     records: list[dict],
-) -> None:
-    """Run `render-smoke` to compile/link all 1,675 variants and draw all 6 families."""
+) -> dict[str, str]:
+    """Run `render-smoke` to compile/link all 1,675 variants and draw all 6 families. Returns
+    each family's picture digest, for the runs under the developer switch to be held to."""
     t0 = time.monotonic()
     shader_manifests = load_shader_manifests(repo_root)
 
@@ -716,9 +827,14 @@ def run_render_smoke(
             str(families_png),
             "--png-dir",
             str(families_dir),
+            # BFE_SMOKE_CONTEXT=es|desktop: that kind of context alone (a driver compiles a
+            # shader with a different compiler for each).
+            *(["--context", env["BFE_SMOKE_CONTEXT"]] if env.get("BFE_SMOKE_CONTEXT") else []),
         ],
         env=env,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
     )
     if proc.returncode != 0:
@@ -818,6 +934,31 @@ def run_render_smoke(
         verify_png_file(family_png, width, height)
 
     sheet_meta = verify_png_file(families_png, width * 2, height * 3)
+    # What the driver draws into and takes, and that it gave every target a battle asks for.
+    limits = driver_limits_row(events, "")
+    records.append({
+        "step": "driver-limits",
+        "ok": True,
+        "limits": limits["line"],
+        "targets": [{"asked": t["asked"], "given": t["given"]} for t in limits["targets"]],
+        "temporalUpscaler": limits["temporalUpscaler"],
+        "imagesStored": limits["imagesStored"],
+        "levelsGivenAlone": limits["levelsGivenAlone"],
+    })
+    # A unit body shows its own game's white light (and the 2004 game's program stays black under
+    # the 2005 game's, the mistake that drew the 2005 droidekas black).
+    unit_light = next((e for e in events if e.get("stage") == "unit-light"), None)
+    if unit_light is None:
+        raise RuntimeError("render-smoke did not draw the unit bodies under each game's white light")
+    if not unit_light.get("ok"):
+        raise RuntimeError(f"a unit body does not show its game's white light: {json.dumps(unit_light)}")
+    records.append({"step": "unit-light", "ok": True, "cases": unit_light["cases"]})
+    # The compiler and the linker of the software driver have nothing to say about any program:
+    # what one driver warns of (a global read before main sets it, say) another refuses.
+    said = driver_messages(variant_results)
+    if said["programsWithDriverMessages"]:
+        shown = "; ".join(f"{entry['count']}x {entry['message']}" for entry in said["driverMessages"][:5])
+        raise RuntimeError(f"the driver has messages about {said['programsWithDriverMessages']} programs it accepted: {shown}")
     records.append(
         {
             "step": "manifest-crosscheck",
@@ -830,6 +971,7 @@ def run_render_smoke(
         {
             "step": "render-smoke",
             "ok": True,
+            **driver_messages(variant_results),
             "renderer": run_summary["renderer"],
             "vendor": run_summary["vendor"],
             "version": run_summary["version"],
@@ -855,6 +997,164 @@ def run_render_smoke(
             "elapsedMs": round((time.monotonic() - t0) * 1000.0, 1),
         }
     )
+    return {d["family"]: d["digest"] for d in family_draws}
+
+
+def unit_battles(library: Path) -> list[tuple[str, str]]:
+    """Every battle a prepared game library holds, as (battle, side): each 2004 map once for each
+    war its missions field (both teams are in the field whichever side the eye is on), and each
+    Battlefront II mission the library plays."""
+    battles: list[tuple[str, str]] = []
+    for map_json in sorted((library / "maps").glob("*/map.json")):
+        missions = json.loads(map_json.read_text(encoding="utf-8")).get("missions", {})
+        sides = {
+            str(entry[0]).split("_", 1)[0]
+            for mission in missions.values()
+            for team in mission.get("mission", {}).get("teams", {}).values()
+            for entry in team.get("classes", [])
+        }
+        if sides & {"rep", "cis"}:
+            battles.append((map_json.parent.name, "rep"))
+        if sides & {"all", "imp"}:
+            battles.append((map_json.parent.name, "all"))
+    listed = library / "swbf2" / ".content" / "missions.json"
+    if listed.is_file():
+        for mission in json.loads(listed.read_text(encoding="utf-8")).get("missions", []):
+            if mission.get("plays"):
+                battles.append((mission["id"], ""))
+    return battles
+
+
+def run_unit_parade(
+    client_bin: Path,
+    library: Path,
+    battles: list[tuple[str, str]],
+    tick: int,
+    jobs: int,
+    work_dir: Path,
+    kept_dir: Path,
+    env: dict[str, str],
+    records: list[dict],
+) -> None:
+    """No unit of either game draws black under a white light, on a real game library.
+
+    The client opens each battle without a player (`fixed_battle` with `parade` in BFE_BENCH),
+    steps it to `tick`, and draws one living unit of every class in the field (soldiers, walkers,
+    vehicles) twice: under its game's plain white light and under no light. A class whose
+    picture is the same in both is drawn by a program that reads none of its game's light, or
+    without its texture. A shader that will not compile stops a battle at once; a unit that is
+    silently black does not, and nothing else looks for it. A black class fails the smoke with
+    its white frame kept in `kept_dir`."""
+    t0 = time.monotonic()
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(battle: tuple[str, str]):
+        name, side = battle
+        tag = "".join(c if c.isalnum() else "-" for c in name) + (f"-{side}" if side else "")
+        out = work_dir / "parade" / tag
+        private = {key: out / folder for key, folder in (
+            ("BFE_USER_DATA_DIR", "user"), ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data"),
+            ("XDG_CONFIG_HOME", "config"))}
+        for folder in private.values():
+            folder.mkdir(parents=True, exist_ok=True)
+        query = f"fixed_battle={name}&parade=1&tick={tick}&view={out / 'view.json'}"
+        if side:
+            query += f"&side={side}"
+        try:
+            proc = subprocess.run(
+                [str(client_bin), "--content-dir", str(library), "--no-audio", "--skip-update-check",
+                 "--width", "640", "--height", "360", "--shots-dir", str(out)],
+                env={**env, **{key: str(folder) for key, folder in private.items()}, "BFE_BENCH": query,
+                     "BFE_MASTER_URL": "http://127.0.0.1:9"},
+                text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=1800)
+            code, said = proc.returncode, proc.stderr
+        except subprocess.TimeoutExpired as late:
+            code, said = -1, f"{late.stderr or ''}\nthe client did not finish in 1800 s"
+        report = out / "parade.json"
+        return tag, name, side, code, said, json.loads(report.read_text(encoding="utf-8")) if report.is_file() else None, out
+
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        done = list(pool.map(one, battles))
+    failed, classes = [], {False: set(), True: set()}
+    for tag, name, side, code, said, report, out in done:
+        if report is None:
+            failed.append(f"{name}{' ' + side if side else ''}: no report (exit {code}): {said.strip()[-600:]}")
+            continue
+        seen = [row["class"] for row in report["classes"]]
+        classes[bool(report["swbf2"])].update(seen)
+        records.append({"step": "unit-parade-battle", "ok": not report["black"], "battle": name, "side": side,
+                        "tick": report["tick"], "classes": len(seen), "black": report["black"],
+                        "least": min((row["share"] for row in report["classes"]), default=None)})
+        if report["black"] or code != 0:
+            kept = kept_dir / tag
+            kept.mkdir(parents=True, exist_ok=True)
+            for file in [*out.glob("parade*.png"), out / "parade.json"]:
+                shutil.copyfile(file, kept / file.name)
+            failed.append(f"{name}{' ' + side if side else ''}: " + (
+                f"black under the game's white light: {', '.join(report['black'])}" if report["black"]
+                else f"exit {code}: {said.strip()[-600:]}"))
+    if failed:
+        raise RuntimeError(f"unit parade: {len(failed)} of {len(done)} battles failed (frames kept in {kept_dir}): "
+                           + " | ".join(failed))
+    records.append({"step": "unit-parade", "ok": True, "battles": len(done), "tick": tick,
+                    "classes2004": sorted(classes[False]), "classes2005": sorted(classes[True]),
+                    "elapsedMs": round((time.monotonic() - t0) * 1000.0, 1)})
+
+
+def run_strict_shader_checks(
+    render_smoke_bin: Path,
+    work_dir: Path,
+    records: list[dict],
+    glslang: str | None,
+    require_glslang: bool,
+) -> None:
+    """Every program's two stages (the catalog's and the few built outside it), as a driver's
+    compiler gets them in each form a context can ask for, read the strict way
+    (tools/shader_lint.py) and by the reference compiler.
+
+    Software OpenGL compiles what several Windows drivers refuse (a name that is not defined in
+    `#if`; a function of ours named as a built-in of desktop GLSL), so compiling under Mesa alone
+    proves nothing about them. This step needs no display. The reference compiler is used when it
+    is installed, and must be with `--require-glslang` (CI): it compiles each stage as written and
+    GLSL ES text once more as desktop GLSL, warnings counted as errors."""
+    import shader_lint
+
+    t0 = time.monotonic()
+    dump = work_dir / "shaders"
+    proc = subprocess.run([str(render_smoke_bin), "--dump-shaders", str(dump)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError(f"render-smoke --dump-shaders failed (exit {proc.returncode}): {proc.stderr.strip()}")
+    stages, texts, findings = shader_lint.lint_dump(dump)
+    others = sum(1 for path in dump.rglob("other__*") if path.suffix in (".vert", ".frag"))
+    if stages - others != 12 * EXPECTED_TOTAL_VARIANTS or others != EXPECTED_OTHER_STAGES:
+        raise RuntimeError(f"the shader dump holds {stages - others} catalog stages and {others} others, not two of "
+                           f"each of {EXPECTED_TOTAL_VARIANTS} programs in six forms and {EXPECTED_OTHER_STAGES} "
+                           "stages of the programs outside the catalog")
+    if findings:
+        shown = "; ".join(f"{path.relative_to(dump)}:{line}: {message}" for path, line, message, _ in findings[:5])
+        raise RuntimeError(f"{len(findings)} shader texts a strict compiler refuses, e.g. {shown}")
+    found = glslang or shutil.which("glslangValidator")
+    if found is None and require_glslang:
+        raise RuntimeError("glslangValidator is not installed (the glslang-tools package)")
+    refused = 0
+    if found is not None:
+        _, complaints = shader_lint.validate_dump(dump, found, jobs=os.cpu_count() or 2)
+        if complaints:
+            shown = "; ".join(f"{path.relative_to(dump)}: {said}" for path, said, _ in complaints[:5])
+            raise RuntimeError(f"the reference compiler refuses {len(complaints)} shader texts, e.g. {shown}")
+        refused = len(complaints)
+    records.append({
+        "step": "strict-shaders",
+        "ok": True,
+        "stages": stages,
+        "otherStages": others,
+        "distinctTexts": texts,
+        "strictFindings": len(findings),
+        "referenceCompiler": found,
+        "referenceRefused": refused,
+        "elapsedMs": round((time.monotonic() - t0) * 1000.0, 1),
+    })
 
 
 def resolve_binary(explicit: str | None, candidates: list[Path]) -> Path | None:
@@ -898,6 +1198,27 @@ def main() -> int:
     )
     parser.add_argument("--width", type=int, default=320, help="Viewport width per component")
     parser.add_argument("--height", type=int, default=180, help="Viewport height per component")
+    parser.add_argument("--glslang", default=os.environ.get("BFE_GLSLANG"),
+                        help="glslangValidator for the strict shader check (default: the one on PATH)")
+    parser.add_argument("--require-glslang", action="store_true",
+                        help="Fail when glslangValidator is not installed (CI)")
+    parser.add_argument("--shaders-only", action="store_true",
+                        help="Run only the strict shader check (needs no display)")
+    parser.add_argument("--no-driver-cases", action="store_true",
+                        help="Leave out the runs under the developer switch that withholds a driver feature "
+                             f"({DRIVER_SWITCH}: {', '.join(DRIVER_CASES)})")
+    parser.add_argument("--unit-library",
+                        help="A prepared game library (the client's --content-dir): also draw one unit of every "
+                             "class in its battles under a white light and under none (no unit draws black)")
+    parser.add_argument("--client-bin", help="Path to the bfe-client executable for --unit-library "
+                                             "(default: beside render-smoke)")
+    parser.add_argument("--unit-battles",
+                        help="Comma list of the battles to walk, each MAP or MAP/SIDE for the 2004 game and "
+                             "swbf2/MAP:ERA:MODE for Battlefront II (default: every battle of the library)")
+    parser.add_argument("--unit-tick", type=int, default=900, help="The tick the units are drawn at (default 900)")
+    parser.add_argument("--unit-jobs", type=int, default=1, help="Battles walked at a time (default 1)")
+    parser.add_argument("--units-only", action="store_true",
+                        help="With --unit-library: walk the battles and nothing else")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -926,6 +1247,8 @@ def main() -> int:
             pass
 
     env = dict(os.environ)
+    # The main run is of the driver as it is; the switch is set for each of its own runs.
+    env.pop(DRIVER_SWITCH, None)
     if not args.hardware_gl:
         env["LIBGL_ALWAYS_SOFTWARE"] = "1"
         env["GALLIUM_DRIVER"] = env.get("GALLIUM_DRIVER", "llvmpipe")
@@ -941,22 +1264,41 @@ def main() -> int:
             content_dir = tmp_path / "content"
             work_dir = tmp_path / "work"
             work_dir.mkdir(parents=True, exist_ok=True)
-            write_synthetic_content(content_dir)
-
-            run_render_smoke(
-                repo_root,
-                render_smoke_bin,
-                content_dir,
-                work_dir,
-                args.width,
-                args.height,
-                args.backend,
-                env,
-                stream_lines,
-                records,
-            )
-            png_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(work_dir / "render-smoke-families.png", png_path)
+            if not args.units_only:
+                run_strict_shader_checks(render_smoke_bin, work_dir, records, args.glslang, args.require_glslang)
+            if args.unit_library and not args.shaders_only:
+                library = Path(args.unit_library)
+                client_bin = resolve_binary(args.client_bin, [render_smoke_bin.parent / "bfe-client"])
+                if not client_bin:
+                    raise RuntimeError("missing bfe-client binary for --unit-library; name it with --client-bin")
+                battles = unit_battles(library)
+                if args.unit_battles:
+                    battles = [(name, side) for name, _, side in
+                               (entry.partition("/") if not entry.startswith("swbf2/") else (entry, "", "")
+                                for entry in args.unit_battles.split(",") if entry)]
+                if not battles:
+                    raise RuntimeError(f"{library} holds no battle to walk")
+                run_unit_parade(client_bin, library, battles, args.unit_tick, args.unit_jobs, work_dir,
+                                output_path.parent / "unit-parade", env, records)
+            if not args.shaders_only and not args.units_only:
+                write_synthetic_content(content_dir)
+                digests = run_render_smoke(
+                    repo_root,
+                    render_smoke_bin,
+                    content_dir,
+                    work_dir,
+                    args.width,
+                    args.height,
+                    args.backend,
+                    env,
+                    stream_lines,
+                    records,
+                )
+                if not args.no_driver_cases:
+                    run_driver_cases(render_smoke_bin, content_dir, work_dir, args.width, args.height,
+                                     args.backend, env, records, digests)
+                png_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(work_dir / "render-smoke-families.png", png_path)
     except Exception as exc:
         records.append({"step": "error", "ok": False, "error": str(exc)})
         all_lines = stream_lines + [json.dumps(r) for r in records]

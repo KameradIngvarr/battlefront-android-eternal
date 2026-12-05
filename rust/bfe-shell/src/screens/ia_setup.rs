@@ -23,10 +23,7 @@ pub struct IaSetup {
     pub error: Option<String>,
 }
 
-/// What a 2005 battle takes from its mode's settings page: only values the
-/// player changed from the game's start (as Host a Server maps them for a
-/// hosted server: Conquest AI units, timer and reinforcements, Space Assault AI
-/// units and score, Hunt timer and score).
+/// Unit counts chosen on a 2005 mode page and limits changed from that mode's defaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModeRules {
     pub units_per_team: Option<u32>,
@@ -41,7 +38,8 @@ pub fn mode_rules(values: &match_pages::Values, mode: &str) -> ModeRules {
         let control = match_pages::control(id)?;
         values.get(id)?;
         let value = match_pages::value(values, id);
-        (value != control.start).then_some(value.max(0) as u32)
+        // A mode's unit count overrides Global even when the player chose 16.
+        (match_pages::follows(id).is_some() || value != control.start).then_some(value.max(0) as u32)
     };
     match mode {
         "con" | "conquest" => ModeRules {
@@ -117,11 +115,9 @@ impl ShellApp {
         }
     }
 
-    /// What the player reads when an Instant Action battle cannot be loaded: the
-    /// map by name and that it cannot be played yet, never the loader's own text.
-    pub fn cannot_play_message(&self, family: GameFamily, map: &str) -> String {
-        let name = self
-            .data
+    /// A battle's map as the menus name it ("CORUSCANT"), for a sentence about it.
+    pub fn battle_title(&self, family: GameFamily, map: &str) -> String {
+        self.data
             .maps
             .iter()
             .find(|m| m.family == family && m.id == map)
@@ -130,7 +126,15 @@ impl ShellApp {
                 GameFamily::Swbf2 => bfe_family::swbf2::map_title(map).map(str::to_ascii_uppercase),
                 GameFamily::Swbf1 => bfe_family::swbf1::map_title(map).map(str::to_ascii_uppercase),
             })
-            .unwrap_or_else(|| map.to_ascii_uppercase());
+            .unwrap_or_else(|| map.to_ascii_uppercase())
+    }
+
+    /// What the player reads when an Instant Action battle is one this version does not play
+    /// (its game is not available here, or it has no loading screen): the map by name and
+    /// that it cannot be played yet. A battle that stops while it loads is another matter and
+    /// says so in other words (the client's `battle_fault`).
+    pub fn cannot_play_message(&self, family: GameFamily, map: &str) -> String {
+        let name = self.battle_title(family, map);
         format!("{name} cannot be played yet in this version. Choose another battle.")
     }
 

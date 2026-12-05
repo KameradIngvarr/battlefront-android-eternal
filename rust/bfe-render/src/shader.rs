@@ -131,36 +131,58 @@ const EXTRAS: &[(&str, &str, usize, &str)] = &[
 ];
 
 // Extended lighting block (BfeLight2, binding 2): second global directional light,
-// glow boost, and up to four world-space light/shadow regions (e.g. hangar interiors).
+// glow boost, the map's world-space light/shadow regions (e.g. hangar interiors)
+// and its static local lights.
 // Declared only by shaders with `#define EXTENDED_LIGHT`, leaving 2004 shaders untouched.
+// Every region and every static local light of a 2005 world fits (the most any
+// stock world has is 30 regions and 51 lights), so the block is filled once and
+// nothing in it changes as the eye moves; a world with more carries the ones
+// nearest the eye. A region's sphere (centre, radius) bounds it, its band
+// included, so a pixel skips the regions far from it.
+pub const MAX_LIGHT_REGIONS: usize = 32;
+pub const MAX_LOCAL_LIGHTS: usize = 64;
 pub const LIGHT2_BACK_DIR: usize = 0;
 pub const LIGHT2_BACK_COLOR: usize = 4;
 pub const LIGHT2_META: usize = 8;
 pub const LIGHT2_REGION_INV: usize = 12;
-pub const LIGHT2_REGION_HALF: usize = 76;
-pub const LIGHT2_REGION_AMB_TOP: usize = 92;
-pub const LIGHT2_REGION_AMB_BOT: usize = 108;
-pub const LIGHT2_REGION_DIR: usize = 124;
-pub const LIGHT2_REGION_DIR_COL: usize = 140;
-pub const LIGHT2_NEAR_FOG_COLOR: usize = 156;
-pub const LIGHT2_NEAR_FOG_RANGE: usize = 160;
-pub const LIGHT2_TERRAIN_LIGHT: usize = 164;
-pub const LIGHT2_FLOATS: usize = 168;
-pub const MAX_LIGHT_REGIONS: usize = 4;
+pub const LIGHT2_REGION_HALF: usize = LIGHT2_REGION_INV + 16 * MAX_LIGHT_REGIONS;
+pub const LIGHT2_REGION_AMB_TOP: usize = LIGHT2_REGION_HALF + 4 * MAX_LIGHT_REGIONS;
+pub const LIGHT2_REGION_AMB_BOT: usize = LIGHT2_REGION_AMB_TOP + 4 * MAX_LIGHT_REGIONS;
+pub const LIGHT2_REGION_DIR: usize = LIGHT2_REGION_AMB_BOT + 4 * MAX_LIGHT_REGIONS;
+pub const LIGHT2_REGION_DIR_COL: usize = LIGHT2_REGION_DIR + 4 * MAX_LIGHT_REGIONS;
+pub const LIGHT2_REGION_SPHERE: usize = LIGHT2_REGION_DIR_COL + 4 * MAX_LIGHT_REGIONS;
+pub const LIGHT2_NEAR_FOG_COLOR: usize = LIGHT2_REGION_SPHERE + 4 * MAX_LIGHT_REGIONS;
+pub const LIGHT2_NEAR_FOG_RANGE: usize = LIGHT2_NEAR_FOG_COLOR + 4;
+pub const LIGHT2_TERRAIN_LIGHT: usize = LIGHT2_NEAR_FOG_RANGE + 4;
+// The map's static local lights (points and spots): a count, then a sphere
+// (position, range), a colour (rgb, outer cone cosine, -2 for a point) and a
+// direction (xyz, inner cone cosine) a light. The meta's third value is the
+// map's own near-scene start: the far image keeps drawing from there whatever the
+// view distance (0: the frame's fade start).
+pub const LIGHT2_LOCAL_META: usize = LIGHT2_TERRAIN_LIGHT + 4;
+pub const LIGHT2_LOCAL_SPHERE: usize = LIGHT2_LOCAL_META + 4;
+pub const LIGHT2_LOCAL_COLOR: usize = LIGHT2_LOCAL_SPHERE + 4 * MAX_LOCAL_LIGHTS;
+pub const LIGHT2_LOCAL_DIR: usize = LIGHT2_LOCAL_COLOR + 4 * MAX_LOCAL_LIGHTS;
+pub const LIGHT2_FLOATS: usize = LIGHT2_LOCAL_DIR + 4 * MAX_LOCAL_LIGHTS;
 
 const LIGHT2_BLOCK: &str = "layout(std140) uniform BfeLight2 {
   vec4 bfeBackLightDir;
   vec4 bfeBackLightColor;
   vec4 bfeLightMeta;
-  mat4 bfeRegionInv[4];
-  vec4 bfeRegionHalf[4];
-  vec4 bfeRegionAmbTop[4];
-  vec4 bfeRegionAmbBot[4];
-  vec4 bfeRegionDir[4];
-  vec4 bfeRegionDirCol[4];
+  mat4 bfeRegionInv[32];
+  vec4 bfeRegionHalf[32];
+  vec4 bfeRegionAmbTop[32];
+  vec4 bfeRegionAmbBot[32];
+  vec4 bfeRegionDir[32];
+  vec4 bfeRegionDirCol[32];
+  vec4 bfeRegionSphere[32];
   vec4 bfeNearFogColor;
   vec4 bfeNearFogRange;
   vec4 bfeTerrainLight;
+  vec4 bfeLocalMeta;
+  vec4 bfeLocalSphere[64];
+  vec4 bfeLocalColor[64];
+  vec4 bfeLocalDir[64];
 };
 ";
 
@@ -247,9 +269,12 @@ vec4 bfeLightSphere(int i) { return bfePointLights[2 * bfeLightIndex[i >> 2][i &
 vec4 bfeLightColor(int i) { return bfePointLights[2 * bfeLightIndex[i >> 2][i & 3] + 1]; }
 ";
 
+// `bfeRow` (and the resolve pass's `outputSize`) start with a value: a helper defined before main
+// reads the global that main sets as it starts, and a compiler that follows the text in order
+// says it is "used uninitialized" (Mesa warns; a stricter one may refuse).
 const INSTANCE_VERTEX: &str = "uniform int bfeInstanceBase;
 flat out int vBfeRow;
-int bfeRow;
+int bfeRow = 0;
 mat4 modelMatrix; mat4 modelViewMatrix; mat3 normalMatrix; mat4 bindMatrixInverse; mat4 bindMatrix;
 ";
 
@@ -270,7 +295,7 @@ const INSTANCE_VERTEX_LOAD: &str = "void bfeLoad() {
 ";
 
 const INSTANCE_FRAGMENT: &str = "flat in int vBfeRow;
-int bfeRow;
+int bfeRow = 0;
 ";
 
 const INSTANCE_FRAGMENT_LOAD: &str = "void bfeLoad() { bfeRow = vBfeRow; bfeLoadLook(); bfeLoadExtras(); }
@@ -321,6 +346,20 @@ fn extras(source: &str) -> String {
     out
 }
 
+/// The 2004 actor programs' colour output, which a record near the camera fades
+/// (instances::REC_FADE, 0 leaving every pixel as it was). The extended actor
+/// programs declare `bfeFade` themselves.
+fn fading(source: &str) -> std::borrow::Cow<'_, str> {
+    const OUTPUT: &str = "pc_fragColor = color;";
+    match source.find("void main() {") {
+        Some(main) if source[main..].contains(OUTPUT) && !source.contains("bfeFade") => {
+            let body = source[main..].replacen(OUTPUT, "pc_fragColor = vec4(color.rgb, color.a * (1.0 - bfeFade));", 1);
+            format!("{}uniform float bfeFade;\n{body}", &source[..main]).into()
+        }
+        _ => source.into(),
+    }
+}
+
 pub fn rewrite(source: &str, stage: Stage, kind: Kind) -> Result<String, String> {
     rewrite_lamps(source, stage, kind, false)
 }
@@ -335,6 +374,13 @@ pub fn rewrite_lamps(source: &str, stage: Stage, kind: Kind, lamps: bool) -> Res
         return Ok(source.to_string());
     }
     let instanced = kind == Kind::Skinned || kind == Kind::Rigid;
+    let faded;
+    let source = if instanced && stage == Stage::Fragment {
+        faded = fading(source);
+        faded.as_ref()
+    } else {
+        source
+    };
     // Shadow receivers read the BfeShadow block (World and instanced kinds;
     // a Classic source has no USE_SHADOWMAP and stays as it was).
     let shadows = (kind == Kind::World || instanced) && receives_shadows(source);
@@ -456,7 +502,7 @@ pub const ROW_PREVIOUS_BIND_INVERSE: usize = ROW_EXTRA;
 
 const MOTION_VERTEX: &str = "uniform highp sampler2D bfeInstances;
 uniform int bfeInstanceBase;
-int bfeRow; int bfeBoneBase; int bfePreviousBoneBase;
+int bfeRow = 0; int bfeBoneBase; int bfePreviousBoneBase;
 mat4 modelMatrix; mat4 modelViewMatrix; mat3 normalMatrix; mat4 bindMatrixInverse; mat4 bindMatrix; mat4 previousModel; mat4 previousBindInverse;
 vec4 bfeTexel(int x) { int cols = max(textureSize(bfeInstances, 0).x >> 5, 1); return texelFetch(bfeInstances, ivec2((bfeRow % cols) * 32 + x, bfeRow / cols), 0); }
 void bfeLoad() {
@@ -510,28 +556,59 @@ fn motion(source: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The two stages as a driver's compiler gets them: the frame and instance rewrite, then, on a
+/// desktop context without ES 3 compatibility (`desktop`), the GLSL 3.30 spelling. The program
+/// builder and the shader checks both go through here, so what is checked is what is compiled.
+pub fn for_driver(vs: &str, fs: &str, kind: Kind, lamps: bool, desktop: bool, packing: bool) -> Result<(String, String), String> {
+    let vs = rewrite_lamps(vs, Stage::Vertex, kind, lamps)?;
+    let fs = rewrite_lamps(fs, Stage::Fragment, kind, lamps)?;
+    Ok(if desktop { (to_desktop_glsl(&vs, packing), to_desktop_glsl(&fs, packing)) } else { (vs, fs) })
+}
+
 // The shaders are GLSL ES 3.00. A desktop context compiles them as they are when it
 // has GL_ARB_ES3_compatibility (Mesa from Sandy Bridge on, every GL 4.3 driver);
 // without it (a GL 3.3 driver, macOS) the version line must name desktop GLSL
 // 3.30, which takes the same language and ignores the precision statements.
 pub fn desktop_glsl(embedded: bool, es3_compatible: bool) -> bool { !embedded && !es3_compatible }
+/// What a driver's compiler said when it refused a stage, with the version line the stage was
+/// sent under: the same program is GLSL ES 3.00, 3.10 or desktop GLSL 3.30 text by the context,
+/// and a line number means nothing without knowing which. Begins `vertex shader: ` or
+/// `fragment shader: `, which is how a battle's start reads that the driver refused it.
+pub fn refusal(vertex: bool, log: &str, source: &str) -> String {
+    let stage = if vertex { "vertex" } else { "fragment" };
+    format!("{stage} shader: {} (sent as {})", log.trim_end(), source.lines().next().unwrap_or("").trim())
+}
+/// How a context's driver is given the shaders, in one line for the logs: the driver's own
+/// version strings, the kind of context, the form the stages are sent in and the extensions that
+/// decide it. A fault report without it cannot say which form the driver's compiler refused.
+pub fn driver_line(vendor: &str, version: &str, glsl: &str, embedded: bool, has: impl Fn(&str) -> bool) -> String {
+    let yes = |name: &str| if has(name) { "yes" } else { "no" };
+    let form = if desktop_glsl(embedded, has("GL_ARB_ES3_compatibility")) { "desktop GLSL 3.30" } else { "GLSL ES 3.00" };
+    format!(
+        "{vendor}, {version}, GLSL {glsl}; {} context; shaders sent as {form}; ES3 compatibility {}, ES3.1 compatibility {}, half-float packing {}",
+        if embedded { "OpenGL ES" } else { "desktop OpenGL" },
+        yes("GL_ARB_ES3_compatibility"),
+        yes("GL_ARB_ES3_1_compatibility"),
+        yes("GL_ARB_shading_language_packing"),
+    )
+}
 // GLSL ES 3.00's half-float packing came to desktop GLSL with
 // GL_ARB_shading_language_packing (4.20). A driver without it (an old GL 3.3
 // driver, macOS's 4.1) gets the two functions the shaders use written out in
 // GLSL 3.30 (normal and zero halves; values past the half range become infinity).
 const HALF_FALLBACK: &str = "uint bfeHalf(float f){uint x=floatBitsToUint(f);uint s=(x>>16)&0x8000u;int e=int((x>>23)&0xffu)-112;uint m=x&0x7fffffu;if(e<=0)return s;if(e>=31)return s|0x7c00u;return s|((uint(e)<<10)+((m+0x1000u)>>13));}\nfloat bfeFloat(uint h){uint s=(h&0x8000u)<<16;uint e=(h>>10)&0x1fu;uint m=h&0x3ffu;if(e==0u){float v=float(m)*exp2(-24.0);return s!=0u?-v:v;}if(e==31u)return uintBitsToFloat(s|0x7f800000u|(m<<13));return uintBitsToFloat(s|((e+112u)<<23)|(m<<13));}\nuint bfePackHalf2x16(vec2 v){return bfeHalf(v.x)|(bfeHalf(v.y)<<16);}\nvec2 bfeUnpackHalf2x16(uint p){return vec2(bfeFloat(p&0xffffu),bfeFloat(p>>16));}\n";
-// Desktop GLSL has built-in noise1 to noise4 (they return zero); GLSL ES has none, so a shader
-// may name its own function so. A compiler that keeps the built-in (macOS) refuses that function
-// for its return type: on desktop GLSL the shader's name is moved out of the built-in's way.
-const NOISE_NAMES: &str = "\n#define noise1 bfeNoise1\n#define noise2 bfeNoise2\n#define noise3 bfeNoise3\n#define noise4 bfeNoise4";
+// A name that is free in GLSL ES 3.00 can be a built-in function, a keyword or a reserved word
+// of desktop GLSL (noise1 to noise4, sample, input, filter...). The driver's one compiler reads
+// both languages, and some keep the desktop names taken while they read GLSL ES text: no change
+// of the version line helps there. So no shader declares such a name in any form; the strict
+// shader check (tools/shader_lint.py, tools/glsl-names.txt) refuses one that does.
 pub fn to_desktop_glsl(source: &str, packing: bool) -> String {
     let Some(rest) = source.strip_prefix("#version 300 es") else { return source.to_string() };
-    let names = if ["noise1", "noise2", "noise3", "noise4"].iter().any(|name| rest.contains(name)) { NOISE_NAMES } else { "" };
     if !rest.contains("packHalf2x16") {
-        return format!("#version 330 core{names}{rest}");
+        return format!("#version 330 core{rest}");
     }
     if packing {
-        return format!("#version 330 core\n#extension GL_ARB_shading_language_packing : enable{names}{rest}");
+        return format!("#version 330 core\n#extension GL_ARB_shading_language_packing : enable{rest}");
     }
     // The functions go after the leading directives and before the first statement.
     let body = rest.replace("unpackHalf2x16(", "bfeUnpackHalf2x16(").replace("packHalf2x16(", "bfePackHalf2x16(").replace("bfeUnbfePackHalf2x16(", "bfeUnpackHalf2x16(");
@@ -541,7 +618,7 @@ pub fn to_desktop_glsl(source: &str, packing: bool) -> String {
         if !(t.is_empty() || t.starts_with('#')) { break; }
         at += line.len();
     }
-    format!("#version 330 core{names}{}{HALF_FALLBACK}{}", &body[..at], &body[at..])
+    format!("#version 330 core{}{HALF_FALLBACK}{}", &body[..at], &body[at..])
 }
 
 #[cfg(test)]
@@ -556,9 +633,37 @@ mod tests {
         assert!(fallback.ends_with("precision highp float;\nvec2 r = bfeUnpackHalf2x16(bfePackHalf2x16(v));\n"), "{fallback}");
     }
     #[test]
-    fn a_shaders_own_noise_function_does_not_meet_desktop_glsls_built_in() {
-        let own = super::to_desktop_glsl("#version 300 es\nprecision highp float;\nfloat noise3(vec3 p){return p.x;}\n", false);
-        assert_eq!(own, "#version 330 core\n#define noise1 bfeNoise1\n#define noise2 bfeNoise2\n#define noise3 bfeNoise3\n#define noise4 bfeNoise4\nprecision highp float;\nfloat noise3(vec3 p){return p.x;}\n");
+    fn a_refusal_names_the_stage_and_the_version_it_was_sent_under() {
+        let said = super::refusal(false, "ERROR: 0:81: 'noise3' : built-in redefinition is not allowed\n\n", "#version 300 es\nprecision highp float;\n");
+        assert_eq!(said, "fragment shader: ERROR: 0:81: 'noise3' : built-in redefinition is not allowed (sent as #version 300 es)");
+        assert!(super::refusal(true, "bad", "#version 330 core\n").starts_with("vertex shader: bad (sent as #version 330 core)"));
+    }
+    #[test]
+    fn the_driver_line_says_which_form_the_stages_are_sent_in() {
+        // A desktop driver that also reads GLSL ES 3.00 gets the stages as they are written.
+        let both = super::driver_line("Vendor", "4.6.0 - Build 1", "4.60", false, |name| name == "GL_ARB_ES3_compatibility");
+        assert_eq!(both, "Vendor, 4.6.0 - Build 1, GLSL 4.60; desktop OpenGL context; shaders sent as GLSL ES 3.00; ES3 compatibility yes, ES3.1 compatibility no, half-float packing no");
+        let desktop = super::driver_line("Vendor", "3.3", "3.30", false, |_| false);
+        assert!(desktop.contains("desktop OpenGL context; shaders sent as desktop GLSL 3.30; ES3 compatibility no"), "{desktop}");
+        let embedded = super::driver_line("Vendor", "OpenGL ES 3.2", "OpenGL ES GLSL ES 3.20", true, |_| false);
+        assert!(embedded.contains("OpenGL ES context; shaders sent as GLSL ES 3.00"), "{embedded}");
+    }
+    #[test]
+    fn no_catalog_shader_declares_a_noise_function_of_desktop_glsl() {
+        // noise1 to noise4 are built-in functions of desktop GLSL. A driver whose compiler keeps
+        // them while it reads GLSL ES text refused the battle's flame shader for its own noise3
+        // ("built-in redefinition is not allowed"). The strict shader check holds every other such
+        // name (tools/glsl-names.txt); this holds the four that stopped a battle, in the crate.
+        let taken = |text: &str| {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|word| matches!(word, "noise1" | "noise2" | "noise3" | "noise4"))
+        };
+        for spec in crate::programs::specs() {
+            let (vertex, fragment) = crate::programs::sources(spec);
+            assert!(!taken(&vertex) && !taken(&fragment), "{}", spec.key);
+        }
+        assert!(taken("float noise3(vec3 p){return p.x;}") && !taken("float bfeNoise3(vec3 p){return p.x;}"));
+        // The desktop form changes the version line and nothing else.
+        assert_eq!(super::to_desktop_glsl("#version 300 es\nfloat bfeNoise3(vec3 p){return p.x;}\n", false), "#version 330 core\nfloat bfeNoise3(vec3 p){return p.x;}\n");
     }
     use super::*;
     #[test]
@@ -722,6 +827,38 @@ mod tests {
         assert!(out.contains("mat4 boneMatY = mat4( 0.0 ); if ( skinWeight.y != 0.0 ) boneMatY = getBoneMatrix( skinIndex.y );"));
     }
     #[test]
+    fn every_2004_actor_colour_program_fades_by_its_row() {
+        let mut faded = 0;
+        for spec in crate::programs::specs() {
+            if !matches!(spec.kind, Kind::Skinned | Kind::Rigid) {
+                continue;
+            }
+            let source = format!("{}{}", spec.fragment_prefix, spec.fragment.concat());
+            // The extended actor programs write the same output and declare `bfeFade`
+            // themselves (the next test); the 2004 programs are the ones without it.
+            if !source.contains("pc_fragColor = color;") || source.contains("bfeFade") {
+                continue;
+            }
+            let out = rewrite(&source, Stage::Fragment, spec.kind).unwrap();
+            assert!(out.contains("float bfeFade;\n") && !out.contains("uniform float bfeFade;"), "{}", spec.key);
+            assert!(out.contains(&format!("bfeFade = bfeTexel({}).w;", ROW_EXTRA + 3)), "{}: read from the row", spec.key);
+            assert!(out.contains("color.a * (1.0 - bfeFade)"), "{}", spec.key);
+            faded += 1;
+        }
+        // As many as when the sources still wrote three's `gl_FragColor`: 304 programs.
+        assert!(faded >= 304, "the 2004 actor colour programs: {faded}");
+        // No actor colour program is left without a fade: each takes it here or declares it.
+        for spec in crate::programs::specs() {
+            if !matches!(spec.kind, Kind::Skinned | Kind::Rigid) {
+                continue;
+            }
+            let source = format!("{}{}", spec.fragment_prefix, spec.fragment.concat());
+            let out = rewrite(&source, Stage::Fragment, spec.kind).unwrap();
+            assert!(!source.contains("pc_fragColor = color;") || out.contains("bfeFade"), "{}", spec.key);
+            assert!(!out.contains("gl_FragColor"), "{}: three's old output name", spec.key);
+        }
+    }
+    #[test]
     fn an_extended_actor_takes_its_soldier_fade_from_its_row() {
         // The record's EXTRA + 15 (instances::REC_FADE): texel 3 of the extras, its last component.
         assert_eq!(crate::instances::REC_FADE - crate::instances::REC_EXTRA, 3 * 4 + 3);
@@ -733,5 +870,26 @@ mod tests {
             let applied = out.find("color.a *= 1.0 - bfeFade;").expect("the fade applies to the output");
             assert!(applied < out.rfind("pc_fragColor = color;").unwrap(), "{kind:?}: before the output is written");
         }
+    }
+    #[test]
+    fn a_map_shadow_leaves_an_extended_unit_the_sun_where_the_map_gives_no_ambient() {
+        // Coruscant's light for a unit is all in its shade regions: outside them its ambient is
+        // black, and a unit in a doorway's shadow had nothing left to be seen by. The share of
+        // the sun a map shadow takes is scaled by the ambient the map gives, after the shade
+        // regions have had their say and before the sun's term reads it.
+        let source = include_str!("../shaders/actors/ext-actor.frag");
+        let regions = source.find("if (shadowReg < 0) sunShadowFactor = mix(shadow, 1.0, bfeShadeW);").expect("the shade regions' rule");
+        let given = source.find("float bfeAmbientGiven = max(max(ambientTop.r, max(ambientTop.g, ambientTop.b)), max(ambientBottom.r, max(ambientBottom.g, ambientBottom.b)));")
+            .expect("the ambient the map gives");
+        let scaled = source.find("sunShadowFactor = mix(1.0, sunShadowFactor, clamp(bfeAmbientGiven * 5.0, 0.0, 1.0));").expect("the scaled shadow");
+        let sun = source.find("vec3 direct = sunLit * sunColor * sunScale * sunShadowFactor * dir0Scale;").expect("the sun's term");
+        assert!(regions < given && given < scaled && scaled < sun);
+        // The rule as numbers: no ambient, no map shadow on the unit; a fifth of white or more,
+        // the whole shadow.
+        let kept = |ambient: f64, shadow: f64| 1. + (shadow - 1.) * (ambient * 5.).clamp(0., 1.);
+        assert_eq!(kept(0., 0.), 1.);
+        assert_eq!(kept(0.2, 0.), 0.);
+        assert_eq!(kept(0.6, 0.25), 0.25);
+        assert!((kept(0.1, 0.) - 0.5).abs() < 1e-12);
     }
 }

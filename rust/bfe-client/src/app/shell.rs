@@ -1,5 +1,6 @@
 //! Native front-end host over the existing shell and options screen stacks.
 
+mod loading_art;
 mod map_load;
 use crate::{
     app::{
@@ -136,7 +137,7 @@ pub fn host_options_from_shell(cfg: &HostConfig) -> HostOptions {
         } else {
             bfe_desktop::host::TeamAssignment::PlayerSelect
         }),
-        name: cfg.server_name.clone(),
+        name: bfe_shell::screens::clip_server_name(&cfg.server_name),
         mode: if cfg.lan_only {
             HostMode::Lan
         } else {
@@ -173,6 +174,10 @@ pub fn host_options_from_shell(cfg: &HostConfig) -> HostOptions {
         // The game's start values (0, On) write nothing, so the server's config stays as it was.
         min_players: Some(value(s, "minPlayers").max(0) as u32).filter(|n| *n > 0),
         show_names: (value(s, "nameTags") == 1).then_some(false),
+        // Off (the game's start) writes nothing; seconds reach the server's spawnProtection.
+        spawn_protection: Some(value(s, "spawnProtection").clamp(0, 10) as u8).filter(|n| *n > 0),
+        // The game's 15 s writes nothing; other seconds reach the server's spawnWave.
+        spawn_wave: Some(value(s, "spawnWave").clamp(0, 30) as u8).filter(|n| *n != 15),
         // In the server's environment only (`bfe_desktop::host::PASSWORD_ENV`).
         password: bfe_desktop::host::HostPassword::new(cfg.password.reveal()),
         ..HostOptions::default()
@@ -564,6 +569,27 @@ fn movie_game_candidates(content_dir: &Path, settings: &AppSettingsStore) -> Vec
     candidates
 }
 
+/// The 2005 game's menu movies: its archives, named by the list its preparation wrote
+/// (`swbf2/.content/movies/manifest.json`). Empty when the 2005 game is not here or that list is
+/// not prepared yet (the menu then plays the 2004 game's movies, as before).
+fn open_movies_2005(content_dir: &Path, settings: &AppSettingsStore) -> bfe_shell::movies::MovieLibrary {
+    let family = bfe_family::GameFamily::Swbf2;
+    let listed = bfe_content::layout::family_dir(content_dir, family).join("movies/manifest.json");
+    if !listed.is_file() {
+        return Default::default();
+    }
+    let library = bfe_shell::movies::MovieLibrary::open(
+        family,
+        Some(content_dir),
+        &movie_game_candidates_for(content_dir, family, settings),
+    );
+    match library.game_dir() {
+        Some(game) => eprintln!("Movies: 2005 menu movies: {} in {}", library.backdrop().len(), game.display()),
+        None => eprintln!("Movies: the 2005 game's movie archives were not found; the menus play the 2004 movies"),
+    }
+    library
+}
+
 /// The movie search for `family`: the 2004 game's is [`movie_game_candidates`] itself.
 fn movie_game_candidates_for(
     content_dir: &Path,
@@ -649,6 +675,9 @@ pub struct ShellHost {
     told_mods_off: std::collections::BTreeSet<String>,
     /// The front end's movies for 2004 (`swbf1`), in the player's own game archives.
     pub(super) movie_library: bfe_shell::movies::MovieLibrary,
+    /// The 2005 game's menu movies (`swbf2`), once its preparation has listed them: the backdrop's
+    /// sides follow which of the two games have movies (`page_backdrop::plan`).
+    movie_library_2005: bfe_shell::movies::MovieLibrary,
     pub movies: bfe_shell::movies::MoviePlayer,
     right_movies: bfe_shell::movies::MoviePlayer,
     backdrop: super::page_backdrop::PageBackdrop,
@@ -708,6 +737,16 @@ pub struct ShellHost {
     /// The main menu's update line under the version line (app/updates.rs): empty, or what the
     /// updater does ("DOWNLOADING PREVIEW 396: 12 OF 31 MB").
     pub update_line: String,
+    /// Grouped release headlines displayed on Options > UPDATES (title, NEW and BUG FIXES).
+    pub(super) updates_notes: Option<(String, bfe_desktop::update::service::ReleaseNotes)>,
+    /// Pending vertical scroll request for a release-notes popup (`Some(0.0)` resets to top).
+    pub(super) popup_scroll_delta: Option<f32>,
+    /// Pending vertical scroll request for Options > UPDATES (`Some(0.0)` resets to top).
+    pub(super) options_scroll_delta: Option<f32>,
+    /// Mirrored from `OptionsModel`: whether the Options > UPDATES panel has more content below.
+    pub(super) options_can_scroll_down: bool,
+    /// Mirrored from `OptionsModel`: whether the Options > UPDATES panel is scrolled into notes.
+    pub(super) options_scrolled_into_notes: bool,
     /// An Options > UPDATES request for the window app ("updates", "update-check" ...).
     pub update_request: Option<String>,
     blur: super::page_blur::PageBlur,
@@ -728,6 +767,11 @@ pub struct ShellHost {
     pub loading_frames: u64,
     pub loading_peak_ms: f64,
     pub(super) loading_overlay: Option<(String, String)>,
+    /// The interface overlay writes the planet screen's name and word (no bitmap lettering).
+    pub(super) loading_vector: bool,
+    /// The loading word's painted width as the overlay measured it, in 2005 frame units.
+    pub(super) loading_word_width: f32,
+    loading_art: loading_art::LoadingArt,
     battle_loading_started: Instant,
     // The map whose loading pictures are in `textures.loading_stages`, and
     // their GL textures: one map's at a time (four 1024-pixel images).
@@ -765,6 +809,11 @@ fn finish_battle_options(
 }
 
 impl ShellHost {
+    /// The graphics driver's name of this computer's adapter, for a fault's log.
+    pub(crate) fn gpu_renderer(&self) -> &str {
+        &self.gpu_renderer
+    }
+
     /// Initializes the front-end GL pass with a built-in fallback font so the
     /// startup loader can render immediately before `common.json` is loaded.
     pub fn new(
@@ -844,6 +893,7 @@ impl ShellHost {
             session_note: None,
             told_mods_off: std::collections::BTreeSet::new(),
             movie_library: Default::default(),
+            movie_library_2005: Default::default(),
             movies: Default::default(),
             right_movies: Default::default(),
             backdrop: Default::default(),
@@ -872,6 +922,11 @@ impl ShellHost {
             page: bfe_shell::page::Page::new(Font::default(), Font::default()),
             steam_offer: SteamOfferState::default(),
             update_line: String::new(),
+            updates_notes: None,
+            popup_scroll_delta: None,
+            options_scroll_delta: None,
+            options_can_scroll_down: false,
+            options_scrolled_into_notes: false,
             update_request: None,
             last_page_click: None,
             fonts,
@@ -892,6 +947,9 @@ impl ShellHost {
             loading_frames: 0,
             loading_peak_ms: 0.,
             loading_overlay: None,
+            loading_vector: false,
+            loading_word_width: 0.,
+            loading_art: Default::default(),
             battle_loading_started: Instant::now(),
             stage_map: None,
             pattern: None,
@@ -988,6 +1046,7 @@ impl ShellHost {
     ) -> Result<(), String> {
         let mut retired = std::mem::take(&mut self.content_textures);
         retired.extend(self.stage_map.take().into_iter().flat_map(|(_, made)| made));
+        self.loading_art.forget_stock();
         let made = std::cell::RefCell::new(Vec::new());
         let mods_dir = settings.paths.user_data.join("mods");
         let swbf1_root = bfe_content::mods::shell_content_root(
@@ -1171,6 +1230,9 @@ impl ShellHost {
         let about = AboutInfo::from_content_dir(&family_dir, release.as_deref());
         let mut app = ShellApp::new(data.clone(), Some(&about));
         settings.apply_to_shell_app(&mut app);
+        // A game never chosen is not mentioned on the version line.
+        app.set_added_games([bfe_family::GameFamily::Swbf1, bfe_family::GameFamily::Swbf2]
+            .map(|family| settings.desktop.game_dir_for(family).is_some()));
 
         // Start front-end shell audio mixer and queue initial transition cues.
         let mut shell_audio = ShellAudioMixer::new(&data, Some(&family_dir));
@@ -1198,7 +1260,12 @@ impl ShellHost {
             Some(game) => eprintln!("Movies: {} archives in {}", self.movie_library.archive_count(), game.display()),
             None => eprintln!("Movies: no game folder with Movies/shell.mvs found; the menus play without movies"),
         }
-        self.backdrop.start(&self.movie_library,&mut self.movies,&mut self.right_movies);
+        self.movie_library_2005 = open_movies_2005(content_dir, settings);
+        self.backdrop.start(
+            [&self.movie_library, &self.movie_library_2005],
+            &mut self.movies,
+            &mut self.right_movies,
+        );
         self.movie_clock = std::time::Instant::now();
         self.app = app;
         self.read_mod_status(&settings.paths.user_data.join("mods"));
@@ -1435,6 +1502,7 @@ impl ShellHost {
                 packaged: true,
                 project_root,
                 resources_path: None,
+                baked_icon: bfe_desktop::icon::current(&bfe_desktop::paths::user_data_dir()),
             },
             home,
         )
@@ -1545,6 +1613,19 @@ impl ShellHost {
     /// Resolves the localized planet title (`planet_name`) and loading prompt string
     /// (`data.load.text`), resets `self.loading_time = 0.0`, and schedules the loading
     /// screen sound effects (`loading_timeline.sounds()`) on `ShellAudioMixer`.
+    /// The 2005 game's list of menu movies may have come in (the menu's background run finished):
+    /// opens it again and moves the backdrop's sides to what is prepared now, without a restart.
+    pub(super) fn refresh_backdrop(&mut self, settings: &AppSettingsStore) {
+        let Some(content_dir) = self.content_dir.clone() else {
+            return;
+        };
+        self.movie_library_2005 = open_movies_2005(&content_dir, settings);
+        let libraries = [&self.movie_library, &self.movie_library_2005];
+        if self.backdrop.follow(libraries, &mut self.movies, &mut self.right_movies) {
+            eprintln!("Movies: the menu's sides follow the games prepared now");
+        }
+    }
+
     /// A battle shows no menu movie: its decoder threads end and their frames are freed until
     /// the menus are back (`step_and_draw` resumes them).
     fn suspend_movies(&mut self) {
@@ -1666,6 +1747,18 @@ impl ShellHost {
     /// Shows `map_id`'s planet on a loading screen already under way, once an online server has
     /// said which battle it runs. The loading clock and its sounds carry on, so the screen keeps
     /// its fixed length.
+    /// An online join whose server has not yet said which battle it runs: the window stays black
+    /// (the battle may be the other game's, with a loading screen of its own).
+    pub(crate) fn loading_map_unknown(&self) -> bool {
+        self.loading_map.as_deref() == Some("")
+    }
+
+    /// The server's battle is known, though its own loading screen could not be shown: the one
+    /// up stays, in sight.
+    pub(crate) fn name_loading_map(&mut self, map_id: &str) {
+        self.loading_map = Some(map_id.to_string());
+    }
+
     pub fn retarget_map_loading(&mut self, map_id: &str) {
         if self.stage_map.as_ref().is_some_and(|(id, _)| id == map_id) {
             return;
@@ -1680,6 +1773,7 @@ impl ShellHost {
         self.suspend_movies();
         self.loading_map = Some(map_id.to_string());
         self.load_map_pictures(map_id);
+        self.prepare_loading_art();
         self.loading_text = self
             .app
             .data
@@ -1710,8 +1804,12 @@ impl ShellHost {
                 self.app.settings.interface_volume,
             );
             mixer.fade_bus("shellmusic", 0., 0.1);
-            let start = mixer.current_time() + bfe_shell::loading::LEAD;
-            mixer.schedule_loading_plan(&sounds, start);
+            // An online join before the server has named its battle: no planet sounds yet (the
+            // battle may be the other game's); they start with the named map's screen.
+            if !map_id.is_empty() {
+                let start = mixer.current_time() + bfe_shell::loading::LEAD;
+                mixer.schedule_loading_plan(&sounds, start);
+            }
         }
         self.battle_loading_started = Instant::now();
         eprintln!(
@@ -1759,7 +1857,10 @@ impl ShellHost {
         let kind = self.battle_loading_kind;
         // The overlay's tilted word belongs to the 2004 disk; only the
         // planet screen asks it to draw.
-        self.loading_overlay = planet_overlay(kind, &self.loading_planet, &self.loading_text);
+        let skin = self.loading_art.skin(&self.app.settings.menu_theme, self.textures.get("load_led_0"));
+        self.loading_vector = skin.lettering(&self.fonts).is_none();
+        self.loading_overlay =
+            planet_overlay(kind, &skin.cased(&self.loading_planet), &skin.cased(&self.loading_text));
         draw_loading_screen(
             &mut self.batch,
             &self.fonts,
@@ -1770,7 +1871,7 @@ impl ShellHost {
             self.loading_time,
             &self.loading_planet,
             &self.loading_text,
-            LookId::from_theme(Some(&self.app.settings.menu_theme)),
+            skin,
             w,
             h,
         );
@@ -1784,8 +1885,17 @@ impl ShellHost {
         let at = self.loading_timeline.at(self.loading_time);
         let w = self.layout_size[0] as f64;
         let h = self.layout_size[1] as f64;
-        let status = format!("STARTING HOSTED SERVER: {server_name}");
-        self.loading_overlay = Some((self.loading_planet.clone(), status.clone()));
+        // The status is one line across the loading picture: a long name ends in an ellipsis.
+        let shown: String = if server_name.chars().count() > 32 {
+            format!("{}\u{2026}", server_name.chars().take(31).collect::<String>().trim_end())
+        } else {
+            server_name.to_string()
+        };
+        let status = format!("STARTING HOSTED SERVER: {shown}");
+        self.prepare_loading_art();
+        let skin = self.loading_art.skin(&self.app.settings.menu_theme, self.textures.get("load_led_0"));
+        self.loading_vector = skin.lettering(&self.fonts).is_none();
+        self.loading_overlay = Some((skin.cased(&self.loading_planet), status.clone()));
         draw_loading(
             &mut self.batch,
             &self.fonts,
@@ -1794,7 +1904,7 @@ impl ShellHost {
             self.loading_time,
             &self.loading_planet,
             &status,
-            LookId::from_theme(Some(&self.app.settings.menu_theme)),
+            skin,
             w,
             h,
         );
@@ -1819,10 +1929,10 @@ impl ShellHost {
         if self.browser.poll() || (self.browser_page() && self.page.browser.source.is_none()) {
             self.sync_page_browser();
         }
-        if dt.is_finite() && dt > 0.0 {
-            self.app.gate_elapsed += dt;
-            self.app.pulse_elapsed += dt;
-        }
+        // The menus' clocks and their music's: the silence after a track counts down to the next
+        // track (the clocks were stepped here by hand, the music's never, so the menus stayed
+        // silent after their first track).
+        self.app.tick(dt);
         if self.is_interface_options_active() {
             self.sync_options_controller(settings);
             if dt.is_finite() && dt > 0.0 {
@@ -1854,9 +1964,10 @@ impl ShellHost {
         // Movie timestamps use wall time, independent of the simulation/UI dt clamp. Time the menu was not
         // stepped (a battle, a file dialog, a stalled frame) is not playback time: taken whole it made the
         // backdrop race through that many seconds of film on the way back, at several times its speed.
+        let libraries = [&self.movie_library, &self.movie_library_2005];
         if std::mem::take(&mut self.movies_suspended) {
-            self.movies.resume(&self.movie_library);
-            self.right_movies.resume(&self.movie_library);
+            self.movies.resume(self.backdrop.library(0, libraries));
+            self.right_movies.resume(self.backdrop.library(1, libraries));
             self.preview_movies.resume(&self.movie_library);
         }
         let screen = self.app.current_screen();
@@ -1868,7 +1979,7 @@ impl ShellHost {
         let movie_dt = now.duration_since(self.movie_clock).as_secs_f64().min(MOVIE_STEP_MAX);
         self.movie_clock = now;
         trace_movie_rate(&mut self.movie_trace, self.movies.stats.decoded + self.right_movies.stats.decoded, now);
-        self.backdrop.update(&self.movie_library,movie_dt,&mut self.movies,&mut self.right_movies);
+        self.backdrop.update(libraries, movie_dt, &mut self.movies, &mut self.right_movies);
         self.preview_movies.update(&self.movie_library, movie_dt);
         if std::mem::take(&mut self.movies.intro_ended) {
             let (_, events) = self.app.media.finish_intro(None);
@@ -2084,6 +2195,8 @@ impl ShellHost {
         self.browser.privacy_accepted = !self.app.mp_needs_notice;
         let _ = settings.capture_from_shell_app(&self.app);
 
+        // Menu tracks that came to their end (or could not be played): the music cycle moves on.
+        let mut ended = Vec::new();
         if !sounds.is_empty() || !media.is_empty() {
             if let Ok(mut guard) = audio_router.shell.lock() {
                 if let Some(mixer) = guard.as_mut() {
@@ -2097,12 +2210,17 @@ impl ShellHost {
                         mixer.play(snd);
                     }
                     mixer.apply_media_events(&media, &self.app.data);
+                    ended = mixer.take_ended_music();
                 }
             }
         } else if let Ok(mut guard) = audio_router.shell.try_lock() {
             if let Some(mixer) = guard.as_mut() {
                 mixer.poll_preloads();
+                ended = mixer.take_ended_music();
             }
+        }
+        for handle in ended {
+            self.app.music_ended(handle);
         }
 
         if let Some(action) = self.app.take_action() {
@@ -2471,6 +2589,41 @@ impl ShellHost {
         if self.browser_page() && self.page_browser_key(key) {
             return self.flush_events(settings, audio_router);
         }
+        // Grouped release-notes popups (What's new and Update ready): Up, Down, PageUp, PageDown, Home and End
+        // scroll the notes list, while Left/Right/Tab switch buttons and Enter/Escape act or close.
+        if matches!(self.app.popup, Some(PopupState::Choice { notes: Some(_), .. })) {
+            match key {
+                "ArrowUp" | "w" | "W" => {
+                    self.popup_scroll_delta = Some(-48.0);
+                    return self.flush_events(settings, audio_router);
+                }
+                "ArrowDown" | "s" | "S" => {
+                    self.popup_scroll_delta = Some(48.0);
+                    return self.flush_events(settings, audio_router);
+                }
+                "PageUp" => {
+                    self.popup_scroll_delta = Some(-200.0);
+                    return self.flush_events(settings, audio_router);
+                }
+                "PageDown" => {
+                    self.popup_scroll_delta = Some(200.0);
+                    return self.flush_events(settings, audio_router);
+                }
+                "Home" => {
+                    self.popup_scroll_delta = Some(-10_000.0);
+                    return self.flush_events(settings, audio_router);
+                }
+                "End" => {
+                    self.popup_scroll_delta = Some(10_000.0);
+                    return self.flush_events(settings, audio_router);
+                }
+                "Tab" => {
+                    self.app.move_horizontal(if shift { -1 } else { 1 });
+                    return self.flush_events(settings, audio_router);
+                }
+                _ => {}
+            }
+        }
         if self.is_interface_options_active() {
             self.sync_options_controller(settings);
             if matches!(key, "ArrowLeft" | "ArrowRight")
@@ -2486,6 +2639,27 @@ impl ShellHost {
             if matches!(key, "ArrowLeft" | "ArrowRight") && self.updates_page_open() && self.updates_row_selected("automatic") {
                 self.update_request = Some("update-automatic".to_string());
                 return self.flush_events(settings, audio_router);
+            }
+            if self.updates_page_open() && self.updates_notes.is_some() {
+                match key {
+                    "PageDown" => {
+                        self.options_scroll_delta = Some(180.0);
+                        return self.flush_events(settings, audio_router);
+                    }
+                    "PageUp" => {
+                        self.options_scroll_delta = Some(-180.0);
+                        return self.flush_events(settings, audio_router);
+                    }
+                    "ArrowDown" if self.updates_last_selectable_focused() && self.options_can_scroll_down => {
+                        self.options_scroll_delta = Some(72.0);
+                        return self.flush_events(settings, audio_router);
+                    }
+                    "ArrowUp" if self.updates_last_selectable_focused() && self.options_scrolled_into_notes => {
+                        self.options_scroll_delta = Some(-72.0);
+                        return self.flush_events(settings, audio_router);
+                    }
+                    _ => {}
+                }
             }
             self.options_ctrl.on_key_down(key, shift);
             self.flush_options_controller(settings);
@@ -3349,6 +3523,17 @@ mod multiplayer_form_tests {
         assert_eq!(options.effective_rotation(), vec!["swbf1/moss:all:conquest", "swbf2/dune7:gcw:eli"]);
         assert_eq!(options.bots.as_deref(), Some("classic"));
         assert_eq!((options.friendly_fire, options.max_players, options.ai_units_per_team), (Some(false), 12, Some(8)));
+        // Spawn protection: Off writes nothing; seconds reach the server.
+        assert_eq!(options.spawn_protection, None);
+        set(&mut cfg.settings, "spawnProtection", 5);
+        assert_eq!(options.spawn_wave, None);
+        set(&mut cfg.settings, "spawnWave", 5);
+        assert_eq!(host_options_from_shell(&cfg).spawn_wave, Some(5));
+        set(&mut cfg.settings, "spawnWave", 0);
+        assert_eq!(host_options_from_shell(&cfg).spawn_wave, Some(0));
+        set(&mut cfg.settings, "spawnWave", 15);
+        assert_eq!(host_options_from_shell(&cfg).spawn_protection, Some(5));
+        set(&mut cfg.settings, "spawnProtection", 0);
         // The mode pages: limits as shown; a mode's AI units only once changed on its page.
         assert_eq!((options.mode_rules.conquest_timer, options.mode_rules.conquest_reinforcements, options.mode_rules.hunt_timer), (Some(0), Some(100), Some(5)));
         assert_eq!((options.mode_rules.conquest_ai_units, options.mode_rules.assault_ai_units), (None, None));

@@ -63,6 +63,11 @@ pub(crate) fn fx() -> Option<Vec<String>> {
     Some(list.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect())
 }
 
+/// `heroAtTime=S`: the battle's hero unlocks by time, after S seconds.
+pub(crate) fn hero_seconds() -> Option<u32> {
+    value("heroAtTime")?.parse().ok()
+}
+
 /// The battle's seed, when `BFE_BENCH` names one.
 pub fn seed() -> Option<u32> {
     value("seed")?.parse().ok()
@@ -72,6 +77,42 @@ pub(super) fn mission_ai_units_per_team() -> Result<Option<u32>, String> {
     value("aiUnitsPerTeam")
         .map(|s| s.parse().map_err(|_| "invalid mission AI units per team".to_string()))
         .transpose()
+}
+
+/// `reinf=PERCENT`: a 2005 battle starts with that share of its reinforcements, as a
+/// server's `reinf` does, so a still of the end screens does not take a whole battle.
+pub(super) fn reinforcement_percent() -> Option<u32> {
+    value("reinf")?.parse().ok().filter(|n| (1..=1000).contains(n))
+}
+
+/// The `bench: teams` line: the player's team and each team's counts by team number, as the
+/// battle itself has them (the world's in Instant Action, the server's as received online),
+/// not as any screen arranges them. A 2005 battle's mission counts, then every battle's
+/// published tickets, end and loser.
+fn teams_line(battle: &BattleController) -> String {
+    use std::fmt::Write as _;
+    let receiver = battle.authority.receiver();
+    let side = |team| battle.spawn_port.team_facts(team).map(|facts| facts.side).unwrap_or_default();
+    let mut line = format!("own={} sides={},{}", receiver.own.team, side(1), side(2));
+    if let Some(view) = receiver.mission_view.as_deref() {
+        let count = |n: Option<i32>| n.map_or_else(|| "-".to_string(), |n| n.to_string());
+        let _ = write!(
+            line,
+            " reinforcements={},{} points={},{} showPoints={},{} outcome={:?}",
+            count(view.reinforcements[0]),
+            count(view.reinforcements[1]),
+            view.score.teams[0],
+            view.score.teams[1],
+            view.show_points[0],
+            view.show_points[1],
+            view.score.outcome,
+        );
+    }
+    if let Some(scene) = battle.scene.online.as_ref() {
+        let hud = &scene.hud;
+        let _ = write!(line, " tickets={},{} over={} loser={}", hud.teams[1][0].ceil(), hud.teams[2][0].ceil(), hud.over, hud.loser);
+    }
+    line
 }
 
 /// A fixed drawn view for map comparisons; simulation and player input stay live.
@@ -119,6 +160,10 @@ pub(super) fn capture_world(
     let mut view = *camera.snapshot();
     if !apply_view(&mut view) {
         return Err("world capture needs a valid view file".into());
+    }
+    // `terrain=original`: the capture with Terrain detail on Original (a capture reads no player settings).
+    if value("terrain").as_deref() == Some("original") {
+        scene.set_material_detail(true, false);
     }
     if scene.is_swbf2() {
         scene.apply_authored_planes(&mut view);
@@ -342,9 +387,14 @@ pub struct Bench {
     // `respawn=SECONDS`: the pause menu's RESPAWN that long after the spawn, once (the death and the screen
     // reopening behind the death camera).
     respawn: Option<f64>,
+    // `respawns=N`: the RESPAWN of `respawn` in N lives instead of one, each timed from that life's start
+    // (with `again=1`, a team that spends its reinforcements on the player alone).
+    respawns: u32,
     // `again=1`: spawn again, the same way, whenever the spawn screen opens after a death.
     again: bool,
     alive_since: Option<std::time::Instant>,
+    // The last `bench: teams` line: the battle's own counts by team number, written when they change.
+    teams: String,
     // `cycle=SECONDS`: that long after each spawn, write a `bench: memory` line and leave the battle
     // the way `how` names: `restart` (pause menu RESTART MISSION), `end` (the end screen's DONE, the
     // playlist's next battle) or `menu` (QUIT to the main menu, 5 s there, then the battle again).
@@ -355,6 +405,17 @@ pub struct Bench {
     // `frames=PATH`: one line per drawn frame: wall ms, spawn screen open, picked class, picked post.
     frames: Option<BufWriter<File>>,
     waiting: &'static str,
+    // `then=MAP`: a second battle in the playlist, after `map` (the end screen's DONE goes there).
+    then: Option<String>,
+    // `join=HOST:PORT`: join that server by Direct Connect instead of starting Instant Action.
+    join: Option<String>,
+    // `quit=N,SECONDS`: QUIT to the main menu that long after the N-th battle (from 1) starts.
+    quit: Option<(u32, f64)>,
+    // `end=SECONDS`: a 2004 battle's end screens come up that long after it starts.
+    end: Option<f64>,
+    // Battles seen so far, and the last one's elapsed seconds (a smaller one is a new battle).
+    seen: u32,
+    seen_elapsed: f64,
     out: Option<BufWriter<File>>,
     tick: f64,
 }
@@ -379,8 +440,10 @@ impl Bench {
             spawned: false,
             hold: value("hold").is_some(),
             respawn: value("respawn").and_then(|s| s.parse().ok()),
+            respawns: value("respawns").and_then(|s| s.parse().ok()).unwrap_or(1).max(1),
             again: value("again").is_some(),
             alive_since: None,
+            teams: String::new(),
             cycle: value("cycle").and_then(|s| s.parse().ok()).map(|seconds| {
                 let how = match value("how").as_deref() {
                     Some("end") => "end",
@@ -393,6 +456,15 @@ impl Bench {
             at_menu: None,
             frames: value("frames").and_then(|path| File::create(path).ok().map(BufWriter::new)),
             waiting: "",
+            then: value("then"),
+            join: value("join"),
+            quit: value("quit").and_then(|s| {
+                let (n, seconds) = s.split_once(',')?;
+                Some((n.parse().ok()?, seconds.parse().ok()?))
+            }),
+            end: value("end").and_then(|s| s.parse().ok()),
+            seen: 0,
+            seen_elapsed: f64::INFINITY,
             out,
             tick: f64::NAN,
         })
@@ -412,11 +484,28 @@ impl Bench {
         if std::mem::replace(&mut self.launched, true) {
             return None;
         }
+        if let Some(target) = &self.join {
+            use bfe_shell::screens::{direct_connect_entry, resolve_server_join, MultiplayerKind};
+            return match direct_connect_entry(target) {
+                Ok(server) => Some(ShellTransition::StartOnline(resolve_server_join(&server, MultiplayerKind::Lan, "BENCH"))),
+                Err(error) => {
+                    eprintln!("bench: {error}");
+                    None
+                }
+            };
+        }
         let era = self.era.clone().or_else(|| {
             self.side.as_deref().map(|side| if matches!(side, "all" | "imp") { "gcw" } else { "cw" }.to_string())
         });
         #[cfg(not(target_os = "android"))]
-        let request = if bfe_family::swbf2::is_entry(&self.map) {
+        let request = if let Some(then) = &self.then {
+            super::script::script_request(&self.map).and_then(|first| {
+                let second = super::script::script_request(then)?;
+                let mut entries = first.playlist.map(|p| p.entries).unwrap_or_default();
+                entries.extend(second.playlist.map(|p| p.entries).unwrap_or_default());
+                BattleRequest::from_rotation(None, None, entries, 0, false)
+            })
+        } else if bfe_family::swbf2::is_entry(&self.map) {
             super::script::script_request(&self.map)
         } else {
             BattleRequest::single(self.map.as_str(), era)
@@ -434,6 +523,26 @@ impl Bench {
 
     /// `captured`: the window holds the mouse, so its motion turns the player.
     pub fn step_battle(&mut self, battle: &mut BattleController, captured: bool) {
+        if battle.elapsed_s < self.seen_elapsed {
+            self.seen += 1;
+            // A battle left while the screen fades keeps running a moment: its timer does not carry over.
+            self.alive_since = None;
+            eprintln!("bench: battle {} started map={}", self.seen, battle.map_id());
+        }
+        self.seen_elapsed = battle.elapsed_s;
+        let teams = teams_line(battle);
+        if teams != self.teams {
+            eprintln!("bench: teams {teams}");
+            self.teams = teams;
+        }
+        if self.end.is_some_and(|seconds| self.seen == 1 && battle.elapsed_s >= seconds) {
+            battle.force_victory();
+        }
+        if let Some((n, seconds)) = self.quit.filter(|(n, s)| *n == self.seen && battle.elapsed_s >= *s) {
+            self.quit = None;
+            eprintln!("bench: quit to the menu in battle {n} after {seconds} s");
+            battle.pause_menu.leaving = Some(bfe_battle_ui::pause::menu::LeavingRecord { url: String::new(), why: "quit" });
+        }
         let alive = matches!(&battle.authority, BattleAuthority::InstantAction { receiver, .. } if receiver.own.alive);
         if self.again && self.spawned && battle.spawn_ctrl.is_open() && !alive {
             self.spawned = false;
@@ -449,11 +558,22 @@ impl Bench {
         }
         if self.spawned && !battle.spawn_ctrl.is_open() {
             if let Some(after) = self.respawn {
-                let since = *self.alive_since.get_or_insert_with(std::time::Instant::now);
-                if since.elapsed().as_secs_f64() >= after {
-                    self.respawn = None;
-                    battle.pause_menu.respawn_triggered += 1;
-                    eprintln!("bench: respawn requested");
+                if self.respawns > 1 && !battle.authority.receiver().own.alive {
+                    // Between lives: the next one is timed from its own start.
+                    self.alive_since = None;
+                } else {
+                    let since = *self.alive_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed().as_secs_f64() >= after {
+                        if self.respawns > 1 {
+                            self.alive_since = None;
+                        }
+                        self.respawns = self.respawns.saturating_sub(1);
+                        if self.respawns == 0 {
+                            self.respawn = None;
+                        }
+                        battle.pause_menu.respawn_triggered += 1;
+                        eprintln!("bench: respawn requested");
+                    }
                 }
             }
         }
@@ -631,6 +751,20 @@ impl Bench {
         write!(out, r#","mount":{},"vehicle":{},"flight":{}"#,
             serde_json::to_string(&own.mount)?, own.vehicle, serde_json::to_string(&own.flight)?)?;
         write!(out, ",\"towLines\":{}", battle.scene.bridge.r.frames.line_counts[2])?;
+        // The post the player may change unit at now, and his own hero offer (class, taken).
+        let offer = receiver.mission_view.as_deref().and_then(|o| {
+            let (place, _) = o.local_character?;
+            o.hero_offers.iter().find(|s| s.place == place).map(|s| (s.class.clone(), s.taken))
+        });
+        write!(
+            out,
+            r#","postChange":{},"changeRefused":{},"heroOffer":{}"#,
+            serde_json::to_string(&battle.change_unit_post())?,
+            serde_json::to_string(&battle.change_refused())?,
+            serde_json::to_string(&offer)?,
+        )?;
+        let near = battle.scene.online.as_ref().and_then(|scene| scene.hud.nearest_own_post(own.team, own.position));
+        write!(out, r#","postNear":{}"#, serde_json::to_string(&near)?)?;
         if let Some((id, generation, _)) = own.mount {
             if let Some(angles) = battle.scene.online.as_ref().and_then(|scene| scene.hulls.seat_angles((id, generation))) {
                 write!(out, r#","mountPose":{}"#, angles)?;

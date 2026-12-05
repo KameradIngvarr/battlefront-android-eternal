@@ -287,9 +287,36 @@ class ExtractSwbf2Tests(unittest.TestCase):
         self.assertEqual((extract_swbf2.collision_cleared(wall), extract_swbf2.collision_cleared(None)), (0, 0))
         meshes = {"veil": [([(0, 0, 0), (4, 0, 0), (0, 4, 0)], [(0, 1, 2)], 0), ([(0, 0, 1), (4, 0, 1), (0, 4, 1)], [(0, 1, 2)], 0x11)]}
         polys = new_polys()
-        extract_swbf2._place_collision("veil", IDENTITY, meshes, {}, None, polys, 0x22)
+        extract_swbf2._place_collision("veil", IDENTITY, meshes, {}, None, polys, veil)
         extract_swbf2._place_collision("veil", IDENTITY, meshes, {}, None, polys)
         self.assertEqual(bytes(polys["masks"]), bytes([0x1D, 0x11, 0, 0x11]))
+
+    def test_soldiers_meet_only_the_pieces_their_class_names_and_not_vehicle_only_pieces(self):
+        import extract_swbf2
+        from extract import new_polys
+        from xform import IDENTITY
+        box = lambda name: {"name": name, "kind": 4, "size": [1.0, 1.0, 1.0], "matrix": IDENTITY, "mask": 0}
+        meshes = {"street": [([(0, 0, 0), (4, 0, 0), (0, 4, 0)], [(0, 1, 2)], 0)]}
+        shapes = {"street": [box("p_cube"), box("p_cube1")], "planter": [box("p_vehicle_1"), box("p_rim")]}
+        # A building whose street boxes stop vehicles only; soldiers and shots meet its mesh.
+        street = {"props": [("VehicleCollision", "p_cube"), ("VehicleCollision", "p_cube1"),
+                            ("SoldierCollision", "collisionmesh"), ("OrdnanceCollision", "CollisionMesh")]}
+        polys = new_polys()
+        extract_swbf2._place_collision("street", IDENTITY, meshes, shapes, None, polys, street)
+        masks = bytes(polys["masks"])
+        self.assertEqual(masks[0], 0x3F & ~0x02)
+        self.assertEqual(set(masks[1:]), {0x3F & ~0x11})
+        # A planter whose vehicle box is for vehicles only: soldiers and shots meet the rest, vehicles that box alone.
+        planter = {"props": [("VehicleCollisionOnly", "p_vehicle_1"), ("VehicleCollisionOnly", "p_missing")]}
+        polys = new_polys()
+        extract_swbf2._place_collision("planter", IDENTITY, {}, shapes, None, polys, planter)
+        per_box = len(polys["masks"]) // 2
+        self.assertEqual(set(polys["masks"][:per_box]), {0x3F & ~0x11})
+        self.assertEqual(set(polys["masks"][per_box:]), {0x3F & ~0x02})
+        # A class without collision lists keeps every piece as the archive has it.
+        polys = new_polys()
+        extract_swbf2._place_collision("planter", IDENTITY, {}, shapes, None, polys, {"props": [("GeometryName", "planter")]})
+        self.assertEqual(set(polys["masks"]), {0})
 
     def test_prop_joint_streams_use_matching_indices_and_weights(self):
         from extract_swbf2 import _write_prop_attributes
@@ -565,6 +592,36 @@ class ExtractSwbf2Tests(unittest.TestCase):
                 ("inv_aux_pod", 2),
             ],
         )
+
+    def test_large_cylinder_collision_stays_within_three_centimetres_of_its_radius(self):
+        from extract import new_polys
+        from extract_swbf2 import _place_collision
+        from xform import IDENTITY
+        from zero_world import CYLINDER
+
+        # Small cylinders keep 16 sides so small pillars do not inflate triangle counts.
+        small = new_polys()
+        _place_collision("post", IDENTITY, {}, {"post": [{"name": "p_post", "kind": CYLINDER, "size": (1.5, 4.0, 0.0), "matrix": IDENTITY, "mask": 19}]}, None, small)
+        small_verts = [(small["pos"][i], small["pos"][i + 1], small["pos"][i + 2]) for i in range(0, len(small["pos"]), 3)]
+        small_ring = {(round(x, 4), round(z, 4)) for x, y, z in small_verts if abs(y - 2.0) < 1e-3}
+        self.assertEqual(len(small_ring), 16)
+
+        # Large platform cylinders refine so inscribed chords stay within 3 cm of the authored radius.
+        polys = new_polys()
+        shapes = {"big_plat": [{"name": "p_disc", "kind": CYLINDER, "size": (90.0, 4.0, 0.0), "matrix": IDENTITY, "mask": 19}]}
+        _place_collision("big_plat", IDENTITY, {}, shapes, None, polys)
+
+        verts = [(polys["pos"][i], polys["pos"][i + 1], polys["pos"][i + 2]) for i in range(0, len(polys["pos"]), 3)]
+        top_ring = sorted(
+            {(round(x, 4), round(z, 4)) for x, y, z in verts if abs(y - 2.0) < 1e-3},
+            key=lambda p: math.atan2(p[1], p[0]),
+        )
+        min_apothem = min(
+            math.hypot(0.5 * (top_ring[i][0] + top_ring[(i + 1) % len(top_ring)][0]),
+                       0.5 * (top_ring[i][1] + top_ring[(i + 1) % len(top_ring)][1]))
+            for i in range(len(top_ring))
+        )
+        self.assertGreater(min_apothem, 89.95, f"chord apothem {min_apothem:.3f}m leaves a gap at a 90 m seam")
 
 
 if __name__ == "__main__":

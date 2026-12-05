@@ -12,7 +12,11 @@
 //   per frame in `ScoreboardInput::update`, whereas button clicks (`Done`, `Back`, `Details`,
 //   `Awards`) and double-clicking a row within `0.4s` (`DOUBLE_CLICK`) push immediate
 //   `ScoreboardAction` entries.
-// - `Enter` / `NumpadEnter` triggers a synthetic left-click at the current scoreboard cursor.
+// - `Enter` / `NumpadEnter` is the screen's accept: it presses what the pointer is on, as a
+//   click. In the 2004 game's end table that is the highlighted button and nothing else, its
+//   Back being DONE; here an accept with nothing under a pointer the player has moved, or from
+//   a keyboard alone, is `ScoreboardAction::Confirm`, which is DONE on the end table (on a 2005
+//   board, the page's own next step).
 
 use std::collections::HashSet;
 
@@ -39,6 +43,9 @@ pub enum ScoreboardHitTarget {
     Back,
     Details,
     Awards,
+    /// The 2005 network board's switch to the player list and to the team stats.
+    Players,
+    TeamStats,
 }
 
 impl ScoreboardHitTarget {
@@ -90,6 +97,8 @@ impl ScoreboardHitTarget {
             ScoreboardHitTarget::Back => "back::",
             ScoreboardHitTarget::Details => "details::",
             ScoreboardHitTarget::Awards => "awards::",
+            ScoreboardHitTarget::Players => "players::",
+            ScoreboardHitTarget::TeamStats => "teamstats::",
         }
     }
 }
@@ -105,6 +114,15 @@ pub enum ScoreboardAction {
     Back,
     Details,
     Awards,
+    Players,
+    TeamStats,
+    /// `Enter` (or a 2005 pad's confirm) with no control to press: the 2005 board takes it as the
+    /// page's own next step (DONE on its end table); the 2004 board as DONE on its end table and
+    /// nothing elsewhere.
+    Confirm,
+    /// The player list key pressed on an open board: on a 2005 battle's end screens it turns
+    /// between the team stats and the selected player's own, for the keyboard and pad.
+    Turn,
 }
 
 /// `Tab` hold-or-tap state machine (`TabHold`, `ScriptCB_CheckPlayerListDone`).
@@ -116,6 +134,8 @@ pub enum ScoreboardAction {
 pub struct TabHold {
     pub opened_at: f64,
     tapped: bool,
+    /// `Tab` was held since the table opened (the 2005 rule closes it on the release after that).
+    held_seen: bool,
 }
 
 impl TabHold {
@@ -123,6 +143,17 @@ impl TabHold {
     pub fn start(&mut self, now: f64) {
         self.opened_at = now;
         self.tapped = false;
+        self.held_seen = false;
+    }
+
+    /// The 2005 game's rule for one frame: the table shows while `Tab` is held, however short the press, and
+    /// closes as soon as a frame comes with `Tab` up after it was held. A table opened some other way (a script) stays.
+    pub fn step_held_only(&mut self, held: bool) -> bool {
+        if held {
+            self.held_seen = true;
+            return false;
+        }
+        self.held_seen
     }
 
     /// Whether the peek table was tapped (`Tab` released within `HOLD` seconds of opening).
@@ -192,6 +223,9 @@ pub struct ScoreboardInput {
     pub tab: TabHold,
     /// Cursor position in `1024xH` interface coordinates (warped to center on `reset()`).
     pub cursor: [f64; 2],
+    /// The pointer has been moved since the board opened: only then does `Enter` press what is
+    /// under it (it starts in the middle, where nothing was pointed at).
+    moved: bool,
     last_click: Option<LastClick>,
     /// Immediate button actions queued by `click()` for `ScoreboardController` to execute.
     pub actions: Vec<ScoreboardAction>,
@@ -214,6 +248,7 @@ impl ScoreboardInput {
             time: 0.0,
             tab: TabHold::default(),
             cursor: [W / 2.0, height / 2.0],
+            moved: false,
             last_click: None,
             actions: Vec::with_capacity(4),
         }
@@ -234,6 +269,7 @@ impl ScoreboardInput {
         self.actions.clear();
         self.last_click = None;
         self.cursor = [self.width / 2.0, self.height / 2.0];
+        self.moved = false;
     }
 
     /// Processes a key press or release (`key`).
@@ -248,7 +284,7 @@ impl ScoreboardInput {
         repeat: bool,
         act: bool,
         active: bool,
-        hit_fn: F,
+        mut hit_fn: F,
     ) -> bool
     where
         F: FnMut(f64, f64) -> Option<ScoreboardHitTarget>,
@@ -258,6 +294,10 @@ impl ScoreboardInput {
             return false;
         }
         self.held.insert(code.to_string());
+        if code == "Tab" {
+            // A press let go before the next frame (a quick tap, a slow frame) still counts as held.
+            self.tab.held_seen = true;
+        }
         if !act || !active {
             return false;
         }
@@ -267,12 +307,15 @@ impl ScoreboardInput {
             "PageUp" => self.pending.push(PendingScoreInput::TurnPage(-1)),
             "PageDown" => self.pending.push(PendingScoreInput::TurnPage(1)),
             "ArrowLeft" | "ArrowRight" => self.pending.push(PendingScoreInput::Flip),
-            // Non-repeat `Enter` synthesizes a left click at the current pointer position.
+            // A non-repeat `Enter` presses what a moved pointer is on, else accepts.
             "Enter" | "NumpadEnter" if !repeat => {
                 let (cx, cy) = (self.cursor[0], self.cursor[1]);
-                self.click(cx, cy, hit_fn);
+                if !self.moved || self.click(cx, cy, &mut hit_fn).is_none() {
+                    self.actions.push(ScoreboardAction::Confirm);
+                }
             }
             "Enter" | "NumpadEnter" => {}
+            "Tab" if !repeat => self.actions.push(ScoreboardAction::Turn),
             _ => {}
         }
         matches!(
@@ -292,8 +335,9 @@ impl ScoreboardInput {
     /// Moves the cursor in interface coordinates (`move`).
     #[inline]
     pub fn move_cursor(&mut self, x: f64, y: f64) {
-        self.cursor[0] = x.clamp(0.0, self.width);
-        self.cursor[1] = y.clamp(0.0, self.height);
+        let to = [x.clamp(0.0, self.width), y.clamp(0.0, self.height)];
+        self.moved |= to != self.cursor;
+        self.cursor = to;
     }
 
     /// Nudges the cursor by `(dx, dy)` in interface units (`nudge`).
@@ -368,6 +412,8 @@ impl ScoreboardInput {
             ScoreboardHitTarget::Back => self.actions.push(ScoreboardAction::Back),
             ScoreboardHitTarget::Details => self.actions.push(ScoreboardAction::Details),
             ScoreboardHitTarget::Awards => self.actions.push(ScoreboardAction::Awards),
+            ScoreboardHitTarget::Players => self.actions.push(ScoreboardAction::Players),
+            ScoreboardHitTarget::TeamStats => self.actions.push(ScoreboardAction::TeamStats),
         }
         Some(target)
     }

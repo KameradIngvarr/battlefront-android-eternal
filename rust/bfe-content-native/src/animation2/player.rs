@@ -127,6 +127,7 @@ pub struct Player {
     last_untumbled_root: Quaternion,
     phase: f64,
     backward: bool,
+    striding: bool,
     jump_dir: Option<Option<Direction>>,
     jump_count: u32,
     jump_started_tick: u32,
@@ -152,6 +153,7 @@ impl Player {
         self.last_untumbled_root = Quaternion::default();
         self.phase = 0.;
         self.backward = false;
+        self.striding = false;
         self.jump_dir = None;
         self.jump_count = 0;
         self.jump_started_tick = 0;
@@ -185,9 +187,19 @@ impl Player {
         let mut jump_restarted = false;
         let jump_elapsed = if s.air == super::state::Air::Jump && s.roll.is_none() {
             let speed_sq = s.velocity[0] * s.velocity[0] + s.velocity[2] * s.velocity[2];
+            // Leaving the ground, the game picks the clip from his speed along and across the body (at least
+            // 2 m/s); a Force double jump picks it again from the keys, which set his speed (at least a quarter
+            // of a full key). Equal parts, as two keys give, take the side flip.
             let pick_dir = || {
-                (c.tables.directional_jumps() && speed_sq >= 4.0)
-                    .then(|| Direction::from_velocity(s.velocity, s.yaw))
+                (c.tables.directional_jumps() && speed_sq >= 4.0).then(|| {
+                    let (along, across) = Direction::body_parts(s.velocity, s.yaw);
+                    Direction::for_jump(along, across)
+                })
+            };
+            let pick_double = || {
+                let (forward, right) = c.tables.double_jump_keys(s.velocity, s.yaw);
+                (c.tables.directional_jumps() && forward * forward + right * right >= 0.0625)
+                    .then(|| Direction::for_jump(forward, right))
             };
             if self.jump_dir.is_none() {
                 self.jump_dir = Some(pick_dir());
@@ -204,7 +216,7 @@ impl Player {
                     || (s.jump_count == 0 && s.velocity[1] - self.jump_last_vy > 4.0);
                 if restarted_jump {
                     let elapsed = f64::from(s.tick.saturating_sub(self.jump_started_tick)) / 60.;
-                    let next_dir = pick_dir();
+                    let next_dir = pick_double();
                     let old_dir = self.jump_dir.flatten();
                     if next_dir != old_dir
                         || elapsed >= 0.5
@@ -231,11 +243,13 @@ impl Player {
             }
             None
         };
+        self.striding = super::state::strides(s.velocity, self.striding);
         let mut sample = c.tables.sample_after(
             &c.animation,
             &s,
             self.phase,
             self.backward,
+            self.striding,
             self.jump_dir,
             jump_elapsed,
         );
@@ -246,7 +260,7 @@ impl Player {
         self.backward = sample.backward;
         let rig = &c.animation.rig;
         let speed = s.velocity[0].hypot(s.velocity[2]);
-        let upper_action = sample.action.is_some_and(|action| {
+        let fresh_upper_action = sample.action.is_some_and(|action| {
             if sample.combo_action {
                 !action.full_body && (speed > 0.3 || s.air != super::state::Air::Ground)
             } else {
@@ -260,6 +274,14 @@ impl Player {
                 ) && (speed > 1e-4 || s.air != super::state::Air::Ground || action.stood)
             }
         });
+        // A throw that started over the gait stays over the gait until it
+        // ends: the speed crossing zero while it plays (a soldier who
+        // throws on the run and stops mid-throw) must not move it to the
+        // whole body half-way through its clip. A throw that started
+        // standing still takes the gait as soon as the soldier moves.
+        let continuing = !sample.combo_action
+            && same_action_continues(self.key, s.weapon, sample.action, sample.action_time, self.last_action_time);
+        let upper_action = fresh_upper_action || (continuing && self.upper_action);
         // Gates every pitch of the body; the torso also needs a gun or an action that aims.
         let aims_gate = s.seat.is_none()
             && s.choke_clip.is_none()
@@ -817,13 +839,21 @@ impl Player {
         // The joints show a clip that replaced the last one within a tick from the frame that first sees it.
         let lower_a = if a > 0. && self.replaced_within_tick(left, right) { 1. } else { a };
         let upper_a = if a > 0. && self.upper_replaced_within_tick(left, right) { 1. } else { lower_a };
+        // A seat's pose (a gunner's nine-pose sheet, a pilot's drive, a chair's) keeps the model root at its bind
+        // place, as the 2004 game's gunners do: the seat node is where the body stands. The minigun sheet's root
+        // stands 0.87 m back (where the animator posed it behind the gun); applied on top of the seat node it
+        // stood gunners at the rim of their turrets or outside them, hands off the gun.
+        let seat_pose = state.seat_clip.is_some();
         for &i in &rig.order {
             let j = &rig.joints[i];
-            let b = between(
+            let mut b = between(
                 pose.history[left * joints + i],
                 pose.history[right * joints + i],
                 if rig.upper[i] { upper_a } else { lower_a },
             );
+            if seat_pose && j.parent.is_none() {
+                b.position = j.bind.position;
+            }
             let mut m = Matrix4::default();
             m.compose(&b.position, &b.rotation, &j.scale);
             pose.model_space[i] = if let Some(p) = j.parent {
@@ -886,6 +916,22 @@ fn between(mut a: Local, b: Local, t: f64) -> Local {
     a
 }
 
+/// Whether `action` is the same action the last frame played, still
+/// running forward: the same weapon and row, and a time that has not
+/// gone back (a restarted throw of the same row starts its time over).
+fn same_action_continues(
+    key: Option<(usize, Row, Option<Row>)>,
+    weapon: usize,
+    action: Option<Row>,
+    action_time: f64,
+    last_action_time: f64,
+) -> bool {
+    matches!(
+        (key, action),
+        (Some((held, _, Some(old))), Some(new)) if held == weapon && old == new
+    ) && action_time + 1e-6 >= last_action_time
+}
+
 #[cfg(test)]
 mod offhand_tests {
     use super::*;
@@ -895,6 +941,25 @@ mod offhand_tests {
     };
     use bfe_content::{actor::build_actor, json, zero_hash};
     use serde_json::json as j;
+
+    #[test]
+    fn a_throw_continues_only_as_the_same_action_running_forward() {
+        let gait = Row::default();
+        let toss = Row { base: Some(7), ..Row::default() };
+        let other = Row { base: Some(9), ..Row::default() };
+        let key = Some((3, gait, Some(toss)));
+        // Same weapon and row, time moving forward: the same throw.
+        assert!(same_action_continues(key, 3, Some(toss), 0.40, 0.39));
+        assert!(same_action_continues(key, 3, Some(toss), 0.39, 0.39));
+        // A restarted throw of the same row starts its time over.
+        assert!(!same_action_continues(key, 3, Some(toss), 0.02, 0.39));
+        // Another weapon, another row, or no action: a new action.
+        assert!(!same_action_continues(key, 4, Some(toss), 0.40, 0.39));
+        assert!(!same_action_continues(key, 3, Some(other), 0.40, 0.39));
+        assert!(!same_action_continues(key, 3, None, 0.40, 0.39));
+        assert!(!same_action_continues(None, 3, Some(toss), 0.40, 0.39));
+        assert!(!same_action_continues(Some((3, gait, None)), 3, Some(toss), 0.40, 0.39));
+    }
 
     #[test]
     fn animal_seat_places_pelvis_on_saddle_and_cancels_baked_ride_root_offset() {
@@ -958,10 +1023,69 @@ mod offhand_tests {
         let root2 = player.place_on_animal(&class, 1., seat, hull_q, Some(pelvis), &mut pose);
         assert_eq!(root1, root2);
 
-        // Ordinary non-animal seat stays unchanged (offset remains above seat frame).
+        // An ordinary seat keeps the model root on the seat frame: only bone_root's offset lifts the pelvis.
         player.place_on(&class, 1., seat, &mut pose);
         let pe_plain = &pose.world[pelvis].elements;
-        assert!((pe_plain[13] - (seat_pos.y + 2.059 + 0.465)).abs() < 1e-4);
+        assert!((pe_plain[13] - (seat_pos.y + 0.465)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_turret_gunner_stands_on_the_seat_node_not_where_the_sheet_put_its_root() {
+        let mesh = json::parse(
+            r#"{"attach":"hp_weapons","bones":[
+                {"name":"DummyRoot","parent":-1,"local":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},
+                {"name":"bone_root","parent":0,"local":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},
+                {"name":"bone_pelvis","parent":1,"local":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}
+            ],"parts":[]}"#,
+        )
+        .unwrap();
+        let actor = build_actor(&mesh, &[]).unwrap();
+        let dummy = zero_hash::crc_hex("DummyRoot");
+        let root_bone = zero_hash::crc_hex("bone_root");
+        let sheet = zero_hash::crc_hex("human_minigun_9pose");
+        // The minigun sheet (no root motion) holds its root 0.866 m back of the gun, in every frame.
+        let mut samples: Vec<f32> = Vec::new();
+        for _ in 0..9 {
+            samples.extend([0., 0., 0., 1., 0.0, 0.0, -0.866]);
+        }
+        for _ in 0..9 {
+            samples.extend([0., 0., 0., 1., 0.0, 0.982, 0.0]);
+        }
+        let meta = json::parse(
+            &j!({"fps": 30, "banks": {"human": {"clips": [
+                {"crc": sheet, "flags": 4, "offset": 0, "frames": 9, "tracks": [dummy, root_bone]}
+            ]}}})
+            .to_string(),
+        )
+        .unwrap();
+        let bytes: Vec<_> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+        let archive = Archive::new(&meta, &bytes).unwrap();
+        let def = json::parse(r#"{"MaxSpeed": 5.0, "weapons": []}"#).unwrap();
+        let animation = Character::bind("gunner", &def, &["human".into()], &actor, &archive, &archive).unwrap();
+        let tables = Tables::new(&animation, &def, &bfe_content::Value::Null, &json::parse("{}").unwrap()).unwrap();
+        let class = Class { name: String::new(), side: String::new(), model: String::new(), animation, tables };
+        let sheet_id = class.animation.named_clip("human_minigun_9pose").unwrap();
+        let dummy_joint = class.animation.rig.joint("DummyRoot").unwrap();
+        let pelvis = class.animation.rig.joint("bone_pelvis").unwrap();
+        let joints = class.animation.rig.joints.len();
+        let mut arena = Arena::new(1, joints).unwrap();
+        let mut pose = arena.slot(0, joints);
+
+        // The seat node of a turret turned a quarter turn: its forward is world +x.
+        let turn = Quaternion::new(0., (std::f64::consts::FRAC_PI_4).sin(), 0., (std::f64::consts::FRAC_PI_4).cos());
+        let seat_pos = Vector3::new(-20.303, 7.238, -121.31);
+        let mut seat = Matrix4::default();
+        seat.compose(&seat_pos, &turn, &Vector3::new(1., 1., 1.));
+        let mut player = Player::default();
+        let seated = State { tick: 1, seat: Some((11, 1, 0)), seat_clip: Some(sheet_id), seat_time: 4. / 30., ..Default::default() };
+        player.publish(&class, seated, &mut pose);
+        player.place_on(&class, 1., seat, &mut pose);
+        let root = &pose.world[dummy_joint].elements;
+        let at = [root[12] - seat_pos.x, root[13] - seat_pos.y, root[14] - seat_pos.z];
+        assert!(at.iter().all(|d| d.abs() < 1e-6), "the gunner's root is {at:?} from the seat node");
+        let pe = &pose.world[pelvis].elements;
+        assert!((pe[12] - seat_pos.x).abs() < 1e-6 && (pe[14] - seat_pos.z).abs() < 1e-6);
+        assert!((pe[13] - (seat_pos.y + 0.982)).abs() < 1e-5);
     }
 
     #[test]
@@ -1767,6 +1891,30 @@ mod jump_tests {
         let mid = height(&mut player, &mut pose, 3.5);
         assert!((a - b).abs() > 1e-4 && (mid - (a + b) / 2.).abs() < 1e-6, "between {a} and {b}: {mid}");
         assert_eq!(player.clip_at(&class, 3.5).unwrap().name, "jump_left");
+    }
+
+    // Two direction keys held: the game takes the side flip for equal parts. Leaving the ground backward and to
+    // the left at equal speeds, and on a Force double jump with forward and left held (the keys set 0.71 x MaxSpeed
+    // forward and 0.71 x MaxStrafeSpeed to the left: equal keys, though the forward speed is the larger).
+    #[test]
+    fn two_direction_keys_take_the_side_flip_on_the_jump_and_on_the_double_jump() {
+        let class = jump_fixture(true);
+        let mut arena = Arena::new(1, 1).unwrap();
+        let mut pose = arena.slot(0, 1);
+        let mut p = Player::default();
+        p.publish(&class, State { tick: 1, air: Air::Jump, jump_count: 1, velocity: [4.95, 8., -4.95], ..Default::default() }, &mut pose);
+        assert_eq!(p.clip_at(&class, 1.).unwrap().name, "jump_left");
+        // The fixture class gives no speeds: the class defaults, MaxSpeed 9 and MaxStrafeSpeed 7.
+        let key = std::f64::consts::FRAC_1_SQRT_2;
+        let mut p = Player::default();
+        p.publish(&class, State { tick: 1, air: Air::Jump, jump_count: 1, velocity: [0., 8., 9.], ..Default::default() }, &mut pose);
+        p.publish(&class, State { tick: 12, air: Air::Jump, jump_count: 2, velocity: [key * 7., 12., key * 9.], ..Default::default() }, &mut pose);
+        assert_eq!(p.clip_at(&class, 12.).unwrap().name, "jump_left");
+        // One key, forward: the forward clip, as before.
+        let mut p = Player::default();
+        p.publish(&class, State { tick: 1, air: Air::Jump, jump_count: 1, velocity: [0., 8., 9.], ..Default::default() }, &mut pose);
+        p.publish(&class, State { tick: 12, air: Air::Jump, jump_count: 2, velocity: [0., 12., 9.], ..Default::default() }, &mut pose);
+        assert_ne!(p.clip_at(&class, 12.).unwrap().name, "jump_left");
     }
 
     #[test]

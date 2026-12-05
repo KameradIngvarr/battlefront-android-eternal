@@ -24,10 +24,15 @@ struct LifeInputs<T> {
     life: Option<crate::units::infantry::contact::LifeId>,
     pending: std::collections::VecDeque<(f64, crate::units::infantry::contact::LifeId, T)>,
     current: T,
+    /// Block and roll presses consumed but not yet read: a press is a toggle
+    /// or a one-tick action, so presses taken together in one tick are read
+    /// one a tick in order, as the action queue reads a network player's.
+    block_presses: u32,
+    roll_presses: u32,
 }
 impl<T: Copy + Default> LifeInputs<T> {
     fn new(capacity: usize) -> Self {
-        Self { life: None, pending: std::collections::VecDeque::with_capacity(capacity), current: T::default() }
+        Self { life: None, pending: std::collections::VecDeque::with_capacity(capacity), current: T::default(), block_presses: 0, roll_presses: 0 }
     }
     /// Beside the newest queued command only, when it is this life's.
     fn queue(&mut self, queue: &[ImEntry], sequence: f64, life: crate::units::infantry::contact::LifeId, input: T) -> bool {
@@ -57,6 +62,34 @@ impl<T: Copy + Default> LifeInputs<T> {
     fn clear(&mut self) {
         self.pending.clear();
         self.current = T::default();
+        self.block_presses = 0;
+        self.roll_presses = 0;
+    }
+}
+impl LifeInputs<crate::units::infantry::Controls> {
+    /// The consumed command's controls become the current ones. Block and
+    /// roll presses are counted, not merged: each is a toggle or a one-tick
+    /// action, so two taken in one tick must read as two, one a tick (see
+    /// [`Mailbox::infantry_controls`]). The other presses keep the presses of
+    /// the commands consumed before it in the same take, as before.
+    fn consume_infantry(&mut self, sequence: f64) {
+        while self.pending.front().is_some_and(|e| e.0 <= sequence) {
+            let Some((seq, life, mut input)) = self.pending.pop_front() else { break };
+            if seq == sequence {
+                if self.life != Some(life) {
+                    self.life = Some(life);
+                    self.current = crate::units::infantry::Controls::default();
+                    self.block_presses = 0;
+                    self.roll_presses = 0;
+                }
+                self.block_presses = self.block_presses.saturating_add(u32::from(input.block_pressed));
+                self.roll_presses = self.roll_presses.saturating_add(u32::from(input.roll));
+                input.offhand_pressed |= self.current.offhand_pressed;
+                input.lock_pressed |= self.current.lock_pressed;
+                input.melee_pressed |= self.current.melee_pressed;
+                self.current = input;
+            }
+        }
     }
 }
 pub struct Mailbox {infantry: Option<LifeInputs<crate::units::infantry::Controls>>,
@@ -65,6 +98,9 @@ pub struct Mailbox {infantry: Option<LifeInputs<crate::units::infantry::Controls
     /// The packets the players' phase consumed since the host's last exchange:
     /// the host frees their lent producer objects when it hears of them.
     consumed:Vec<f64>,
+    /// The codes held in any command this tick's take consumed (`down` keeps only the last command's): a one-tick
+    /// press whose release came in the same take was still held.
+    held_in_take:Vec<StrId>,
     /// InputMailbox.push borrows one admitted bank, returned on every retirement.
     entries:Vec<ImEntry>}
 impl Mailbox {
@@ -80,7 +116,7 @@ impl Mailbox {
         let names=["mouseScale","invertMouse","firstPerson","aspect","viewTick","flightSettings","gamepad"].map(|s|strings.intern_str(s));
         Some(Self {infantry:None,pilot:None,rejected:0,state:ImState {epoch,capacity,queue:Vec::with_capacity(capacity.clamp(0.,4096.) as usize),view:Vec::with_capacity(7),..Default::default()},
             publication:WireOwnFacts {held_valid:true,recon_aspect:1.,view:WiView {profile_found:true,..Default::default()},spawn:WireSpawnFacts {valid:true,..Default::default()},..Default::default()},names,codes,
-            taken:ImTaken {actions:Vec::with_capacity(2048),look:Vec::with_capacity(2048),human:Vec::with_capacity(16*capacity as usize),fire:Vec::with_capacity(16*capacity as usize)},retired:Vec::with_capacity(2*capacity as usize),down:Vec::with_capacity(64),down_out:Vec::with_capacity(64),consumed:Vec::with_capacity(capacity as usize),entries})
+            taken:ImTaken {actions:Vec::with_capacity(2048),look:Vec::with_capacity(2048),human:Vec::with_capacity(16*capacity as usize),fire:Vec::with_capacity(16*capacity as usize)},retired:Vec::with_capacity(2*capacity as usize),down:Vec::with_capacity(64),down_out:Vec::with_capacity(64),consumed:Vec::with_capacity(capacity as usize),held_in_take:Vec::with_capacity(64),entries})
     }
     // WiView's presence flags remain independent from numeric values. In
     // particular a viewTick of zero and a signed-zero axis stay observable.
@@ -126,7 +162,13 @@ impl Mailbox {
     }
     pub(crate) fn infantry_controls(&mut self, life: crate::units::infantry::contact::LifeId) -> crate::units::infantry::Controls {
         let Some(extra) = self.infantry.as_mut().filter(|x| x.life == Some(life)) else { return Default::default() };
-        let sample = extra.current;
+        let mut sample = extra.current;
+        // One counted block press and one roll press a read: surplus presses
+        // taken in the same tick stay for the next ticks, in order.
+        sample.block_pressed = extra.block_presses > 0;
+        extra.block_presses = extra.block_presses.saturating_sub(1);
+        sample.roll = extra.roll_presses > 0;
+        extra.roll_presses = extra.roll_presses.saturating_sub(1);
         extra.current.block_pressed = false;
         extra.current.offhand_pressed = false;
         extra.current.lock_pressed = false;
@@ -136,16 +178,13 @@ impl Mailbox {
     }
     fn consumed(&mut self,entry:&ImEntry) {
         if let Some(extra) = &mut self.infantry {
-            extra.consume(entry.sequence, |input, current| {
-                input.block_pressed |= current.block_pressed;
-                input.offhand_pressed |= current.offhand_pressed;
-                input.lock_pressed |= current.lock_pressed;
-                input.roll |= current.roll;
-                input.melee_pressed |= current.melee_pressed;
-            });
+            extra.consume_infantry(entry.sequence);
         }
         if let Some(extra) = &mut self.pilot { extra.consume(entry.sequence, |input, current| input.carry_edges(*current)); }
         self.down.clear();self.down.extend(entry.codes.iter().copied().take(64));
+        for &code in entry.codes.iter().take(64) {
+            if !self.held_in_take.contains(&code) && self.held_in_take.len()<64 {self.held_in_take.push(code);}
+        }
         self.publication.held.0.fill(0);self.publication.held_valid=true;
         for code in &entry.codes {if let Some(bit)=self.codes.iter().position(|id|id==code).filter(|&bit|bit<128) {self.publication.held.0[bit>>3]|=1<<(bit&7);} else {self.publication.held_valid=false;}}
         for field in &entry.view {if let Some(key)=self.names.iter().position(|&id|id==field.key) {self.view(key,true,&entry.publication);}}
@@ -162,6 +201,7 @@ impl Mailbox {
     /// true when it was admitted; a refused burst leaves an empty command,
     /// where the host threw and lost the tick.
     pub fn take_command(&mut self,tick:f64,generation:f64,strings:&mut Strings)->bool {
+        self.held_in_take.clear();
         if let Some(extra) = &mut self.infantry {
             if self.state.generation != generation { extra.current = Default::default(); }
             extra.current.roll = false;
@@ -203,6 +243,8 @@ impl Mailbox {
     pub fn taken(&self)->&ImTaken {&self.taken}
     /// The held codes of the last consumed entry.
     pub fn down(&self)->&[StrId] {&self.down}
+    /// The codes held in any entry the last take consumed.
+    pub fn held_in_take(&self)->&[StrId] {&self.held_in_take}
     /// Whether the command carries the view field (its key's index in
     /// InputMailbox's `keys`: mouseScale, invertMouse, firstPerson, aspect,
     /// viewTick, flightSettings, gamepad).
@@ -325,6 +367,33 @@ mod tests {
         let next = mailbox.infantry_controls(life);
         assert_eq!((next.melee_pressed,next.lock_pressed),(0,false));
         assert!(!mailbox.infantry_controls(LifeId {generation: 6, ..life}).block_pressed);
+    }
+
+    #[test]
+    fn two_block_taps_consumed_in_one_take_toggle_twice_on_later_reads() {
+        use crate::units::infantry::{contact::LifeId, Controls};
+        let mut strings = Strings::default();
+        let mut mailbox = Mailbox::new(2., 4., Vec::new(), &mut strings).unwrap();
+        mailbox.enable_infantry();
+        let life = LifeId {slot: 6, slab: 2, generation: 5};
+        // Two taps (press, already released) and two roll presses arrive in
+        // two commands the same tick takes together, as when slow frames
+        // stamp several commands for ticks the world has already reached.
+        for sequence in [1., 2.] {
+            let entry = ImEntry {sequence, generation: 5., ..Default::default()};
+            mailbox.state.queue.push(entry.clone());
+            mailbox.queue_infantry(sequence, life, Controls {
+                block_pressed: true, roll: true, block: true, ..Default::default()
+            });
+            mailbox.consumed(&entry);
+        }
+        let first = mailbox.infantry_controls(life);
+        assert!(first.block_pressed && first.roll && first.block, "first tap delivered whole");
+        let second = mailbox.infantry_controls(life);
+        assert!(second.block_pressed && second.roll, "second tap kept for the next tick, not merged into the first");
+        let third = mailbox.infantry_controls(life);
+        assert!(!third.block_pressed && !third.roll, "no third tap was sent");
+        assert!(third.block, "the held level of the newest command stands");
     }
 
     #[test]

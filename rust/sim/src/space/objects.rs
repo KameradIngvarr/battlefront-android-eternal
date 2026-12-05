@@ -48,16 +48,7 @@ pub fn swbf2_live_prop_sources(battle: &bfe_content::battle::Battle) -> Vec<usiz
         .filter_map(|(index, desc)| {
             let base = desc.get("base")?.as_str()?;
             let model = desc.get("model")?.as_str()?;
-            let live = matches!(
-                base,
-                "trap"
-                    | "powerupstation"
-                    | "armedbuilding"
-                    | "commandpost"
-                    | "destructablebuilding"
-                    | "prop"
-                    | "remoteterminal"
-            );
+            let live = bfe_content::map::SWBF2_BUILDING_BASES.contains(&base);
             (live && data.get("models")?.get(model)?.truthy()).then_some(index)
         })
         .collect()
@@ -695,7 +686,8 @@ pub fn parse_map_class_explosion(
     map_classes: Option<&Value>,
     exp_name: &str,
 ) -> Option<SpaceExplosionSpec> {
-    let record = chain_record(exp_name, &class_chain(map_classes, "expc", exp_name))?;
+    // The ground loader's resolver (a ground building's `ExplosionName`).
+    let record = bfe_content::battle::swbf2_class_record(map_classes?, "expc", exp_name)?;
     Some(parse_explosion(&Value::Object(Rc::new(record))))
 }
 
@@ -917,7 +909,9 @@ pub fn build_space_attachments_and_doors(
             recharge: add_shield,
         }));
 
-        let death_explosion = placed_or_class_prop(obj, &class, "ExplosionName", "")
+        let death_explosion = ["ExplosionDestruct", "8a323f32", "ExplosionName"]
+            .iter()
+            .find_map(|key| placed_or_class_prop(obj, &class, key, "").filter(|s| !s.is_empty()))
             .and_then(|exp_name| parse_map_class_explosion(map_classes, exp_name));
 
         let turret = placed_or_class_prop(obj, &class, "PilotType", "").and_then(|pilot_str| {

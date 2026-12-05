@@ -157,6 +157,8 @@ struct Hero {
     state: ComboState,
     /// The settled combo state's turn of the swing and drawn body after the latest step.
     swing_turn: f64,
+    /// True when the latest combo step entered or held a melee/saber attack (not guard or idle).
+    attacked: bool,
 }
 
 /// A held level establishes an edge only after a release or a press in this life.
@@ -205,6 +207,7 @@ impl Hero {
             reaction: None,
             state: ComboState::new(machine),
             swing_turn: 0.0,
+            attacked: false,
         }
     }
 }
@@ -234,6 +237,8 @@ struct Life {
     power_input: crate::combat::powers::PowerInput,
     energy_before: f64,
     power_thrust: f64,
+    /// The person holds Endurance's bonus: energy comes back 1.5 times as fast.
+    endurance: bool,
     blast_pending: bool,
     offhand_gun_salvo: bool,
     offhand_gun_anim: Option<(u32, u8, u32)>,
@@ -1581,6 +1586,36 @@ impl Infantry {
         })
     }
 
+    /// Whether the soldier's present life (its body's `slab` and life `generation`) holds
+    /// Endurance's bonus; another life is left alone.
+    pub(crate) fn set_endurance(&mut self, slot: u32, slab: u32, generation: f64, held: bool) {
+        if let Some(life) = self.lives.get_mut(slot as usize).and_then(Option::as_mut)
+            .filter(|life| life.slab == slab && life.generation == generation) {
+            life.endurance = held;
+        }
+    }
+
+    /// A 2005 power-up's energy for the soldier's present life (its body's `slab` and life `generation`): up to his
+    /// class's capacity, while he has less, through his class's recovery (which rearms the exhausted latch). The
+    /// movement owner's copy of the life (`mirror`, what the tick's own correction and display carry) takes it in
+    /// the same tick. Whether he took it.
+    pub(crate) fn give_energy(&mut self, mirror: &mut crate::movement::Swbf2Lives, slot: u32, slab: u32, generation: f64, amount: f64) -> bool {
+        let Some(life) = self.lives.get_mut(slot as usize).and_then(Option::as_mut)
+            .filter(|life| life.slab == slab && life.generation == generation) else { return false };
+        let class = &self.classes[life.class];
+        if !(amount > 0.0 && life.movement.energy < class.tuning.energy_capacity) {
+            return false;
+        }
+        life.movement.recover(amount, &class.tuning);
+        mirror.store(slot, generation, class.name, life.movement);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn endurance(&self, slot: u32) -> Option<bool> {
+        self.lives.get(slot as usize).and_then(Option::as_ref).map(|life| life.endurance)
+    }
+
     pub(crate) fn evasion_flags(&self, slot: u32, generation: f64) -> u8 {
         let Some(life) = self.lives.get(slot as usize).and_then(Option::as_ref) else {
             return 0;
@@ -1604,6 +1639,142 @@ impl Infantry {
             .get(id as usize)
             .and_then(Option::as_ref)
             .is_some_and(|life| life.generation == generation && !life.allow_reload)
+    }
+
+    /// Whether `class_name` has a jetpack in this 2005 battle.
+    pub(crate) fn class_has_jetpack(&self, class_name: StrId) -> bool {
+        self.classes.iter().find(|c| c.name == class_name).is_some_and(|c| c.tuning.jetpack.is_some())
+    }
+
+    /// A 2005 life's tuning and live movement state (read only).
+    pub(crate) fn life_state(&self, unit: crate::store::Ref<crate::gen::Unit>, generation: f64, class_name: StrId) -> Option<(Tuning, State)> {
+        let index = self.classes.iter().position(|c| c.name == class_name)?;
+        let tuning = self.classes[index].tuning;
+        if let Some(life) = self.lives.get(unit.slot as usize).and_then(Option::as_ref) {
+            if life.slab == unit.gen && life.class == index && life.generation == generation {
+                return Some((tuning, life.movement));
+            }
+        }
+        Some((tuning, State::new(&tuning)))
+    }
+
+    /// Updates a 2005 life's movement state in place (initialising the life slot when still fresh).
+    pub(crate) fn set_life_state(&mut self, unit: crate::store::Ref<crate::gen::Unit>, generation: f64, class_name: StrId, state: State) -> bool {
+        let Some(index) = self.classes.iter().position(|c| c.name == class_name) else { return false };
+        let Some(slot) = self.lives.get_mut(unit.slot as usize) else { return false };
+        let class = &self.classes[index];
+        let fresh = slot.is_none_or(|life| life.slab != unit.gen || life.class != index || life.generation != generation);
+        if fresh {
+            self.heroes[unit.slot as usize] = self.weapons[index].as_ref().map(|w| Hero::new(index, &w.machine, self.tick));
+            *slot = Some(Life {
+                slab: unit.gen,
+                class: index,
+                generation,
+                movement: state,
+                allow_fire: true,
+                allow_reload: true,
+                offhand_pressed: false,
+                bot_secondary_held: None,
+                guard: None,
+                lock_pressed: false,
+                power_input: Default::default(),
+                energy_before: state.energy,
+                power_thrust: 1.0,
+                blast_pending: false,
+                offhand_gun_salvo: false,
+                offhand_gun_anim: None,
+                endurance: false,
+            });
+            let _ = class;
+        } else if let Some(life) = slot.as_mut() {
+            life.movement = state;
+            life.energy_before = state.energy;
+        }
+        true
+    }
+
+    /// Seeds a freshly replaced life (from a change of unit at a command post) so the very next tick sees
+    /// `fresh == false` and keeps the carried energy and jetpack fuel instead of refilling them to 100 %.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seed_life(
+        &mut self,
+        movement: &mut MovementOwner,
+        unit: crate::store::Ref<crate::gen::Unit>,
+        generation: f64,
+        class_name: StrId,
+        body: &mut Soldier,
+        energy_share: Option<f64>,
+        exhausted: bool,
+        fuel: Option<f64>,
+    ) {
+        let Some(index) = self.classes.iter().position(|c| c.name == class_name) else { return };
+        let Some(slot) = self.lives.get_mut(unit.slot as usize) else { return };
+        let class = &self.classes[index];
+        let mut state = State::new(&class.tuning);
+        if class.tuning.energy_capacity > 0.0 {
+            let share = v8math::min(v8math::max(energy_share.unwrap_or(0.0), 0.0), 1.0);
+            state.energy = v8math::min(
+                v8math::max(class.tuning.energy_capacity * share, class.tuning.energy_floor),
+                class.tuning.energy_capacity,
+            );
+            state.exhausted = exhausted && state.energy < class.tuning.energy_capacity;
+        }
+        if let Some(hero_slot) = self.heroes.get_mut(unit.slot as usize) {
+            *hero_slot = self.weapons[index]
+                .as_ref()
+                .map(|w| Hero::new(index, &w.machine, self.tick));
+        }
+        *slot = Some(Life {
+            slab: unit.gen,
+            class: index,
+            generation,
+            movement: state,
+            allow_fire: true,
+            allow_reload: true,
+            offhand_pressed: false,
+            bot_secondary_held: None,
+            guard: None,
+            lock_pressed: false,
+            power_input: Default::default(),
+            energy_before: state.energy,
+            power_thrust: 1.0,
+            blast_pending: false,
+            offhand_gun_salvo: false,
+            offhand_gun_anim: None,
+            endurance: false,
+        });
+        if let Some(acceleration) = class.acceleration {
+            body.accel = acceleration;
+            if body.mover >= 0. {
+                movement.mover(body.mover as u32).accel = acceleration;
+            }
+        }
+        if class.tuning.jetpack.is_some() || body.jet.recharge > 0.0 {
+            let carried = v8math::min(v8math::max(fuel.unwrap_or(0.0), 0.0), 1.0);
+            body.fuel = carried;
+            if body.mover >= 0. {
+                movement.mover(body.mover as u32).fuel = carried;
+            }
+        }
+        movement.swbf2.store(unit.slot, generation, class_name, state);
+    }
+
+    /// Whether a melee combo action currently locks inputs on this life.
+    pub(crate) fn input_locked(&self, unit: crate::store::Ref<crate::gen::Unit>, generation: f64, class_name: StrId) -> bool {
+        let Some(index) = self.classes.iter().position(|c| c.name == class_name) else { return false };
+        let Some(life) = self.lives.get(unit.slot as usize).and_then(Option::as_ref) else { return false };
+        if life.slab != unit.gen || life.class != index || life.generation != generation {
+            return false;
+        }
+        self.heroes.get(unit.slot as usize).and_then(Option::as_ref)
+            .is_some_and(|h| h.class == index && h.input_lock != combo::InputLockMask::NONE)
+    }
+
+    pub(super) fn melee_attacked(&self, id: u32) -> bool {
+        self.heroes
+            .get(id as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|hero| hero.attacked)
     }
 
     fn combo_turn_factor(&self, slot: u32, class_index: usize) -> f64 {
@@ -1710,6 +1881,7 @@ impl Infantry {
                 power_input: Default::default(),
                 energy_before: class.tuning.energy_capacity,
                 power_thrust: 1.0,
+                endurance: false,
                 blast_pending: false,
                 offhand_gun_salvo: false,
                 offhand_gun_anim: None,
@@ -1787,14 +1959,18 @@ impl Infantry {
             roll: controls.roll,
             ai: !human,
         };
+        let tuning = class.tuning.with_endurance(life.endurance);
         let step = Step {
             actions,
-            tuning: &class.tuning,
+            tuning: &tuning,
             state,
             override_: carrying.then(|| MovementOverride { end_jet: true, ..MovementOverride::default() }),
         };
         let mut combo_frame = None;
         let mut saber = None;
+        if let Some(hero) = self.heroes[id as usize].as_mut() {
+            hero.attacked = false;
+        }
         let allowed = if tumbling {
             life.guard = None;
             life.blast_pending = false;
@@ -1803,6 +1979,7 @@ impl Infantry {
             {
                 hero.state = ComboState::new(&weapon.machine);
                 hero.swing_turn = 0.0;
+                hero.attacked = false;
                 hero.guard = None;
                 hero.frame = None;
                 hero.reaction = None;
@@ -1868,7 +2045,7 @@ impl Infantry {
                     &cmd,
                     mover,
                     step.state,
-                    &class.tuning,
+                    &tuning,
                     &base,
                     actions,
                     scene,
@@ -1889,6 +2066,12 @@ impl Infantry {
             }
             hero.guard = out.deflect;
             hero.input_lock = out.input_lock;
+            hero.attacked = out.play_explosion
+                || !out.active_attacks.is_empty()
+                || out.entries.as_slice().iter().any(|entry| {
+                    let s = machine.state(entry.state);
+                    !s.attacks.is_empty() || s.play_explosion
+                });
             life.guard = out.deflect;
             life.blast_pending |= out.play_explosion;
             if hero.guard.is_none() {
@@ -2090,6 +2273,7 @@ mod presentation_tests {
                 power_input: Default::default(),
                 energy_before: 0.0,
                 power_thrust: 1.0,
+                endurance: false,
                 blast_pending: false,
                 offhand_gun_salvo: false,
                 offhand_gun_anim: None,
@@ -2454,6 +2638,73 @@ mod input_tests {
     }
 
     #[test]
+    fn an_energy_power_up_fills_the_present_life_up_to_its_class_and_only_while_short() {
+        let (mut infantry, mut movement, mut collision, world, mut body, class_name) = jetpack_rig();
+        infantry
+            .advance(&mut movement, &mut collision, 0, 1, class_name, 1., true, true, Controls::default(), None, None,
+                &mut body, &MoveInput::default(), 1. / 60., world, -1)
+            .unwrap();
+        infantry.lives[0].as_mut().unwrap().movement.energy = 40.;
+        // Another life of the slot (an older body, or a later life) takes nothing.
+        assert!(!infantry.give_energy(&mut movement.swbf2, 0, 2, 1., 150.));
+        assert!(!infantry.give_energy(&mut movement.swbf2, 0, 1, 2., 150.));
+        // 150 on 40 stops at the class's 100.
+        assert!(infantry.give_energy(&mut movement.swbf2, 0, 1, 1., 150.));
+        assert_eq!(infantry.lives[0].unwrap().movement.energy, 100.);
+        // Full: the power-up is left for someone else.
+        assert!(!infantry.give_energy(&mut movement.swbf2, 0, 1, 1., 150.));
+    }
+
+    /// A soldier at full walking speed who has spent his energy (exhausted, his sprint refused), in the jet
+    /// trooper rig with a class that sprints faster than it walks; the movement owner's copy registered.
+    fn exhausted_runner() -> (Infantry, MovementOwner, crate::collision::State, usize, Soldier, StrId) {
+        let (mut infantry, mut movement, mut collision, world, mut body, class_name) = jetpack_rig();
+        infantry.classes[0].tuning.sprint.forward = 1.5;
+        movement.swbf2.set_class(class_name, infantry.classes[0].tuning).unwrap();
+        for sprint in [false; 30].into_iter().chain([true]) {
+            if sprint {
+                infantry.lives[0].as_mut().unwrap().movement.energy = 0.;
+                infantry.lives[0].as_mut().unwrap().movement.exhausted = true;
+            }
+            infantry
+                .advance(&mut movement, &mut collision, 0, 1, class_name, 1., true, true, Controls { sprint, ..Controls::default() },
+                    None, None, &mut body, &MoveInput { forward: 1., ..MoveInput::default() }, 1. / 60., world, -1)
+                .unwrap();
+        }
+        assert!(infantry.lives[0].unwrap().movement.sprint_time.is_none(), "exhausted: no sprint");
+        assert!(infantry.lives[0].unwrap().movement.exhausted);
+        (infantry, movement, collision, world, body, class_name)
+    }
+
+    /// The movement owner's copy of a life is what the tick's own correction and display carry: an energy
+    /// power-up taken after the soldier moved (the world's order) is in it in the same tick, so a predicting client
+    /// steps the next tick from the energy and latch the server steps it from.
+    #[test]
+    fn an_energy_power_up_is_in_the_movement_copy_of_the_tick_it_is_taken() {
+        let (mut infantry, mut movement, _collision, _world, _body, class_name) = exhausted_runner();
+        assert!(infantry.give_energy(&mut movement.swbf2, 0, 1, 1., 150.));
+        let life = infantry.lives[0].unwrap().movement;
+        let (_, copy) = movement.swbf2.state(0, 1., class_name).unwrap();
+        assert_eq!((copy.energy, copy.exhausted), (life.energy, life.exhausted), "this tick's copy carries the pickup");
+    }
+
+    /// An energy power-up taken while exhausted fills him through the class's recovery, so the latch is rearmed
+    /// and he sprints on the next tick.
+    #[test]
+    fn an_energy_power_up_at_exhaustion_frees_the_sprint_next_tick() {
+        let (mut infantry, mut movement, mut collision, world, mut body, class_name) = exhausted_runner();
+        assert!(infantry.give_energy(&mut movement.swbf2, 0, 1, 1., 150.));
+        let life = infantry.lives[0].unwrap().movement;
+        assert_eq!(life.energy, 100.);
+        assert!(!life.exhausted, "a full soldier is no longer exhausted");
+        infantry
+            .advance(&mut movement, &mut collision, 0, 1, class_name, 1., true, true, Controls { sprint: true, ..Controls::default() },
+                None, None, &mut body, &MoveInput { forward: 1., ..MoveInput::default() }, 1. / 60., world, -1)
+            .unwrap();
+        assert!(infantry.lives[0].unwrap().movement.sprint_time.is_some(), "he sprints the tick after the pickup");
+    }
+
+    #[test]
     fn a_flag_carrier_jumps_but_never_takes_off_on_his_jet_pack() {
         let flight = |carrying: bool| {
             let (mut infantry, mut movement, mut collision, world, mut body, class_name) = jetpack_rig();
@@ -2574,6 +2825,7 @@ mod input_tests {
                 power_input: Default::default(),
                 energy_before: 0.0,
                 power_thrust: 1.0,
+                endurance: false,
                 blast_pending: false,
                 offhand_gun_salvo: false,
                 offhand_gun_anim: None,
@@ -2631,6 +2883,7 @@ mod input_tests {
                 power_input: Default::default(),
                 energy_before: 0.0,
                 power_thrust: 1.0,
+                endurance: false,
                 blast_pending: false,
                 offhand_gun_salvo: false,
                 offhand_gun_anim: None,
@@ -2741,6 +2994,7 @@ mod input_tests {
             power_input: Default::default(),
             energy_before: 100.0,
             power_thrust: 1.0,
+            endurance: false,
             blast_pending: false,
             allow_reload: true,
             offhand_gun_salvo: false,
@@ -2924,6 +3178,7 @@ mod input_tests {
             power_input: Default::default(),
             energy_before: 100.0,
             power_thrust: 1.0,
+            endurance: false,
             blast_pending: false,
             allow_reload: true,
             offhand_gun_salvo: false,

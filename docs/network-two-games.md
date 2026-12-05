@@ -1,8 +1,8 @@
 # Network contract for both games
 
 The client and dedicated server in this release use application protocol 5
-and simulation revision `bfe-sim-35`. Preview 396 used protocol 5
-and `bfe-sim-34`, Preview 394 protocol 5 and `bfe-sim-33`, Preview 393 protocol 5 and `bfe-sim-31`; Preview 391 used protocol 4 and `bfe-sim-30`. Both programs must be from a compatible release to play
+and simulation revision `bfe-sim-40`. The release before it (Preview 443) used protocol 5 and
+`bfe-sim-39`, the one before that protocol 5 and `bfe-sim-38`, the one before that protocol 5 and `bfe-sim-37`, the one before that protocol 5 and `bfe-sim-36`, Preview 398 protocol 5 and `bfe-sim-35`, Preview 396 protocol 5 and `bfe-sim-34`, Preview 394 protocol 5 and `bfe-sim-33`, Preview 393 protocol 5 and `bfe-sim-31`; Preview 391 used protocol 4 and `bfe-sim-30`. Both programs must be from a compatible release to play
 online. Both games play online.
 
 Three things are kept apart below: what a 2004 battle exchanges (exactly what
@@ -32,7 +32,7 @@ features will fill in without another protocol change.
 
 ## A 2004 battle
 
-A 2004 battle uses the same messages with protocol 5 and `bfe-sim-35` as
+A 2004 battle uses the same messages with protocol 5 and `bfe-sim-40` as
 it did in Preview 391 with protocol 4 and `bfe-sim-30`. This applies to
 every rotation, including one that also plays 2005 maps.
 
@@ -114,15 +114,24 @@ The rule:
    carrier names, read and checked first: it skips a record of an optional
    kind it does not implement, whole, by that extent, only when the carrier
    names the revision the match advertises for that kind, and a writer never
-   writes one. A record of a kind the match does not name, or of another
-   revision than the match's (a skipped kind's included), is refused. A multipart record (the parts
+   writes one. A record of a kind the match does not name and the client
+   does not know (a newer build's addition) is skipped the same way, whole
+   and at any revision but 0: one record a client cannot place costs that record,
+   never the client's match. A record of a kind the client knows that the
+   match does not name is refused: the server's table is wrong, and a world
+   without that record would be a wrong world. An own correction whose body
+   is of a kind the match does not name is refused, since a player's own body
+   cannot be skipped. This is how a client reads; a server reads a client's
+   records strictly, so a kind a client writes is written only when the
+   match names it. A record of another revision than the match's (a
+   skipped kind's included) is refused. A multipart record (the parts
    datagram) is dispatched the same way, so a new multipart kind is skipped
    or refused like any other. Both ends take every send and receive decision
    from the one plan they computed at admission, including what a client's
    input packet may carry.
-6. Revision 0 does not exist on the wire: a table, offer, records-section
-   record, part or reliable record naming it is refused, even one its reader
-   would skip. Drafts below are unnumbered until they are written.
+6. Revision 0 does not exist on the wire: a table, offer, world field,
+   records-section record, part or reliable record naming it is refused, even
+   one its reader would skip. Drafts below are unnumbered until they are written.
 
 Both lists travel as standard padded base64 of fixed-size rows (4 bytes per
 table row: kind, revision u16, flags with bit 0 required; 5 bytes per offer
@@ -400,7 +409,8 @@ The 2004 tables are unchanged: `INPUT_CODES` (104 physical codes) and
 
 | Input | Wire form | Games |
 | --- | --- | --- |
-| `roll` | durable action edge, action 21 | 2005 |
+| `roll` | durable action edge, action 21, on the press | 2005 |
+| roll button held | held code 49 (`Numpad1`) while on foot, also for a tap between two commands | 2005 |
 | `blockPress`, `blockRelease` | durable action edges, actions 22 and 23 | 2005 |
 | power lock press on foot | durable action edge, action 20 (`targetLock`) | 2005 |
 | sprint | held code 64 (`ShiftLeft`) while on foot | 2005 |
@@ -418,7 +428,14 @@ battle's table fails as an unknown action or held input.
 
 On the authority, a 2005 battle's command layer consumes a `prone` press
 without effect, and a roll press while seated likewise; both are receipted so
-neither repeats on a later life. A `targetLock` press on foot is a hero's
+neither repeats on a later life. A soldier asks to roll if any fresh command
+taken in that tick carries the held roll code, including a tap whose release
+arrives in the same tick. The sender also sends one press edge. If the tap's
+command was lost, that edge can recover it once the last held sample is more
+than 45 command ticks old. Inside that window the server suppresses the edge
+as a possible duplicate. Repeating an old held set in the absence of a fresh
+command cannot start a roll. A connection that never sends the held code
+rolls on its press edges. A `targetLock` press on foot is a hero's
 power lock: it takes a lock on the enemy nearest his aim, or lets a held one
 go, as the same key does in a local battle; in a seat it stays the vehicle's.
 A 2004 battle's `targetLock` is a pilot's alone. Block is held from its press edge to its
@@ -644,6 +661,19 @@ the mission has room for now on either team (tag 6, plus the spawn summary's
 classes on the player's team), the posts (the post
 summaries, and the spawn summary's for those he may take), whether he may choose
 (the spawn summary's phase), what he waits for and whether he has chosen (tag 4).
+Once he has chosen, his spawn screen shows the whole seconds to that wave in large
+type at its centre, plus one (so 1 in the last second), with the game's line
+"Change Unit or Spawn Point" under them, as the 2005 game's ready screen does;
+the four seconds after a death show no number, in either game. The THEME skins
+the count; with the SPAWN COUNTDOWN option at Enhanced (the default) it also
+moves: each second's number pops in and settles, fifteen lights (one a second of
+the wave) go out as it drains, the last three seconds glow and tick, and a short
+ring burst marks the wave. Classic shows the number still, as the game does. As in
+the game, once he has pressed SPAWN the page goes (a quick fade) and only the
+count stays over the battle, on the theme's panel, with the key that brings the
+page back: Escape (the original games' Back), Backspace or the pad's Back. The
+wait goes on while he picks another unit or post, and SPAWN puts the page away
+again; chat and the scoreboard key still work while only the count shows.
 
 The admission counts a mission at the most its records carry: the match, timer
 and class-availability fields, the personal, deployment and class fields of
@@ -948,8 +978,29 @@ the 2005 bots' aim and the Space craft's landed height; `bfe-sim-34` added the
 2005 hulls' routes by size, the soldiers' straight steering at their next point,
 the home flag taken from its stand, and Space bombs that fall at 9.8 m/s² times
 their class's `Gravity` while Space bolts and missiles fly without falling;
-`bfe-sim-35` adds the 2005 collision barriers applying only to the mover kind
-they were made for, and the 2005 droideka's own rolling rules. Older release
+`bfe-sim-35` added the 2005 collision barriers applying only to the mover kind
+they were made for, and the 2005 droideka's own rolling rules; `bfe-sim-36`
+added the 2005 bots' route planner and Conquest post choice, the 2005 roll's
+airborne mover, the 2004 crouch key from prone, the 2005 walkers' turn speeds and leg rules,
+and the 2005 detpack's detonation click; `bfe-sim-37` added the 2005 death and
+damage regions, droids blown apart, deployed auto turrets and recon droids,
+the step onto level stair treads, the hero taken without a death and the change
+of unit at a post, turrets turned at their class speeds, world animations,
+medals and award weapons, the host's spawn protection and spawn wave, a
+waiting player's new pick and the refusal of bad weapon data; `bfe-sim-38`
+adds Enhanced Space pilot behavior, clear deck for Space boarding, exits and landings, Space
+shots without the aim pull under Classic, the Classic change of unit at a
+post's spawn point, the split walker turret seats, a blast that passes over the
+soldier who set it off, a 2005 script's bleed rate, placed buildings' explosions
+and the roll button's held level alongside the movement keys; `bfe-sim-39` adds
+more of the 2005 bots' own rules under Classic, the Enhanced 2005 friend check at
+the trigger, Conquest bots that go looking for the players, the walker backing
+off a wall, bridged floor seams, a destroyed
+turret's own destruction and the power-ups a killed soldier drops; `bfe-sim-40`
+adds 2005 hover wall probes from the floor the hover rides over, and the
+Enhanced 2005 hover's footprint test before backing off and its own progress
+count for freeing itself, and a hero offer kept open over a spawn already under
+way. Older release
 pairs can keep playing together. A mixed-version join shows the update
 message before either peer enters a match.
 

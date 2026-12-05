@@ -16,7 +16,7 @@ pub mod pages;
 pub mod stats;
 pub mod view;
 
-pub use controller::ScoreboardController;
+pub use controller::{ScoreboardController, ScoreboardPad};
 pub use input::{
     ScoreboardAction, ScoreboardHitTarget, ScoreboardInput, TabHold, DOUBLE_CLICK, HOLD,
 };
@@ -27,14 +27,14 @@ pub use layout::{
     STRING_PAD,
 };
 pub use model::{
-    compare_rows, BoardPage, BoardState, DetailsSubject, RowCursor, ScoreboardEvent,
+    compare_rows, compare_rows_swbf2, BoardPage, BoardState, DetailsSubject, RowCursor, ScoreboardEvent,
     ScoreboardModel, SortMode, ABOVE_PLAYER, IDLE_QUIT, IDLE_STEP,
 };
 pub use pages::{Flight, FlightPoint, StatsPage, StatsPageRow};
 pub use stats::{
-    awards, clock, link_label, personal_stats, slot_of, AwardRow, CharacterRecord,
-    CharacterStatsEntry, MatchStateFlags, NetworkEntitySummary, NetworkPlayerRow, PersonalStatRow,
-    PlayerListRow, ScoreRow, ScoreboardPort, SlotRecord, TeamHeader, TimedEntry,
-    WorldScoreboardPort, AWARDS, PERSONAL, RING_SIZE,
+    awards, clock, link_label, medal_rows, personal_stats, personal_stats_2005, slot_of, AwardRow,
+    BoardTally, CharacterRecord, CharacterStatsEntry, MatchStateFlags, NetworkEntitySummary,
+    NetworkPlayerRow, PersonalStatRow, PlayerListRow, ScoreRow, ScoreboardPort, SlotRecord,
+    TeamHeader, TimedEntry, WorldScoreboardPort, AWARDS, MEDALS, PERSONAL, PERSONAL_2005, RING_SIZE,
 };
 pub use view::{ClassicScoreboardView, LogoPlacement, ScoreButtonBox};

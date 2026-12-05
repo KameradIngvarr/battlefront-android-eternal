@@ -390,20 +390,6 @@ impl UnitsWorld for ActorWorld<'_> {
             terrain: code == TERRAIN,
         })
     }
-    fn overlaps_sphere(&mut self, center: [f64; 3], radius: f64) -> bool {
-        if self.world >= self.collision.worlds.len() {
-            return false;
-        }
-        spheres::overlaps_sphere_masked(
-            self.collision,
-            self.world,
-            center,
-            radius,
-            None,
-            self.flags,
-            bfe_content::collision::mask::SOLDIER,
-        )
-    }
     fn visit_gathered(
         &mut self,
         _: u32,

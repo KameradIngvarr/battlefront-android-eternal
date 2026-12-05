@@ -1,7 +1,7 @@
 use super::paint::{point, Painter, Rows, Setting, WHITE};
 use super::{
-    Aim, AimRelation, BattleView, Caption, Event, Gauge, Lock, Message, Mode, Role, Slot,
-    SlotKind, Target,
+    Aim, AimRelation, BattleView, Caption, ChatEntry, Event, Gauge, Lock, Message, Mode, Role, Slot,
+    SlotKind, Target, Team, MESSAGE_TICKS,
 };
 use bfe_render::hud_model2::{Widget, PLANE};
 use bfe_render::interface::{rotate_z, translate, Color, UV};
@@ -16,6 +16,7 @@ pub(super) fn draw(
     hero_keys: &[String; 2],
     pad_hints: &[String],
     memory: &mut Memory,
+    style: &mut ReticleStyle,
 ) {
     // Bound labels attached to instruments before admitting optional lists into the frame.
     p.glyph_limit = 32;
@@ -43,6 +44,10 @@ pub(super) fn draw(
         let offset = [at[0] - anchor[0], at[1] - anchor[1]];
         // A ground hull's seat aims with its own weapon's reticle picture.
         let seat_reticle = v.vehicle.and_then(|seat| seat.ground).map(|ground| ground.reticle);
+        let weapon = match body {
+            Some(b) => weapon_mark(b.slots[0].as_ref()),
+            None => weapon_mark(v.vehicle.as_ref().and_then(|seat| seat.slots[0].as_ref())),
+        };
         reticle(
             p,
             body.map(|b| b.reticle).or(seat_reticle).unwrap_or(""),
@@ -52,6 +57,8 @@ pub(super) fn draw(
             v.tick,
             f,
             scoped,
+            style,
+            weapon,
         );
         if v.vehicle.is_none() && !scoped {
             if let Some(body) = body {
@@ -90,7 +97,7 @@ pub(super) fn draw(
             super::space::tooltip(p, prompt);
         }
     }
-    scores(p, v);
+    scores(p, v, f, &mut memory.bleed);
     // Space Assault switches the small map off; its critical systems use that corner.
     if v.mode == super::Mode::SpaceAssault {
         super::space::assault(p, v, f, &mut memory.flashes);
@@ -99,13 +106,15 @@ pub(super) fn draw(
     }
     timer(p, v);
     capture(p, v, f);
-    if let Some((slot, opacity)) = v.tooltip {
+    // The change of unit at a post holds the strip while he may (a control hint waits).
+    let changing = matches!(v.enter_prompt, Some(Caption::Key(super::CHANGE_UNIT)));
+    if let Some((slot, opacity)) = v.tooltip.filter(|_| !changing) {
         super::space::hint(p, slot, opacity, takeoff_key, pad_hints);
     }
     stats(p, v, f, &mut memory.stats);
     flags(p, v, f, &mut memory.flag_marks);
     hero_offer(p, v, hero_keys);
-    messages(p, v);
+    messages(p, v, f);
     leaving(p, v, f, &mut memory.leaving);
 }
 
@@ -269,9 +278,7 @@ pub(super) const HERO_OFFER_KEY: &str = "add5467c";
 /// The game's hero offer (`player1.heroSelect`): "Play as <hero>?" and the whole seconds left to take
 /// it, while a hero is offered to the player, as its HUD shows them.
 fn hero_offer(p: &mut Painter<'_>, v: &BattleView<'_>, keys: &[String; 2]) {
-    #[cfg(target_os = "android")]
-    {
-        let _ = (p, v, keys);
+    if cfg!(target_os = "android") {
         return;
     }
     let Some(offer) = v.hero_offer else {
@@ -380,6 +387,26 @@ fn leaving(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32, memory: &mut Leaving
     p.set_line(setting, centre, [0.; 2], color, format_args!("{text}"));
 }
 
+/// The aiming reticle's look (the reticleEffects setting). Classic draws the HUD's own pictures
+/// exactly as the game sizes them; Enhanced draws them from their outlines at the screen's own
+/// size and moves them briefly when the aim's state changes, with the 2004 reticle's motion
+/// (`bfe_render::hud_model::reticle_look`): drawing only, about the reticle's own centre.
+#[derive(Clone, Debug, Default)]
+pub struct ReticleStyle {
+    pub enhanced: bool,
+    /// The state motion; its `motion` None keeps the reticle still.
+    pub look: bfe_render::hud_model::reticle_look::ReticleLook,
+    /// Battle seconds of the last frame the motion was stepped at.
+    clock: Option<f64>,
+}
+
+/// A weapon's mark for the reticle's motion (a change plays the weapon switch): never 0.
+fn weapon_mark(slot: Option<&Slot<'_>>) -> u32 {
+    slot.map_or(1, |s| {
+        s.icon.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193)) | 1
+    })
+}
+
 /// What the playing screen remembers from one frame to the next.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Memory {
@@ -387,6 +414,8 @@ pub(super) struct Memory {
     pub(super) flashes: super::space::Flashes,
     pub(super) leaving: Leaving,
     pub(super) flag_marks: FlagMarks,
+    /// The two team counters' bleed pulses, by counter.
+    pub(super) bleed: [BleedPulse; 2],
 }
 
 /// The player's own points and kills as last drawn, the last change of each, and the battle
@@ -643,30 +672,121 @@ fn faded_gauge(
 
 /// The team counters at the top: points against the target ("9/180") where the mission
 /// shows points, else the reinforcement count, in the definition's colours and font.
-fn scores(p: &mut Painter<'_>, v: &BattleView<'_>) {
+/// The definition's `player1.team1` is the player's own team (left of centre, in the blue
+/// of a victory) and `player1.team2` the other (right, in red), whichever team number the
+/// mission gives the player's side. A counter whose definition pulses with the team's
+/// bleeding (`EventPulseRate`) does so.
+fn scores(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32, bleed: &mut [BleedPulse; 2]) {
     let signals = [
         ("player1.team1.pointsText", "player1.team1.reinforcements"),
         ("player1.team2.pointsText", "player1.team2.reinforcements"),
     ];
-    for (team, (points, reserve)) in v.teams.iter().zip(signals) {
+    for ((team, (points, reserve)), pulse) in own_first(v).into_iter().zip(signals).zip(bleed.iter_mut()) {
         let layout = &p.catalog.layout;
         if team.show_score {
             let Some(w) = layout.binding("text", points) else {
                 continue;
             };
+            let color = pulse_color(w, pulse, team.bleed, v.tick, f);
             p.place(w.pin);
             match team.target {
-                Some(target) => p.game_text(w, w.at, w.color, format_args!("{}/{target}", team.score)),
-                None => p.game_text(w, w.at, w.color, format_args!("{}", team.score)),
+                Some(target) => p.game_text(w, w.at, color, format_args!("{}/{target}", team.score)),
+                None => p.game_text(w, w.at, color, format_args!("{}", team.score)),
             }
         } else if let Some(count) = team.reinforcements {
             let Some(w) = layout.binding("text", reserve) else {
                 continue;
             };
+            let color = pulse_color(w, pulse, team.bleed, v.tick, f);
             p.place(w.pin);
-            p.game_text(w, w.at, w.color, format_args!("{count}"));
+            p.game_text(w, w.at, color, format_args!("{count}"));
         }
     }
+}
+
+/// The battle's two teams with the player's own first, as the HUD's `player1.team1` and
+/// `player1.team2` take them; before the player has a team, in team order.
+fn own_first<'v, 'a>(v: &'v BattleView<'a>) -> [&'v Team<'a>; 2] {
+    let [first, second] = &v.teams;
+    if second.id == v.team && first.id != v.team {
+        [second, first]
+    } else {
+        [first, second]
+    }
+}
+
+/// A HUD element's pulse driven by an event (`EventPulseRate`), as the 2005 game runs it for
+/// the team counters: the event carries the seconds between pulses, which for a team's
+/// `bleedRate` is 1 / its bleed rate (a never-ending wait while it does not bleed), and a new
+/// value starts the count again. The count runs in the game's frames (60 a second here): a
+/// pulse comes on the first frame it reaches zero, turns the element its change colour, and
+/// each frame after takes it 1/60 / `ColorChangeRate` of the way back to its own colour.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BleedPulse {
+    /// The bleed rate the count runs for, and the tick the count started.
+    rate: f32,
+    since: u32,
+    /// The last pulse before the count started again, still easing.
+    earlier: Option<u32>,
+}
+
+/// A change of the event's value smaller than this keeps the running count.
+const PULSE_CHANGE: f64 = 1e-4;
+
+impl BleedPulse {
+    /// The seconds between pulses for `rate` (the event's value).
+    fn period(rate: f32) -> f64 {
+        if rate > 0. {
+            1. / f64::from(rate)
+        } else {
+            f64::from(f32::MAX)
+        }
+    }
+
+    /// The tick of the latest pulse at `tick`, if any.
+    fn latest(&self, tick: u32) -> Option<u32> {
+        let seconds = Self::period(self.rate);
+        let frames = (seconds * 60. - 1e-6).ceil();
+        if frames >= f64::from(u32::MAX) {
+            return self.earlier;
+        }
+        let frames = (frames as u32).max(1);
+        let elapsed = tick.saturating_sub(self.since);
+        if elapsed < frames {
+            return self.earlier;
+        }
+        Some(self.since + elapsed / frames * frames)
+    }
+
+    /// How far the element is its change colour at `tick` and `f` of the next: 1 on a pulse's
+    /// frame, then easing back to 0.
+    fn mix(&mut self, rate: f32, tick: u32, f: f32, change_rate: f64) -> f64 {
+        let rate = if rate.is_finite() { rate.max(0.) } else { 0. };
+        if (Self::period(rate) - Self::period(self.rate)).abs() > PULSE_CHANGE {
+            self.earlier = self.latest(tick);
+            self.rate = rate;
+            self.since = tick;
+        }
+        let Some(pulse) = self.latest(tick) else { return 0. };
+        let step = if change_rate > 0. { (1. / 60. / change_rate).min(1.) } else { 1. };
+        let frames = f64::from(tick.saturating_sub(pulse)) + if f.is_finite() { f64::from(f.clamp(0., 1.)) } else { 0. };
+        (1. - step).powf(frames)
+    }
+}
+
+/// `w`'s colour with its event pulse at `rate`, when its definition has one.
+fn pulse_color(w: &Widget, pulse: &mut BleedPulse, rate: f32, tick: u32, f: f32) -> Color {
+    if w.pulse_event.is_empty() {
+        return w.color;
+    }
+    let mix = pulse.mix(rate, tick, f, w.change_rate);
+    std::array::from_fn(|i| {
+        if i == 3 {
+            w.color[3]
+        } else {
+            w.color[i] + (w.change_color[i] * w.inherit[i] - w.color[i]) * mix
+        }
+    })
 }
 
 /// The game's weapon boxes: the backdrop model, the weapon's own model where its `MeshInfo`
@@ -790,6 +910,15 @@ pub(super) fn segmented_bar(
     } else {
         (p.surface.solid_texture(), [6., 6.], color)
     };
+    // Enhanced: the segment's sharp picture made at its own screen size.
+    let solid = p.surface.solid_texture();
+    let texture = match w.segment.as_ref().map(|seg| seg.bitmap.as_str()) {
+        Some(name) if p.sharp && !name.is_empty() && texture != solid => match p.sharp_art(name, sw, sh) {
+            0 => texture,
+            sharp => sharp,
+        },
+        _ => texture,
+    };
     let bounds = [-sw * 0.5, -sh * 0.5, sw * 0.5, sh * 0.5];
     for i in 0..n {
         let amount = (fill * n as f64 - i as f64).clamp(0., 1.);
@@ -903,13 +1032,18 @@ fn scope_overlay(p: &mut Painter<'_>, name: &str) -> bool {
             0,
         );
     }
+    // Enhanced: each quarter is the scope's sharp picture made at the quarter's screen size.
+    let quarter = match p.sharp_art(name, rx, ry) {
+        0 => tex,
+        sharp => sharp,
+    };
     for (rect, uv) in [
         ([cx - rx, cy - ry, rx, ry], [0., 0., 1., 1.]),
         ([cx, cy - ry, rx, ry], [1., 0., 0., 1.]),
         ([cx - rx, cy, rx, ry], [0., 1., 1., 0.]),
         ([cx, cy, rx, ry], [1., 1., 0., 0.]),
     ] {
-        p.image(rect, tex, uv, WHITE, 0);
+        p.image(rect, quarter, uv, WHITE, 0);
     }
     true
 }
@@ -924,6 +1058,8 @@ pub(super) fn reticle(
     tick: u32,
     f: f32,
     scoped: bool,
+    style: &mut ReticleStyle,
+    weapon: u32,
 ) {
     let color = match aim.relation {
         AimRelation::Enemy => team_color(false),
@@ -931,6 +1067,15 @@ pub(super) fn reticle(
         _ if target.is_some_and(|t| t.lock == Lock::Locked) => team_color(false),
         _ => WHITE,
     };
+    if style.enhanced {
+        let relation = match aim.relation {
+            AimRelation::Enemy => 2,
+            AimRelation::Friendly => 1,
+            _ if target.is_some_and(|t| t.lock == Lock::Locked) => 2,
+            _ => 0,
+        };
+        return enhanced_reticle(p, desired, aim, at, tick, f, scoped, style, weapon, relation, color);
+    }
     let layout = &p.catalog.layout;
     let tinted = |w: &bfe_render::hud_model2::Widget| [color[0], color[1], color[2], w.color[3]];
     // Back to front as the definition lists them: outline, shape, bullseye. A scope keeps only
@@ -983,6 +1128,90 @@ pub(super) fn reticle(
     }
 }
 
+/// The Enhanced reticle: the pieces [`reticle`] draws, from their sharp pictures (the models'
+/// outlines made at the screen's size), with the 2004 reticle's state motion: the colour
+/// cross-fades, an enemy pops and turns it into place, a friend a gentler pop, a lost target a soft
+/// settle, a hit a quick snap, a weapon switch fades the old reticle out larger, a zoom arrives
+/// from larger. Drawing only, about the reticle's own centre.
+#[allow(clippy::too_many_arguments)]
+fn enhanced_reticle(
+    p: &mut Painter<'_>,
+    desired: &str,
+    aim: &Aim<'_>,
+    at: [f64; 2],
+    tick: u32,
+    f: f32,
+    scoped: bool,
+    style: &mut ReticleStyle,
+    weapon: u32,
+    relation: u32,
+    color: Color,
+) {
+    let frac = if f.is_finite() { f.clamp(0., 1.) } else { 0. };
+    let now = (f64::from(tick) + f64::from(frac)) / 60.;
+    let dt = style.clock.map_or(0., |then| (now - then).clamp(0., 0.25));
+    style.clock = Some(now);
+    style.look.advance(dt);
+    let hits = aim.hit.map_or(0., |h| f64::from(h.tick) + if h.critical { 0.5 } else { 0. });
+    let shown = style.look.observe(0, relation, weapon, color, scoped, hits);
+    let pose = style.look.pose(0);
+    let layout = &p.catalog.layout;
+    let tinted = |w: &Widget, alpha: f64| [shown[0], shown[1], shown[2], w.color[3] * alpha];
+    let plain = |w: &Widget, alpha: f64| [w.color[0], w.color[1], w.color[2], w.color[3] * alpha];
+    // The reticle being switched away from, fading out larger.
+    if let (false, Some((_, old))) = (scoped, style.look.leaving(0)) {
+        if let Some(w) = layout.named("player1reticule_outline") {
+            p.model_posed(&w.mesh, at, w.scale, plain(w, old.alpha), old.scale, old.turn);
+        }
+        if let Some(w) = layout.named("player1reticule_shape") {
+            p.model_posed(&w.mesh, at, w.scale, tinted(w, old.alpha), old.scale, old.turn);
+        }
+    }
+    if !scoped {
+        if let Some(w) = layout.named("player1reticule_outline") {
+            p.model_posed(&w.mesh, at, w.scale, plain(w, pose.alpha), pose.scale, pose.turn);
+        }
+        if let Some(w) = layout.named("player1reticule_shape") {
+            match p.model_rect(&w.mesh, at, w.scale) {
+                // A weapon's own reticle picture (the 2005 game's own data names none it has)
+                // is drawn as Classic draws it.
+                Some(rect) if !desired.is_empty() && p.art(desired) != 0 => {
+                    p.icon(rect, desired, tinted(w, pose.alpha));
+                }
+                _ => {
+                    p.model_posed(&w.mesh, at, w.scale, tinted(w, pose.alpha), pose.scale, pose.turn);
+                }
+            }
+        }
+    }
+    if let Some(w) = layout.named("player1reticule_bullseye") {
+        p.model_posed(&w.mesh, at, w.scale, tinted(w, pose.alpha), pose.scale, pose.turn);
+    }
+    if let Some(hit) = aim.hit.filter(|h| tick >= h.tick) {
+        let name = if hit.critical { "player1reticule_criticalhit" } else { "player1reticule_hit" };
+        let Some(w) = layout.named(name) else {
+            return;
+        };
+        let age = ((tick - hit.tick) as f64 + f64::from(frac)) / 60.;
+        let [fade_in, hold, fade_out] = w.fade;
+        let shown_for = fade_in + hold + w.sustain;
+        let factor = if fade_in > 0. && age < fade_in {
+            age / fade_in
+        } else if age < shown_for {
+            1.
+        } else if fade_out > 0. {
+            (1. - (age - shown_for) / fade_out).clamp(0., 1.)
+        } else {
+            0.
+        };
+        if factor > 0. {
+            let mut col = w.color;
+            col[3] *= factor;
+            p.model_posed(&w.mesh, at, w.scale, col, 1., 0.);
+        }
+    }
+}
+
 /// The small map's backdrop under its picture: black, as the 2005 game builds it, at its own
 /// alpha (63 of 255), which with the picture's own alpha darkens the world under the disc to
 /// 0.43 as the game's frames show.
@@ -1006,7 +1235,10 @@ fn radar(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) -> Option<[f64; 4]> {
     let solid = p.surface.solid_texture();
     p.image(rect, solid, UV, BACKDROP, mask);
     let center = point(pose.map, f);
-    let heading = -f64::from(pose.yaw.angle_at(f));
+    // Battlefield facing is (sin yaw, cos yaw) with +Z south and -Z north; rotating
+    // the north-up map by (yaw - PI) puts the viewer's facing straight up and turns
+    // the map counter-clockwise when the viewer turns right.
+    let heading = f64::from(pose.yaw.angle_at(f)) - std::f64::consts::PI;
     let (sin, cos) = heading.sin_cos();
     let rotate = |dx: f64, dy: f64| [cos * dx - sin * dy, sin * dx + cos * dy];
     let local = rotate_z(translate(p.matrix, x, y, 0.), heading);
@@ -1216,9 +1448,15 @@ fn target_info(p: &mut Painter<'_>, t: &Target<'_>, team: u8, f: f32) {
             let (v0, v1) = if dy > 0. { (v0, v1) } else { (v1, v0) };
             let w = art.rect[2].abs().min((r - l) / 2.);
             let h = art.rect[3].abs().min((b - t0) / 2.);
+            // Enhanced: a corner that shows its whole picture is drawn from its sharp picture.
+            let whole = (u1 - u0).abs() == 1. && (v1 - v0).abs() == 1.;
+            let texture = match if whole { p.sharp_art(&art.bitmap, w, h) } else { 0 } {
+                0 => p.art(&art.bitmap),
+                sharp => sharp,
+            };
             p.image(
                 [x.min(x + dx * w), y.min(y + dy * h), w, h],
-                p.art(&art.bitmap),
+                texture,
                 [u0, v0, u1, v1],
                 tint,
                 0,
@@ -1227,12 +1465,29 @@ fn target_info(p: &mut Painter<'_>, t: &Target<'_>, team: u8, f: f32) {
     }
 }
 
-/// The message list at the top left: the newest visible messages in the definition's
-/// format, kill messages in the game's own wording ("A killed B").
-/// Glyphs one message may hold: two player names at their longest and the game's wording.
+/// Glyphs one kill message or notice may hold: two player names at their longest and the
+/// game's wording.
 const MESSAGE_GLYPHS: usize = 96;
+/// Glyphs one chat line may hold: a speaker's name and the longest text a server passes on.
+const CHAT_GLYPHS: usize = 320;
+/// The 2005 game's chat colour: every line it lists, and the entry line when speaking to all.
+const CHAT: Color = [223. / 255., 223. / 255., 32. / 255., 1.];
+/// The entry line when speaking to the team.
+const CHAT_TEAM: Color = [32. / 255., 223. / 255., 32. / 255., 1.];
+/// The game's text ids of "Say:", "Say Team:" and the server's own name.
+const SAY: &str = "3dfa66f3";
+const SAY_TEAM: &str = "aebd5182";
+const ADMIN: &str = "10e2f4e1";
+/// Where the entry line's text starts, down from the top of the screen on the plane, and the
+/// opacity of the strip behind it (160 of 255).
+const CHAT_TOP: f64 = 3.;
+const STRIP_ALPHA: f64 = 160. / 255.;
 
-fn messages(p: &mut Painter<'_>, v: &BattleView<'_>) {
+/// The message list at the top left, the one list for kill messages, notices and chat: the
+/// newest messages that fit its `NumLines` rows, oldest at the top, each in its own colour.
+/// A new line fades in; a line past its time fades out and the lines under it then move up at
+/// the definition's `ScrollSpeed`.
+fn messages(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) {
     let layout = &p.catalog.layout;
     let Some(list) = layout.binding("MultilineText", "player1.message") else {
         return;
@@ -1257,47 +1512,130 @@ fn messages(p: &mut Painter<'_>, v: &BattleView<'_>) {
         scale: 1.,
         spacing: super::paint::TEXT_SPACING,
     };
+    let [fade_in, _, fade_out] = format.fade;
+    let speed = list.scroll;
+    let now = f64::from(v.tick) + f64::from(f);
     let catalog = p.catalog;
     let labels = p.glyph_limit;
-    p.glyph_limit = MESSAGE_GLYPHS;
-    // Producers publish sequence order: the newest messages that fit, each with its rows.
-    let mut picked = [(0usize, 0usize); 64];
+    // Producers publish the oldest first: the newest messages that fit, each with its rows,
+    // the room it still takes in rows and how opaque it is.
+    let mut picked = [(0usize, 0usize, 0usize, 0f64, 0f64); 64];
     let mut count = 0;
     let mut used = 0;
     for (index, e) in v.events.iter().enumerate().rev() {
         if used >= rows || count == picked.len() {
             break;
         }
-        if e.until_tick <= v.tick || !e.audience.includes(v.player, v.team) {
+        if !e.audience.includes(v.player, v.team) {
             continue;
         }
-        let ([a, b, c, d, f], _) = message_text(catalog, v.mode, e, format.color);
-        let at = Rows { at: [0.; 2], width, step, count: rows - used };
-        let need = p.wrapped_rows(setting, at, format_args!("{a}{b}{c}{d}{f}"));
-        if need > 0 {
-            picked[count] = (index, need);
+        // Seconds since the line's time ran out.
+        let gone = (e.until_tick <= v.tick).then(|| (now - f64::from(e.until_tick)) / 60.);
+        if gone.is_some_and(|age| age >= fade_out && speed <= 0.) {
+            continue;
+        }
+        let ([a, b, c, d, g], _) = message_text(catalog, v.mode, e, format.color);
+        p.glyph_limit = message_glyphs(e);
+        let at = Rows { at: [0.; 2], width, step, count: rows };
+        let whole = p.wrapped_rows(setting, at, format_args!("{a}{b}{c}{d}{g}"));
+        // A full list has dropped the oldest rows first, a long line's one at a time.
+        let need = whole.min(rows - used);
+        if need == 0 {
+            continue;
+        }
+        let (room, opacity) = match gone {
+            // Fading out where it stands, then giving up its rows.
+            Some(age) if age < fade_out => (need as f64, 1. - age / fade_out),
+            Some(age) => ((need as f64 - (age - fade_out) * speed).max(0.), 0.),
+            None => {
+                // Fading in from the tick it joined the list.
+                let opacity = match e.until_tick.checked_sub(MESSAGE_TICKS) {
+                    Some(born) if fade_in > 0. => ((now - f64::from(born)) / 60. / fade_in).clamp(0., 1.),
+                    _ => 1.,
+                };
+                (need as f64, opacity)
+            }
+        };
+        if room > 0. {
+            picked[count] = (index, need, whole - need, room, opacity);
             count += 1;
             used += need;
         }
     }
     // Oldest at the top, newest at the bottom of the list.
-    let mut row = 0;
-    for &(index, need) in picked[..count].iter().rev() {
-        let ([a, b, c, d, f], color) = message_text(catalog, v.mode, &v.events[index], format.color);
-        let at = Rows {
-            at: [list.rect[0], list.rect[1] + row as f64 * step],
-            width,
-            step,
-            count: need,
-        };
-        p.set_wrapped(setting, at, color, format_args!("{a}{b}{c}{d}{f}"));
-        row += need;
+    let mut row = 0.;
+    for &(index, need, skip, room, opacity) in picked[..count].iter().rev() {
+        if opacity > 0. {
+            let e = &v.events[index];
+            let ([a, b, c, d, g], color) = message_text(catalog, v.mode, e, format.color);
+            p.glyph_limit = message_glyphs(e);
+            let at = Rows {
+                at: [list.rect[0], list.rect[1] + row * step],
+                width,
+                step,
+                count: need,
+            };
+            let color = faded(color, opacity as f32);
+            p.set_wrapped_after(setting, at, skip, color, format_args!("{a}{b}{c}{d}{g}"));
+        }
+        row += room;
     }
     p.glyph_limit = labels;
 }
 
+/// Glyphs a message may hold: a chat line is a name and up to the wire's longest text.
+fn message_glyphs(e: &Event<'_>) -> usize {
+    match e.message {
+        Message::Chat { .. } => CHAT_GLYPHS,
+        _ => MESSAGE_GLYPHS,
+    }
+}
+
+/// The line the player is typing: the game's own strip along the top of the screen, above
+/// the message list, with "Say:" or "Say Team:" in the channel's colour, the text after it
+/// and a blinking cursor.
+pub(super) fn chat_entry(p: &mut Painter<'_>, entry: &ChatEntry<'_>) {
+    const FONT: &str = "gamefont_small";
+    p.place([0.; 2]);
+    let left = p
+        .catalog
+        .layout
+        .binding("MultilineText", "player1.message")
+        .map_or(0.01 * PLANE[0], |list| list.rect[0]);
+    let height = p.line_height(FONT);
+    let strip = [-3., CHAT_TOP - 3., p.window_width() + 6., height + 6.];
+    let backdrop = p.art("tooltip_bg");
+    if backdrop != 0 {
+        p.image(strip, backdrop, UV, [1., 1., 1., STRIP_ALPHA], 0);
+    } else {
+        p.solid(strip, [0., 0., 0., STRIP_ALPHA]);
+    }
+    let (key, word, color) = if entry.team {
+        (SAY_TEAM, "Say Team:", CHAT_TEAM)
+    } else {
+        (SAY, "Say:", CHAT)
+    };
+    let label = p.catalog.localized(key).map_or(word, str::trim);
+    let setting = Setting {
+        font: FONT,
+        align: 0,
+        valign: 0,
+        shadow: true,
+        scale: 1.,
+        spacing: super::paint::TEXT_SPACING,
+    };
+    let labels = p.glyph_limit;
+    p.glyph_limit = CHAT_GLYPHS;
+    p.set_line(setting, [left, CHAT_TOP], [0., 0.], color, format_args!("{label}"));
+    let after = left + p.text_width(setting, format_args!("{label}")) + 4.;
+    let cursor = if entry.cursor { "I" } else { "" };
+    p.set_line(setting, [after, CHAT_TOP], [0., 0.], color, format_args!("{}{cursor}", entry.draft));
+    p.glyph_limit = labels;
+}
+
 /// A message's text in five pieces (written one after another) and its colour: a notice in the
-/// player's team colour, a kill in the game's own wording for the case in the list's colour.
+/// player's team colour, a kill in the game's own wording for the case in the list's colour, a
+/// chat line as "name: text" in the game's chat colour (its team chat looks the same).
 fn message_text<'a>(
     catalog: &'a bfe_render::hud_model2::catalog::Catalog,
     mode: Mode,
@@ -1306,6 +1644,10 @@ fn message_text<'a>(
 ) -> ([&'a str; 5], Color) {
     match e.message {
         Message::Notice(c) => ([c.resolve(catalog), "", "", "", ""], team_color(true)),
+        Message::Chat { sender, text } => {
+            let name = sender.unwrap_or_else(|| catalog.localized(ADMIN).map_or("Admin", str::trim));
+            ([name, ": ", text, "", ""], CHAT)
+        }
         Message::Kill {
             killer,
             victim,

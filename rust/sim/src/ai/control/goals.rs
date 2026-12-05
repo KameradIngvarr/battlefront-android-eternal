@@ -273,6 +273,19 @@ pub fn post_weight(post: &PostSnap, team: f64, faction: f64) -> f64 {
     }
 }
 
+/// A 2005 post's weight for a team as the 2005 maps write it (the rule `select_objective_swbf2` draws by): the
+/// side's `Value_DEF` while a friend holds the post, its `Value_ATK` while an enemy does, and half of both while it
+/// stands neutral. The Enhanced post choice reads a 2005 map's weights through this.
+pub fn post_weight_swbf2(post: &PostSnap, team: f64, faction: f64, relation: &dyn Fn(f64, f64) -> f64) -> f64 {
+    let at = |values: &[f64; 6]| if faction >= 0.0 && faction == v8math::trunc(faction) {
+        values.get(faction as usize).copied().unwrap_or(0.0)
+    } else { 0.0 };
+    let toward = relation(team, owner_of(post));
+    if toward >= 1.0 { at(&post.ai.def) }
+    else if toward < 0.0 { at(&post.ai.atk) }
+    else { v8math::fround((at(&post.ai.atk) + at(&post.ai.def)) * 0.5) }
+}
+
 /// The attack bias.
 pub const OBJECTIVE_ATTACK_BIAS: f64 = 3.0;
 
@@ -348,6 +361,20 @@ impl<'a> ObjectivePost<'a> {
             values.get(faction as usize).copied().unwrap_or(0.)
         } else { 0. };
         if team==1. { at(self.attack) } else if team==2. || team==3. && faction>0. { at(self.defend) } else { 0. }
+    }
+    pub(crate) fn defend_weight(self, faction: f64) -> f64 {
+        if faction>=0. && faction==v8math::trunc(faction) {
+            self.defend.get(faction as usize).copied().unwrap_or(0.)
+        } else { 0. }
+    }
+    /// `post_weight_swbf2` for this view: a 2005 map's weights by the post's owner.
+    pub(crate) fn weight_swbf2(self, team: f64, faction: f64, relation: &dyn Fn(f64,f64)->f64) -> f64 {
+        let at=|values:&[f64]| if faction>=0. && faction==v8math::trunc(faction) {
+            values.get(faction as usize).copied().unwrap_or(0.)
+        } else { 0. };
+        let toward=relation(team,self.owner());
+        if toward>=1. { at(self.defend) } else if toward<0. { at(self.attack) }
+        else { v8math::fround((at(self.attack)+at(self.defend))*0.5) }
     }
 }
 
@@ -436,6 +463,80 @@ pub fn select_objective_rows<'a>(
     None
 }
 
+/// The 2005 game's Conquest post choice. Every active post no friend of the team holds is a candidate, weighted for
+/// the bot's side (`faction`) by the post's `Value_ATK` while an enemy holds it and by half of `Value_ATK` plus
+/// `Value_DEF` while it stands neutral; a driver leaves out a post that bans his vehicle's size, the previous post is
+/// left out when asked, and a weight of 0 or less never wins. One draw over the summed weights picks; there is no pull
+/// towards the nearest post. With no candidate, the same choice runs over every post, a friend's weighted by its
+/// `Value_DEF`.
+#[allow(clippy::too_many_arguments)]
+pub fn select_objective_swbf2<'a>(
+    count: usize, post: &dyn Fn(usize) -> ObjectivePost<'a>, scratch: &mut ObjectiveScratch,
+    team: f64, faction: f64, draws: &mut dyn super::world::Draws,
+    relation: &dyn Fn(f64,f64)->f64, driver: bool, vehicle_mask: f64,
+    exclude_previous: bool, previous: Option<usize>,
+) -> Option<usize> {
+    let side = |values: &[f64]| if faction >= 0. && faction == v8math::trunc(faction) {
+        values.get(faction as usize).copied().unwrap_or(0.)
+    } else { 0. };
+    let weight = |p: ObjectivePost<'_>| {
+        let toward = relation(team, p.owner());
+        if toward >= 1. { side(p.defend) }
+        else if toward < 0. { side(p.attack) }
+        else { v8math::fround((side(p.attack) + side(p.defend)) * 0.5) }
+    };
+    for any in [false, true] {
+        scratch.list.clear();
+        let mut total = 0.0;
+        for i in 0..count {
+            let p = post(i);
+            if !p.active
+                || (!any && relation(team, p.owner()) >= 1.)
+                || (driver && (v8math::to_int32(p.bans) & v8math::to_int32(vehicle_mask)) != 0)
+                || (exclude_previous && previous == Some(i))
+                || weight(p).is_nan() || weight(p) <= 0. {
+                continue;
+            }
+            scratch.list.push(i);
+            total = v8math::fround(weight(p) + total);
+        }
+        if total > 0. {
+            let draw = super::difficulty::draw_range(&mut || draws.a_uniform(), 0.0, total);
+            let mut sum = 0.0;
+            for &i in &scratch.list {
+                sum = v8math::fround(weight(post(i)) + sum);
+                if draw <= sum {
+                    return Some(i);
+                }
+            }
+            return scratch.list.last().copied();
+        }
+    }
+    scratch.list.clear();
+    for i in 0..count {
+        if post(i).active {
+            scratch.list.push(i);
+        }
+    }
+    // Every active post drawn evenly, drawn again while it is the excluded previous one: at most `REDRAWS` draws,
+    // then the first other post (a 2^-64 chance with two posts or more). The only active post is chosen when allowed.
+    const REDRAWS: usize = 64;
+    let allowed = |i: usize| !exclude_previous || previous != Some(i);
+    match scratch.list.len() {
+        0 => None,
+        1 => Some(scratch.list[0]).filter(|&i| allowed(i)),
+        n => {
+            for _ in 0..REDRAWS {
+                let chosen = scratch.list[draws.a_int(0.0, n as f64 - 1.0) as usize];
+                if allowed(chosen) {
+                    return Some(chosen);
+                }
+            }
+            scratch.list.iter().copied().find(|&i| allowed(i))
+        }
+    }
+}
+
 /// factionOf: a team name's faction; anything
 /// unrecognized is Locals (5), "neutral" is none.
 pub fn faction_of(name: &str) -> f64 {
@@ -488,13 +589,69 @@ pub struct Objectives {
     /// Team and authored-name identity -> last recruit (Enhanced).
     pub recruit_at: Vec<(RecruitKey, f64)>,
     pub poll_at: f64,
+    /// Enhanced 2005: each post's last owner (0 never owned), read once a second.
+    pub last_owner: Vec<f64>,
 }
 
 impl Objectives {
     pub fn classic() -> Self {
-        Objectives { enhanced: false, threat_at: Vec::new(), recruit_at: Vec::new(), poll_at: 0.0 }
+        Objectives { enhanced: false, threat_at: Vec::new(), recruit_at: Vec::new(), poll_at: 0.0, last_owner: Vec::new() }
     }
     pub fn enhanced() -> Self {
-        Objectives { enhanced: true, threat_at: Vec::new(), recruit_at: Vec::new(), poll_at: 0.0 }
+        Objectives { enhanced: true, threat_at: Vec::new(), recruit_at: Vec::new(), poll_at: 0.0, last_owner: Vec::new() }
+    }
+}
+
+#[cfg(test)]
+mod swbf2_conquest_tests {
+    use super::{select_objective_swbf2, ObjectivePost, ObjectiveScratch};
+    use crate::ai::nav::math::Vec3;
+
+    /// One draw, always the same uniform number.
+    struct Fixed(f64);
+    impl super::super::world::Draws for Fixed {
+        fn a_uniform(&mut self) -> f64 { self.0 }
+        fn b_uniform(&mut self) -> f64 { self.0 }
+    }
+
+    fn post(team: f64, attack: &'static [f64], defend: &'static [f64]) -> ObjectivePost<'static> {
+        ObjectivePost { active: true, team, position: Vec3::default(), spawn: true, ally: false, class_spawn_points: 0.,
+            building_alive: Some(true), bans: 0., attack, defend }
+    }
+
+    #[test]
+    fn a_2005_conquest_bot_weighs_posts_by_its_sides_values_and_takes_a_friends_post_only_when_nothing_else_is_left() {
+        // The republic (faction 3), team 1; team 2 its enemy; team 0 nobody.
+        static ATK20: [f64; 6] = [0., 0., 0., 20., 0., 0.];
+        static DEF10: [f64; 6] = [0., 0., 0., 10., 0., 0.];
+        static ZERO: [f64; 6] = [0.; 6];
+        let relation = |a: f64, b: f64| if a == b && a != 0. { 1. } else if a == 0. || b == 0. { 0. } else { -1. };
+        let mut scratch = ObjectiveScratch::default();
+        // A friend's post (never while another is left), an enemy's (its attack value, 20) and a neutral one (half
+        // of attack plus defend, 15): the draw runs over 35, in the posts' order, with no pull to the nearest.
+        let posts = [post(1., &ATK20, &DEF10), post(2., &ATK20, &DEF10), post(0., &ATK20, &DEF10)];
+        let pick = |u: f64, previous: Option<usize>, scratch: &mut ObjectiveScratch| select_objective_swbf2(3, &|i| posts[i],
+            scratch, 1., 3., &mut Fixed(u), &relation, false, 0., previous.is_some(), previous);
+        assert_eq!(pick(0.0, None, &mut scratch), Some(1));
+        assert_eq!(pick(0.57, None, &mut scratch), Some(1));
+        assert_eq!(pick(0.58, None, &mut scratch), Some(2));
+        assert_eq!(pick(0.999, None, &mut scratch), Some(2));
+        // The previous post is left out.
+        assert_eq!(pick(0.0, Some(1), &mut scratch), Some(2));
+        // Nothing but a friend's post weighs anything: that one, by its defend value.
+        let only_friend = [post(1., &ATK20, &DEF10), post(2., &ZERO, &ZERO), post(0., &ZERO, &ZERO)];
+        assert_eq!(select_objective_swbf2(3, &|i| only_friend[i], &mut scratch, 1., 3., &mut Fixed(0.5), &relation,
+            false, 0., false, None), Some(0));
+        // A driver leaves out a post that bans his size.
+        let mut banned = posts;
+        banned[1].bans = 2.;
+        assert_eq!(select_objective_swbf2(3, &|i| banned[i], &mut scratch, 1., 3., &mut Fixed(0.0), &relation,
+            true, 2., false, None), Some(2));
+        // Every weight zero: falls back to an active post other than previous.
+        let zeroed = [post(1., &ZERO, &ZERO), post(2., &ZERO, &ZERO), post(0., &ZERO, &ZERO)];
+        assert_eq!(select_objective_swbf2(3, &|i| zeroed[i], &mut scratch, 1., 3., &mut Fixed(0.0), &relation,
+            false, 0., false, None), Some(0));
+        assert_eq!(select_objective_swbf2(3, &|i| zeroed[i], &mut scratch, 1., 3., &mut Fixed(0.5), &relation,
+            false, 0., true, Some(0)), Some(1));
     }
 }

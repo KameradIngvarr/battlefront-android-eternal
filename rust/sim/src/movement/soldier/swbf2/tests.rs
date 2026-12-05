@@ -202,13 +202,17 @@ fn roll_boosts_existing_motion_once_and_uses_the_class_steering_row() {
         rig.mover().velocity = V3::new(vx, 0., vz);
         let input = Input { forward: 1., ..Input::default() };
         assert!(!rig.tick(input, ROLL));
-        let gain = if vx.abs() == 3.0 { 12.0 / 5.0 - 1.0 } else { 0. };
-        near(rig.mover().velocity.x, vx * (1. + gain));
-        if vz == 0.05 {
-            // Ground contact can remove this small residual. It cannot become a boost.
-            assert!(rig.mover().velocity.z.abs() <= vz);
+        // The tick's drive moves him by the keys first, then the roll boosts that motion to the roll speed
+        // (12 m/s here) unless he was faster; the side part keeps its sign, a backward part is never boosted.
+        let v = rig.mover().velocity;
+        let speed = v8math::sqrt(v.x * v.x + v.z * v.z);
+        if vz < 0.0 {
+            // Moving back: the backward part stays as the drive left it, only the side part is boosted.
+            assert!(v.z < 0.0 && v.x > 6.0, "{vx},{vz}: {v:?}");
         } else {
-            near(rig.mover().velocity.z, vz + js_max(vz, 0.) * gain);
+            // Faster than the roll speed (14 m/s): the tick's drive has slowed him first, no boost.
+            assert!(speed > if vz == 14.0 { 12.5 } else { 11.5 }, "{vx},{vz}: {v:?}");
+            assert!(v.z > 0.0 && (vx == 0.0 || v.x.signum() == vx.signum()), "{vx},{vz}: {v:?}");
         }
         assert_eq!(rig.state.roll.unwrap().direction, RollDirection::Forward);
         near(rig.state.energy, rig.tuning.energy_capacity - rig.tuning.energy_cost_roll);
@@ -395,9 +399,13 @@ fn expired_restored_roll_finishes_before_displacement() {
 }
 
 #[test]
-fn zero_speed_roll_never_normalizes_a_zero_vector() {
+fn a_forced_roll_from_rest_without_keys_never_normalizes_a_zero_vector() {
+    // With keys the drive has moved him before the roll (see the stock-offset test); a roll with no keys and no
+    // motion boosts nothing and stays finite.
     let mut rig = Rig::new(false);
-    assert!(!rig.tick(Input { right: 1., ..Input::default() }, ROLL));
+    let forced = MovementOverride { force_roll: Some(RollDirection::Forward), ..MovementOverride::default() };
+    rig.movement.advance_profiled(&mut rig.collision, rig.id, &Input::default(), DT,
+        Some(Step { override_: Some(forced), actions: ROLL, tuning: &rig.tuning, state: &mut rig.state })).unwrap();
     assert_eq!(rig.mover().position, V3::ZERO);
     assert_eq!(rig.mover().velocity, V3::ZERO);
 }
@@ -645,24 +653,29 @@ fn held_sprint_waits_for_exhaustion_recovery_and_accepts_a_fresh_low_balance() {
 }
 
 #[test]
-fn unsupported_roll_enters_fall_with_its_horizontal_velocity() {
+fn an_unsupported_roll_carries_on_through_the_air_on_its_clock() {
     let mut rig = Rig::on(terrain(1.0, 0.0, None));
     rig.mover().velocity.z = 2.;
     assert!(!rig.tick(Input { forward: 1., ..Input::default() }, ROLL));
-    for _ in 0..10 {
-        if rig.state.roll.is_none() { break; }
+    let ticks = (rig.tuning.roll_seconds() / DT).ceil() as usize;
+    let (mut off_ground, mut last) = (0, rig.mover().position);
+    for _ in 1..ticks {
+        assert!(rig.state.roll.is_some(), "a roll ends on its clock, not when the ground runs out");
         assert!(!rig.tick(Input::default(), Actions::default()));
+        let m = rig.mover();
+        assert_eq!(m.air, Air::None);
+        if !m.grounded {
+            off_ground += 1;
+            // Falling while it rolls on, with the speed it rolled off at less the drag.
+            assert!(m.position.y <= last.y && m.position.z > last.z, "{:?} after {:?}", m.position, last);
+            assert!(m.velocity.z < 12.0 && m.velocity.z > 11.0, "{:?}", m.velocity);
+        }
+        last = m.position;
     }
+    assert!(off_ground > 10);
+    for _ in 0..3 { rig.tick(Input::default(), Actions::default()); }
     assert!(rig.state.roll.is_none());
-    assert!(!rig.mover().grounded);
-    assert_eq!(rig.mover().air, Air::Fall);
-    let pos = rig.mover().position;
-    assert!((0.5..2.0).contains(&pos.z));
-    near(rig.mover().velocity.z, 12.0);
     near(rig.state.energy, rig.tuning.energy_capacity - rig.tuning.energy_cost_roll);
-    rig.tick(Input::default(), Actions::default());
-    assert!(rig.mover().position.y < pos.y);
-    assert!(rig.mover().position.z > pos.z);
 }
 
 #[test]
@@ -737,6 +750,91 @@ fn roll_direction_gate_rejects_backwards_and_short_stick() {
         assert_eq!(rig.state.roll.map(|r| r.direction), expected);
         assert_eq!(rig.state.energy < rig.tuning.energy_capacity, expected.is_some());
     }
+}
+
+#[test]
+fn a_roll_pressed_with_or_just_after_its_key_from_standing_goes_along_the_key() {
+    // Stock captures from standing still: A, D and W each with the roll key on the same frame or 1, 2 or 3 frames
+    // later all roll fully along the key (none in place). Here 0 to 6 ticks at 60 Hz.
+    for (forward, right, name) in [(0., -1., "A"), (0., 1., "D"), (1., 0., "W")] {
+        for lead in [0u32, 1, 2, 3, 6] {
+            let mut rig = Rig::new(false);
+            let keys = Input { forward, right, ..Input::default() };
+            for _ in 0..lead {
+                rig.tick(keys, Actions::default());
+            }
+            rig.tick(keys, ROLL);
+            assert!(rig.state.roll.is_some(), "{name} +{lead}: no roll");
+            let v = rig.mover().velocity;
+            let along = v.x * -right + v.z * forward; // the key's direction at yaw 0 (right = -x)
+            let speed = v8math::sqrt(v.x * v.x + v.z * v.z);
+            assert!(speed > 11.0 && along > 0.98 * speed, "{name} +{lead}: {v:?}");
+        }
+    }
+}
+
+#[test]
+fn s_alone_or_no_direction_never_rolls_from_any_start() {
+    // Stock captures: S alone and the roll key alone give no roll standing, walking, sprinting or crouched, and
+    // walking backward then rolling gives none either.
+    let sprint = Actions { sprint: true, roll: false, ai: false };
+    let starts: [(&str, Input, Actions); 4] = [
+        ("standing", Input::default(), Actions::default()),
+        ("walking back", Input { forward: -1., ..Input::default() }, Actions::default()),
+        ("sprinting", Input { forward: 1., ..Input::default() }, sprint),
+        ("crouched", Input::default(), Actions::default()),
+    ];
+    for (start, lead, actions) in starts {
+        for press in [Input { forward: -1., ..Input::default() }, Input::default()] {
+            let mut rig = Rig::new(false);
+            if start == "crouched" {
+                rig.mover().posture = Posture::Crouch;
+            }
+            for _ in 0..60 {
+                rig.tick(lead, actions);
+            }
+            let energy = rig.state.energy;
+            rig.tick(press, ROLL);
+            assert!(rig.state.roll.is_none(), "{start}: no roll for forward {}", press.forward);
+            assert!(rig.state.energy > energy - rig.tuning.energy_cost_roll * 0.5, "{start}: no roll charged");
+        }
+    }
+}
+
+#[test]
+fn a_held_roll_button_takes_the_roll_branch_only_while_its_direction_passes_the_gate() {
+    // The game reads the roll button's down state on every tick a soldier could roll, before crouch, jump and
+    // sprint. Held with no direction, the gate fails and he jumps and crouches as usual. Held with a direction, the
+    // roll branch is taken every tick: he rolls, rolls again as soon as one ends, and neither jumps nor crouches.
+    let mut rig = Rig::new(false);
+    for _ in 0..30 {
+        rig.tick(Input::default(), ROLL);
+    }
+    assert!(rig.state.roll.is_none());
+    rig.tick(Input { jump: true, ..Input::default() }, ROLL);
+    assert_eq!(rig.mover().air, Air::Jump, "held with no direction: the jump is taken");
+
+    let mut rig = Rig::new(false);
+    let (mut starts, mut was) = (0, false);
+    for tick in 0..240 {
+        let pressing = if tick % 2 == 0 { Input { jump: true, ..Input::default() } } else { Input { crouch: true, ..Input::default() } };
+        rig.tick(Input { right: -1., ..pressing }, ROLL);
+        let rolling = rig.state.roll.is_some();
+        starts += u32::from(rolling && !was);
+        was = rolling;
+        assert_eq!(rig.mover().air, Air::None, "tick {tick}: no jump while the roll branch is taken");
+        if !rolling {
+            assert_eq!(rig.mover().posture, Posture::Stand, "tick {tick}: no crouch while the roll branch is taken");
+        }
+    }
+    assert!(starts >= 3, "{starts} rolls in 4 s held");
+    // Released: once the last roll ends and his stamina is back, the jump is taken again.
+    for _ in 0..240 {
+        rig.tick(Input::default(), Actions::default());
+    }
+    assert!(rig.state.roll.is_none() && rig.state.energy >= rig.tuning.energy_cost_jump);
+    rig.tick(Input { jump: true, ..Input::default() }, Actions::default());
+    assert_eq!(rig.mover().air, Air::Jump);
 }
 
 #[test]
@@ -1136,6 +1234,7 @@ fn sprint_ignores_crouch_and_accepts_jump() {
 
 mod combat;
 mod replay;
+mod stairs;
 mod trials;
 
 #[test]

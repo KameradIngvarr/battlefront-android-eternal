@@ -17,6 +17,10 @@ use crate::{length, sub, Point};
 
 pub const MAX_BROADCAST_QUEUE: usize = 32;
 pub const MAX_HERO_VO_QUEUE: usize = 16;
+/// Seconds the 2005 game's end display shows the result before its fade to black begins.
+pub const END_SHOWN: f64 = 7.6;
+/// Seconds of that fade (Enhanced fades the end music out over it).
+pub const END_FADE: f64 = 1.0;
 
 /// Hero voice-over event kind gated by `ScriptCB_EnableHeroVO`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +100,8 @@ pub struct Swbf2Director {
     bleeding: [bool; 3],
     bleed_timers: [f64; 3],
     over_elapsed: Option<f64>,
+    /// The player's team the music last chose for (0: none yet).
+    music_team: usize,
 }
 
 impl Default for Swbf2Director {
@@ -125,6 +131,7 @@ impl Default for Swbf2Director {
             bleeding: [false; 3],
             bleed_timers: [0.0; 3],
             over_elapsed: None,
+            music_team: 0,
         }
     }
 }
@@ -510,14 +517,26 @@ impl Phase {
             }
         }
 
-        // End of battle: victory/defeat stings after 2 s.
+        // End of battle, as the 2005 game's end display runs it: the moment the battle is decided
+        // every sound stops and the player's victory or defeat music starts (none for a draw);
+        // when the display's fade begins (END_SHOWN) every sound stops again. Classic cuts there
+        // as the game does; Enhanced fades the music out with the picture's 1 s fade.
         if self.frame[f::OVER] != 0.0 {
-            let before = self.swbf2().and_then(|s| s.director.over_elapsed).unwrap_or(0.0);
+            let started = self.swbf2().and_then(|s| s.director.over_elapsed);
+            let before = started.unwrap_or(0.0);
             let now = before + dt;
             if let Some(swbf2) = self.swbf2_mut() {
                 swbf2.director.over_elapsed = Some(now);
             }
-            if before < 2.0 && now >= 2.0 {
+            if started.is_some() && before < END_SHOWN && now >= END_SHOWN {
+                let fade = if self.frame[f::ENHANCED] != 0.0 { END_FADE } else { 0.05 };
+                for id in 0..n_tracks {
+                    if let Some((voice, _)) = self.director.take_track_voice(id) {
+                        self.streams.stop(&mut self.engine, voice, fade);
+                    }
+                }
+            }
+            if started.is_none() {
                 for id in 0..n_tracks {
                     self.force_stop_track(id);
                 }
@@ -529,12 +548,12 @@ impl Phase {
                 self.stop_swbf2_vehicles();
                 self.stop_swbf2_weapons();
                 self.stop_swbf2_ambience();
+                // OVER is 1 for the own team's victory, 2 for its defeat, 3 for a draw.
                 let team = (self.frame[f::TEAM] as usize).clamp(1, 2);
-                let lost = self.frame[if team == 1 { f::TICKETS1 } else { f::TICKETS2 }] <= 0.0;
-                let track = if lost {
-                    self.director.defeat[team]
-                } else {
-                    self.director.victory[team]
+                let track = match self.frame[f::OVER] as u8 {
+                    1 => self.director.victory[team],
+                    2 => self.director.defeat[team],
+                    _ => NONE,
                 };
                 self.start_track_swbf2(track);
             }
@@ -652,6 +671,20 @@ impl Phase {
 
         // Advance director track clocks using the standard Track fields via helper methods.
         self.director.advance_swbf2_tracks(dt, &wanted);
+
+        // The music is the player's own team's: when the team changes (chosen on the spawn screen
+        // after the battle's first note, or a switch later) the other team's tracks stop at once,
+        // whatever their least play time, and this team's take over below.
+        if self.swbf2().is_some_and(|s| s.director.music_team != team) {
+            for id in 0..n_tracks {
+                if self.director.tracks[id].playing() && !wanted.contains(&id) {
+                    self.force_stop_track(id);
+                }
+            }
+            if let Some(swbf2) = self.swbf2_mut() {
+                swbf2.director.music_team = team;
+            }
+        }
 
         // Stop earlier stage track when a new stage is active and `min_play` allows.
         if stage > 0 {

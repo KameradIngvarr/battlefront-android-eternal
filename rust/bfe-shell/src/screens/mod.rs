@@ -136,6 +136,55 @@ impl MenuRow {
     }
 }
 
+/// Main menu rows that share a line when both are there, left then right.
+const SHARED_LINES: [[&str; 2]; 2] = [["export-content", "import-content"], ["game-content", "add-game"]];
+
+/// Which part of its line a menu row takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuPart {
+    Whole,
+    Left,
+    Right,
+}
+
+/// Each row's line from the top and its part of that line, as the main menu draws
+/// them and moves over them.
+pub fn menu_places(rows: &[MenuRow]) -> impl Iterator<Item = (usize, MenuPart)> + '_ {
+    let starts_pair = move |at: usize| {
+        rows.get(at + 1).is_some_and(|next| {
+            SHARED_LINES.iter().any(|[left, right]| rows[at].id == *left && next.id == *right)
+        })
+    };
+    let mut line = 0;
+    (0..rows.len()).map(move |at| {
+        let part = if starts_pair(at) {
+            MenuPart::Left
+        } else if at > 0 && starts_pair(at - 1) {
+            MenuPart::Right
+        } else {
+            MenuPart::Whole
+        };
+        if at > 0 && part != MenuPart::Right {
+            line += 1;
+        }
+        (line, part)
+    })
+}
+
+/// Structured release-notes body for a [`PopupState::Choice`] (What's new panel and
+/// update-ready notice), grouped under `"NEW"` and `"BUG FIXES"`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PopupNotes {
+    /// Heading shown at the top of the panel (e.g. `"NEW IN PREVIEW 405"`).
+    pub title: String,
+    /// Headlines shown under `"NEW"` (group hidden when empty).
+    pub new_items: Vec<String>,
+    /// Headlines shown under `"BUG FIXES"` (group hidden when empty).
+    pub fix_items: Vec<String>,
+    /// Optional closing note below the groups (e.g. the update notice's restart note).
+    pub footer: String,
+}
+
 /// Modal popup kind (`Ok` notice, `ConfirmExit` `YES`/`NO`, or `HostClosePrompt` 3-button dialog).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PopupState {
@@ -172,6 +221,9 @@ pub enum PopupState {
         kind: String,
         /// The text: a first line that names it, then plain sentences.
         message: String,
+        /// Structured release headlines, when the popup displays grouped release notes.
+        #[serde(default)]
+        notes: Option<PopupNotes>,
         /// The answers, first the one Enter takes by default (one to three).
         buttons: Vec<String>,
         /// The highlighted answer.
@@ -282,6 +334,8 @@ pub struct ShellApp {
     pub stack: Vec<ScreenId>,
     /// Selected row index per row-based screen.
     pub row_cursor: BTreeMap<&'static str, usize>,
+    /// The half of a shared main menu line the highlight was last on (true: the right one).
+    main_right: bool,
     /// Cached rows for the active base screen, updated when state changes.
     pub cached_rows: Vec<MenuRow>,
     /// Instant Action playlist entries (`[{ family, map, era, mode }]`, capped at `MAX_PLAYLIST`).
@@ -322,6 +376,9 @@ pub struct ShellApp {
     pub pulse_elapsed: f64,
     /// Queued interface sound names (`"shell_select_change"`, `"shell_menu_accept"`, etc.).
     pub sound_queue: Vec<&'static str>,
+    /// The window is still coming up out of black after a change (back from a battle): a row
+    /// the pointer happens to rest on as the menus appear is highlighted without its tick.
+    pub quiet_selection: bool,
     /// Queued media events from the latest screen transition.
     pub media_events: Vec<MediaEvent>,
     /// Latest [`ShellAction`] triggered by the user (`LaunchBattle`, `LaunchMultiplayer`, `ExitToWindows`).
@@ -339,6 +396,16 @@ pub(super) enum PendingMpAction {
 }
 
 impl ShellApp {
+    /// The games the player has added, `[2004, 2005]`: a copy of the game chosen, or a map of it
+    /// prepared. The version line speaks of the 2004 game's data only when that game was added; a
+    /// player who never chose it is told nothing about it (its "NOT PREPARED" read like a fault).
+    pub fn set_added_games(&mut self, added: [bool; 2]) {
+        if !added[0] && !self.data.prepared_games()[0] {
+            let kept: Vec<&str> = self.version_text.split("   ").filter(|part| !part.ends_with("NOT PREPARED")).collect();
+            self.version_text = kept.join("   ");
+        }
+    }
+
     /// Creates a new `ShellApp` starting on the click gate (`ScreenId::Gate`),
     /// matching `createShell`.
     pub fn new(data: ShellData, about: Option<&AboutInfo>) -> Self {
@@ -357,6 +424,7 @@ impl ShellApp {
             version_text,
             stack: vec![ScreenId::Gate],
             row_cursor: BTreeMap::new(),
+            main_right: false,
             cached_rows: Vec::new(),
             ia_entries: Vec::new(),
             ia_random: false,
@@ -378,6 +446,7 @@ impl ShellApp {
             gate_elapsed: 0.0,
             pulse_elapsed: 0.0,
             sound_queue: Vec::new(),
+            quiet_selection: false,
             media_events,
             pending_action: None,
         };
@@ -483,7 +552,32 @@ impl ShellApp {
 
     /// Drains queued interface sound cues (`"shell_select_change"`, etc.).
     pub fn drain_sounds(&mut self) -> Vec<&'static str> {
-        std::mem::take(&mut self.sound_queue)
+        let mut sounds = std::mem::take(&mut self.sound_queue);
+        if self.quiet_selection {
+            sounds.retain(|name| *name != "shell_select_change");
+        }
+        sounds
+    }
+
+    /// A menu track came to its end (or could not be played): the music waits its gap of silence,
+    /// then plays the next track. Nothing reported the end before, so the menus fell silent after
+    /// their first track.
+    pub fn music_ended(&mut self, handle: crate::music::TrackHandle) {
+        let step = self.media.music.ended(Some(handle));
+        if step != crate::music::MusicStep::default() {
+            self.media_events.push(MediaEvent::Music(step));
+        }
+    }
+
+    /// Starts the menus' music again: a battle took the front end's mixer away, so the cue the
+    /// menus last set plays nowhere in the new one (back from a battle the menus were silent).
+    pub fn restart_menu_music(&mut self) {
+        let halt = self.media.music.halt();
+        self.media_events.push(MediaEvent::Music(halt));
+        let step = self.media.music.set(Some(crate::music::SOUNDTRACK));
+        if step != crate::music::MusicStep::default() {
+            self.media_events.push(MediaEvent::Music(step));
+        }
     }
 
     /// Drains queued [`MediaEvent`]s from recent transitions or music ticks.
@@ -759,6 +853,13 @@ impl ShellApp {
         let rows = self.rows_for(screen);
         if index < rows.len() && !rows[index].disabled {
             let key = Self::screen_key(screen);
+            if screen == ScreenId::Main {
+                match menu_places(&rows).nth(index) {
+                    Some((_, MenuPart::Left)) => self.main_right = false,
+                    Some((_, MenuPart::Right)) => self.main_right = true,
+                    _ => {}
+                }
+            }
             // Queue `"shell_select_change"` whenever the highlighted row changes.
             let prev = self.row_cursor.insert(key, index);
             if prev != Some(index) {
@@ -866,6 +967,7 @@ impl ShellApp {
                 .unwrap_or(0);
             self.row_cursor
                 .insert(Self::screen_key(ScreenId::Main), first_enabled);
+            self.main_right = false;
             self.sound_queue.push("shell_menu_enter");
             let evs = self.media.begin_enter(&self.data, "main", false);
             self.media_events.extend(evs);
@@ -881,6 +983,11 @@ impl ShellApp {
             self.sound_queue.push("shell_select_change");
             return;
         }
+        // Popups with grouped release notes use Up/Down to scroll the notes, and Left/Right/Tab
+        // to switch buttons.
+        if matches!(self.popup, Some(PopupState::Choice { notes: Some(_), .. })) {
+            return;
+        }
         if self.step_choice(delta) {
             return;
         }
@@ -891,6 +998,11 @@ impl ShellApp {
         // In `INSTANT ACTION`, Up/Down walks the picker's maps.
         if screen == ScreenId::InstantAction {
             self.ia_setup_key(if delta < 0 { "ArrowUp" } else { "ArrowDown" });
+            return;
+        }
+
+        if screen == ScreenId::Main {
+            self.move_main_vertical(delta);
             return;
         }
 
@@ -914,6 +1026,27 @@ impl ShellApp {
         let next_pos = (((pos as isize + delta) % len) + len) % len;
         let next_idx = enabled_indices[next_pos as usize];
         self.set_selected_row_index(screen, next_idx);
+    }
+
+    /// Up/Down on the main menu goes a line at a time (wrapping), and on a shared
+    /// line takes the half the highlight was last on.
+    fn move_main_vertical(&mut self, delta: isize) {
+        let rows = self.rows_for(ScreenId::Main);
+        let places: Vec<_> = menu_places(&rows).collect();
+        let Some(&(line, _)) = places.get(self.selected_row_index(ScreenId::Main)) else {
+            return;
+        };
+        let lines = places.last().map_or(0, |place| place.0) + 1;
+        let want = if self.main_right { MenuPart::Right } else { MenuPart::Left };
+        for step in 1..=lines {
+            let next = if delta < 0 { (line + lines - step) % lines } else { (line + step) % lines };
+            let mut on = (0..rows.len()).filter(|&at| places[at].0 == next && !rows[at].disabled);
+            let first = on.clone().next();
+            if let Some(at) = on.find(|&at| places[at].1 == want).or(first) {
+                self.set_selected_row_index(ScreenId::Main, at);
+                return;
+            }
+        }
     }
 
     /// Moves the highlight across the answers of an open [`PopupState::Choice`] (wrapping).
@@ -951,6 +1084,17 @@ impl ShellApp {
             return;
         }
         let screen = self.current_screen();
+        // Left/Right on the main menu goes between the two rows of a shared line.
+        if screen == ScreenId::Main && self.popup.is_none() && !self.profile.editing {
+            let rows = self.rows_for(screen);
+            let at = self.selected_row_index(screen);
+            let place = menu_places(&rows).nth(at);
+            match place {
+                Some((_, MenuPart::Left)) if delta > 0 => self.set_selected_row_index(screen, at + 1),
+                Some((_, MenuPart::Right)) if delta < 0 => self.set_selected_row_index(screen, at - 1),
+                _ => {}
+            }
+        }
         // Left/Right on an options sub-page steps the selected slider or toggle.
         if let ScreenId::OptionsPage(page) = screen {
             self.adjust_option(page, delta);
@@ -1199,6 +1343,62 @@ mod tests {
         }
     }
 
+    // EXPORT and IMPORT CONTENT share a line, as do GAME CONTENT and ADD A GAME while
+    // both are there: Left/Right goes between the two, Up/Down goes a line at a time
+    // and keeps to the half last used, and every row can still be reached and chosen.
+    #[test]
+    fn main_menu_rows_sharing_a_line_are_all_reachable() {
+        let mut browser = ServerBrowser::default();
+        let mut both = test_shell_data();
+        both.maps.push(swbf2_test_map("zq1a", "FIELD OF ASH"));
+        for (data, lines) in [(both, 9), (test_shell_data(), 9)] {
+            let mut app = ShellApp::new(data, None);
+            app.handle_key("Enter", false, false, false, &mut browser);
+            let rows = app.rows_for(ScreenId::Main);
+            let places: Vec<_> = menu_places(&rows).collect();
+            assert_eq!(places.last().map(|p| p.0 + 1), Some(lines));
+            let add = rows.iter().any(|r| r.id == "add-game");
+            let at = |app: &ShellApp| rows[app.selected_row_index(ScreenId::Main)].id.clone();
+            let press = |app: &mut ShellApp, browser: &mut ServerBrowser, key: &str| {
+                app.handle_key(key, false, false, false, browser);
+                at(app)
+            };
+            // Down the full-width lines to a shared one, entering on its left.
+            for id in ["mp", "mods", "replays", "options", "profile", "export-content"] {
+                assert_eq!(press(&mut app, &mut browser, "ArrowDown"), id);
+            }
+            assert_eq!(press(&mut app, &mut browser, "ArrowLeft"), "export-content");
+            assert_eq!(press(&mut app, &mut browser, "ArrowRight"), "import-content");
+            assert_eq!(press(&mut app, &mut browser, "ArrowRight"), "import-content");
+            // The right half is kept on the way down and back up.
+            let below = if add { "add-game" } else { "game-content" };
+            assert_eq!(press(&mut app, &mut browser, "ArrowDown"), below);
+            if add {
+                assert_eq!(press(&mut app, &mut browser, "a"), "game-content");
+                assert_eq!(press(&mut app, &mut browser, "d"), "add-game");
+            }
+            assert_eq!(press(&mut app, &mut browser, "ArrowDown"), "quit");
+            // Left/Right does nothing on a row with a line to itself.
+            assert_eq!(press(&mut app, &mut browser, "ArrowLeft"), "quit");
+            assert_eq!(press(&mut app, &mut browser, "ArrowUp"), below);
+            assert_eq!(press(&mut app, &mut browser, "ArrowUp"), "import-content");
+            assert_eq!(press(&mut app, &mut browser, "ArrowUp"), "profile");
+            assert_eq!(press(&mut app, &mut browser, "ArrowDown"), "import-content");
+            // The pointer over the left half moves the kept half with it.
+            let export = rows.iter().position(|r| r.id == "export-content").unwrap();
+            app.set_selected_row_index(ScreenId::Main, export);
+            assert_eq!(press(&mut app, &mut browser, "ArrowDown"), "game-content");
+            for (key, id, action) in [
+                ("ArrowUp", "export-content", TransferKind::Export),
+                ("ArrowRight", "import-content", TransferKind::Import),
+            ] {
+                assert_eq!(press(&mut app, &mut browser, key), id);
+                app.handle_key("Enter", false, false, false, &mut browser);
+                assert_eq!(app.take_action(), Some(ShellAction::ContentTransfer(action)));
+            }
+        }
+    }
+
     // MODS opens the mod manager as a screen of its own and BACK comes home to the
     // main menu with MODS still highlighted.
     #[test]
@@ -1288,6 +1488,24 @@ mod tests {
         assert!(app.cannot_play_message(GameFamily::Swbf2, "dea1").starts_with("DEATH STAR cannot"));
     }
 
+    #[test]
+    fn instant_action_uses_the_unit_count_shown_on_its_mode_page() {
+        use ia_setup::{mode_rules, IaControl};
+        for (mode, id) in [("con", "conAiUnits"), ("ass", "assAiUnits")] {
+            let mut app = ShellApp::new(test_shell_data(), None);
+            app.ia_control(IaControl::Setting("aiUnits".into(), 32));
+            let chosen = app.ia_battle_ai();
+            assert_eq!(mode_rules(&chosen.rules, mode).units_per_team, None);
+            assert_eq!(chosen.units_per_team, Some(32));
+            for units in [16, 0, 32] {
+                app.ia_control(IaControl::Setting(id.into(), units));
+                let chosen = app.ia_battle_ai();
+                assert_eq!(app.ia_setting(id), units);
+                assert_eq!(mode_rules(&chosen.rules, mode).units_per_team, Some(units as u32));
+            }
+        }
+    }
+
     // JOIN on a server every battle of which needs a game this player has not
     // prepared opens finding and preparing that game (the button reads ADD
     // BATTLEFRONT II); with the game prepared, or a playlist that also has
@@ -1306,6 +1524,51 @@ mod tests {
         assert!(matches!(app.take_action(), Some(ShellAction::LaunchMultiplayer(_))), "joins, sits the 2005 battles out");
         app.data.maps.push(swbf2_test_map("tat2", "FIELD OF ASH"));
         app.join_browser_server(only_2005, MultiplayerKind::Online, &mut browser);
+        assert!(matches!(app.take_action(), Some(ShellAction::LaunchMultiplayer(_))));
+    }
+
+    // The version line speaks of the 2004 game's data only to a player who added that game. To a
+    // player with only the 2005 game, "BATTLEFRONT (2004) NOT PREPARED" read like a fault.
+    #[test]
+    fn the_version_line_names_only_the_games_the_player_added() {
+        let mut data = test_shell_data();
+        data.maps.retain(|map| map.family != GameFamily::Swbf1);
+        data.maps.push(swbf2_test_map("tat2", "FIELD OF ASH"));
+        let about = crate::version::AboutInfo { version: Some("0.1.0-preview.420".into()), wanted: None, prepared: None };
+        let shown = ShellApp::new(data.clone(), Some(&about)).version_text;
+        assert!(shown.ends_with("BATTLEFRONT (2004) NOT PREPARED"), "{shown}");
+        // Never chosen: nothing said about it.
+        let mut never = ShellApp::new(data.clone(), Some(&about));
+        never.set_added_games([false, true]);
+        assert_eq!(never.version_text, shown.rsplit_once("   ").unwrap().0);
+        assert!(never.version_text.starts_with("PREVIEW 420   SIMULATION ") && !never.version_text.contains("2004"));
+        // Chosen but not prepared (yet): still said.
+        let mut chosen = ShellApp::new(data, Some(&about));
+        chosen.set_added_games([true, true]);
+        assert_eq!(chosen.version_text, shown);
+        // A player with the 2004 game prepared keeps its data line whatever was chosen.
+        let mut both = ShellApp::new(test_shell_data(), Some(&about));
+        let before = both.version_text.clone();
+        both.set_added_games([false, false]);
+        assert_eq!(both.version_text, before);
+    }
+
+    // A direct address has no listed playlist: its entry carries a placeholder battle of the
+    // 2004 game until the server names its own. A player with only the 2005 game joins it all
+    // the same, as DIRECT CONNECT does and as a join taken up again after an update does.
+    #[test]
+    fn a_direct_address_is_joined_whatever_game_its_placeholder_battle_is_of() {
+        let mut browser = ServerBrowser::default();
+        let mut app = ShellApp::new(test_shell_data(), None);
+        app.profile.name = "PLAYER".to_string();
+        app.data.maps.retain(|map| map.family != GameFamily::Swbf1);
+        app.data.maps.push(swbf2_test_map("tat2", "FIELD OF ASH"));
+        assert_eq!(app.data.prepared_games(), [false, true]);
+        let server = direct_connect_entry("192.0.2.7:3658").unwrap();
+        // The list's JOIN reads the placeholder as a server of the other game.
+        app.join_browser_server(server.clone(), MultiplayerKind::Lan, &mut browser);
+        assert_eq!(app.take_action(), Some(ShellAction::AddGame(GameFamily::Swbf1)));
+        app.join_direct_server(server, false);
         assert!(matches!(app.take_action(), Some(ShellAction::LaunchMultiplayer(_))));
     }
 

@@ -19,7 +19,7 @@ world. Its readiness state carries the validated contract to the LAN listener,
 master listing, transport hello and game session. Health checks (`/healthz`)
 inspect the advertised contract as well as process liveness.
 
-The current engine requires `bfe-sim-35`, adapter ABI 4, and own-player
+The current engine requires `bfe-sim-40`, adapter ABI 4, and own-player
 correction schema 11. The server sends the verified entity registry followed by
 a `snapshot-delta-v1` welcome and starts the shared snapshot publisher directly.
 Local and remote worlds use the same records and the same snapshot codec
@@ -185,11 +185,50 @@ records that an older reader skips. Preview 396 kept protocol 5 and used
 size, soldiers steer straight at their next point, Capture the Flag takes a
 home flag from the stand under it, and Space bombs fall as the game's shells do
 while Space bolts and missiles do not fall, so a `bfe-sim-33` peer gets the update
-message. This release keeps protocol 5 and uses `bfe-sim-35`: Battlefront II
+message. Preview 398 kept protocol 5 and used `bfe-sim-35`: Battlefront II
 collision barriers apply only to the kind of mover they were made for, so
 infantry and droidekas can leave spawn areas and climb stairs that vehicle
 barriers close to vehicles, and the 2005 droideka rolls, sprints and jumps by
-its own unit data, so a `bfe-sim-34` peer gets the update message too. Update clients and dedicated servers together. A 2004 battle simulates, publishes and exchanges
+its own unit data, so a `bfe-sim-34` peer gets the update message. The release
+after it kept protocol 5 and used `bfe-sim-36`: Battlefront II bots plan their routes
+over the map's planning graph and pick a Conquest post by its own attack and
+defend values, a 2005 roll carries over bumps and ledges, the 2004 crouch key stands a prone soldier up, 2005 walkers turn
+at their class's speeds, and a detonation click throws no second detpack, so a
+`bfe-sim-35` peer gets the update message too. The release after it kept protocol 5
+and used `bfe-sim-37`: Battlefront II death and damage regions, droids blown
+apart, the auto turret and recon droid deployed, stairs climbed from level
+treads, the hero taken without a death and the change of unit at a post,
+turrets turning at their class speeds, world animations that move props and
+what stands on them, medals and award weapons, the host's spawn protection
+and spawn wave, a waiting player's new pick, and refused bad weapon data, so
+a `bfe-sim-36` peer gets the update message. It added optional record kinds 33
+(player statistics), 34 (change of unit at a post), 35 (world animation
+clocks), 36 (the hero taken) and 37 (a manned turret's asked aim, in its
+gunner's own datagram only); a reader skips an optional kind it does not
+implement. The release after it kept protocol 5 and used `bfe-sim-38`: Battlefront II
+Space pilots board, leave and land their craft on clear deck. Enhanced pilots
+spread their fire and attack ship objectives. Space shots under
+Classic go where the gun points, a Classic change of unit at a post comes at the
+post's spawn point, the 2005 walker turret seats are split, a blast passes over
+the soldier who set it off, and a 2005 script's bleed rate reaches the battle.
+Placed buildings trigger their class explosion when destroyed. The roll button
+sends its held level alongside the movement keys and its press as one action,
+so a `bfe-sim-37` peer gets the update message. The release after it kept protocol 5
+and used `bfe-sim-39`: Battlefront II bots follow more of the 2005 game's own
+rules under Classic (grenades only into an enemy crowd, low walls and drops
+checked before a short walk), Enhanced bots check their shot for a friend in the
+line and go looking for the players in Conquest, a 2005 walker backs off a wall
+it cannot pass, sub-diameter floor seams
+are bridged, a destroyed 2005 turret plays its own destruction, and a killed
+soldier drops his class's power-ups (the armies' power-ups join the combat
+registry), so a `bfe-sim-38` peer gets the update message. This release keeps
+protocol 5 and uses `bfe-sim-40`: a 2005 hover's wall probes start from the
+floor it hovers over (on the server and in the client's replay of hulls), and
+an Enhanced 2005 hover backs off only onto ground that carries it and frees
+itself when it is held without progress; a 2005 hero offer made to a player
+between lives is not ended by a spawn already under way. A `bfe-sim-39` peer
+gets the update message. No record kind is added.
+Update clients and dedicated servers together. A 2004 battle simulates, publishes and exchanges
 exactly what it did under `bfe-sim-29` and protocol 3: the same input tables,
 numeric adapter and decoder, the same snapshot and own-correction bytes, the
 same hellos, announcements and `/info` apart from the two version values, and

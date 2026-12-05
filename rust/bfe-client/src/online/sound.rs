@@ -251,6 +251,21 @@ struct Shot {
     position: Option<[f64; 3]>,
     repair: bool,
 }
+// A weapon whose barrels spin or loop while it fires (a 2005 chaingun: WarmUpSound and
+// BarrelSound, no FireSound): its sound slot, owner, class hash, the audio time of its last
+// round, and for the player's own gun the trigger's warm-up timer and whether it is rising.
+#[derive(Clone, Copy)]
+struct Spin {
+    weapon: usize,
+    owner: usize,
+    class_hash: u32,
+    shot: f64,
+    timer: f64,
+    winding: bool,
+}
+// How long after its last round a spinning weapon still counts as firing: rounds of a
+// 0.05 s chaingun arrive in bunches of a frame or a network datagram.
+const SPIN_FIRING: f64 = 0.2;
 // A record whose unit this client did not know yet, kept as it arrived:
 // the tick it stops being worth playing, and its payload.
 #[derive(Clone, Copy)]
@@ -284,8 +299,16 @@ pub struct Sound {
     /// The player's volumes, 0 to 1: master, effects, ambience, music, voice,
     /// interface (applyVolumes and categoryVolume).
     pub volumes: [f64; 6],
+    /// The window's fade between screens, 0 to 1, over the master volume (`set_fade`).
+    fade: f64,
     /// The own body's feet above its origin as drawn (Replicas::own_feet).
     pub own_feet: [f64; 3],
+    /// Before a 2005 player's first deploy, the team the spawn screen has picked for them: the
+    /// battle's music and voice-over are that team's, as the battle's own record of the player's
+    /// team only follows at the deploy (BattleController::sync_music_team).
+    pub choosing_team: Option<u8>,
+    /// The music track last written to the log (`battle music:` lines).
+    music_logged: Option<usize>,
     /// Every turret seat as drawn this frame (Hulls::sound_turrets).
     pub turret_seats: Vec<((u32, u32), usize, bool, f64, f64, f64, [f64; 3])>,
     // The client's replay ran for the player's own body this frame.
@@ -295,6 +318,7 @@ pub struct Sound {
     pub voice_decoded: u64,
     voice_segments: Vec<bool>,
     posts: Vec<(usize,[f64;post::STRIDE])>,
+    post_counts: Vec<[f64; 16]>,
     post_building: Vec<bool>,
     runtime: Runtime,
     pending: Vec<Shot>,
@@ -302,6 +326,13 @@ pub struct Sound {
     held: Vec<Held>,
     cosmetic: bfe_sim::wire::cosmetics::Compact,
     combat_classes: Vec<usize>,
+    // A 2005 auto turret round's gun's sound class, by wire definition id.
+    turret_fire: Vec<usize>,
+    // Ids past the combat registry (deployed ones) sound only while the
+    // server names this client's deployed paths (`deployed_ok`, each frame).
+    combat_count: usize,
+    deployed: Vec<String>,
+    deployed_ok: bool,
     stations: Vec<(usize, [f64; 3], bool)>,
     // Whether each live building stands ("built"), as the server last said.
     built: Vec<bool>,
@@ -323,8 +354,13 @@ pub struct Sound {
     weapons: Vec<usize>,
     prediction_weapons: Vec<([f64; weapon::STRIDE], usize)>,
     lives: Vec<Option<(f64, f64)>>,
+    hero_lives: Vec<Option<(f64, f64, bool)>>,
+    announced_hero_spawns: Vec<(f64, f64)>,
+    announced_hero_defeats: Vec<(f64, f64)>,
     pilots: super::index::Index,
     own_weapons: [u32; 2],
+    spins: Vec<Spin>,
+    reloads: Vec<(u32, u32)>,
     pub batches: u64,
     pub events: u64,
     // With the bench's fx key, a line for each explosion heard.
@@ -365,6 +401,10 @@ pub struct Sound {
     // the listener's space now (Classic's reverb).
     spaces: Vec<(f64, [f64; room::STRIDE])>,
     space_boxes: Vec<super::sound_data::SpaceBox>,
+    // The water's surface for the footsteps' wading sound (minus infinity: no water).
+    water_level: f64,
+    // The water the battle's simulation does not know: shots ending under it are heard as splashes.
+    shown_water: Option<bfe_sim::units::water::WaterState>,
     dry: (f64, [f64; room::STRIDE]),
     space: Option<usize>,
     space_set: bool,
@@ -394,13 +434,17 @@ impl Sound {
         Self {
             ahead: Default::default(),
             volumes: [1.; 6],
+            fade: 1.,
             own_feet: [f64::NAN; 3],
+            choosing_team: None,
+            music_logged: None,
             turret_seats: Vec::new(),
             replaying: false,
             assets: prepared.streams,
             decoded: 0,
             voice_decoded: 0,
             voice_segments: prepared.voice_segments,
+            post_counts: vec![[0.; 16]; prepared.posts.len()],
             posts: prepared.posts,
             post_building: prepared.post_building,
             runtime: prepared.runtime,
@@ -411,6 +455,10 @@ impl Sound {
             held: Vec::with_capacity(HELD),
             cosmetic: Default::default(),
             combat_classes: prepared.combat_classes,
+            turret_fire: prepared.turret_fire,
+            combat_count: prepared.combat_count,
+            deployed: prepared.deployed,
+            deployed_ok: false,
             built: vec![true; prepared.stations.len()],
             stations: prepared.stations,
             voices_heard: Default::default(),
@@ -428,8 +476,13 @@ impl Sound {
             weapons: prepared.weapon_classes,
             prediction_weapons: prepared.prediction_weapons,
             lives: vec![None; OWN + 1],
+            hero_lives: vec![None; OWN + 1],
+            announced_hero_spawns: Vec::with_capacity(64),
+            announced_hero_defeats: Vec::with_capacity(64),
             pilots: super::index::Index::new(512),
             own_weapons: [0; 2],
+            spins: Vec::with_capacity(audio_control::swbf2::vehicles::MAX_CHAINGUNS),
+            reloads: Vec::with_capacity(32),
             batches: 0,
             events: 0,
             trace_explosions: crate::app::bench::fx().is_some(),
@@ -448,6 +501,8 @@ impl Sound {
             device_seen: crate::audio::device_generation(),
             spaces: prepared.spaces,
             space_boxes: prepared.space_boxes,
+            water_level: prepared.water_level,
+            shown_water: prepared.shown_water,
             dry: (0., { let mut r = [0.; room::STRIDE]; r[room::ROOM_HF] = 1.; r[room::DECAY] = 1.; r[room::HF_RATIO] = 0.5; r[room::REFL_DELAY] = 0.02; r[room::REVERB_DELAY] = 0.04; r[room::DIFFUSION] = 1.; r[room::DENSITY] = 1.; r[room::HF_REFERENCE] = 5000.; r[room::MASK] = 1.; r }),
             space: None,
             space_set: false,
@@ -552,9 +607,26 @@ impl Sound {
         }
         let occlusion = [n as f64, if n > 0 { occluded / n as f64 } else { 0. }, over as f64, if n > 0 { far / n as f64 } else { 0. }];
         let worst = self.mail.worst.swap(0, Ordering::Relaxed) as f64 / 1000.;
+        // Weapon and effect voices as the mix sends them: sound name, emitter (OWN and OWN + 1 are
+        // the player's own weapons), category, 3D, distance from the ear, level before the category
+        // slider and the level sent, low-pass cutoff, occlusion, heard.
+        let weapons: Vec<_> = e.voices.iter()
+            .filter(|v| !v.done && v.category <= audio_control::engine::EXPLOSIONS)
+            .map(|v| serde_json::json!([name(v.sound), if v.emitter == usize::MAX { -1. } else { v.emitter as f64 },
+                v.category, v.mode3d as u8, (v.distance * 10.).round() / 10., v.audible, v.level_target.value(),
+                v.cutoff.round(), (v.occluded.unwrap_or(0.) * 100.).round() / 100., v.real as u8]))
+            .collect();
+        let placed_foley: Vec<_> = e.voices.iter()
+            .filter(|v| !v.done && v.category == audio_control::engine::FOLEY && v.emitter == usize::MAX)
+            .map(|v| serde_json::json!([name(v.sound), v.mode3d as u8, (v.distance * 10.).round() / 10.,
+                v.audible, v.level_target.value(), (v.pitch * 1000.).round() / 1000., v.real as u8]))
+            .collect();
         serde_json::json!({ "live": live, "heard": heard, "stats": e.stats, "streams": streams,
             "stage": p.director.stage, "track": track, "worstUs": worst, "voAsked": self.vo_asked,
-            "occlusion": occlusion, "doppler": [fastest, moving as f64, fastest_kind] })
+            "occlusion": occlusion, "doppler": [fastest, moving as f64, fastest_kind], "wv": weapons,
+            "pv": placed_foley,
+            "fires": self.event_counts[audio_control::layout::event_kind::FIRE],
+            "space": p.swbf2().and_then(|s| s.ambience.current_space) })
     }
     pub fn rendering(&self) -> super::sound_output::Rendering {
         self.rendering
@@ -705,6 +777,12 @@ impl Sound {
             .play_vo_tag(class_hash, event_hash, conditions, position, positional)
     }
 
+    /// The window's fade between screens: the battle's sound goes down and comes up with the
+    /// picture (1 full, 0 silent).
+    pub fn set_fade(&mut self, level: f64) {
+        self.fade = if level.is_finite() { level.clamp(0., 1.) } else { 1. };
+    }
+
     pub fn set_paused(&mut self, paused: bool) {
         if paused != self.ui_paused {
             self.ui_paused = paused;
@@ -715,6 +793,9 @@ impl Sound {
     /// GameAudio.explosion: an explosion's SoundProperty at its point, by
     /// its combat definition (one-based).
     pub fn explosion(&mut self, definition: usize, position: [f64; 3]) {
+        if !self.definition_known(definition) {
+            return;
+        }
         let class = self.combat_classes.get(definition).copied().filter(|&c| c != usize::MAX && definition != 0);
         if self.trace_explosions && class.is_none() {
             eprintln!("fx-sound explosion definition={definition} has no sound class");
@@ -729,6 +810,12 @@ impl Sound {
         if self.trace_explosions {
             eprintln!("fx-sound explosion definition={definition} class={class} at={position:.1?}");
         }
+    }
+
+    /// Whether a wire definition id may be sounded: a combat one always, a
+    /// deployed one only while the server names this client's deployed paths.
+    fn definition_known(&self, definition: usize) -> bool {
+        definition <= self.combat_count || self.deployed_ok
     }
 
     fn ui_event(&mut self, kind: usize, name: &str, value: f64, seconds: f64) {
@@ -1019,6 +1106,17 @@ impl Sound {
                 self.swbf2_contact_event(receiver, source);
                 return;
             }
+            // Another soldier starts a reload: the 2005 game plays his weapon's ReloadSound at him (its
+            // reload routine has no own-player test). His gun is the one his snapshot row names.
+            "weaponAction" => {
+                let own = source.owner_id as f64 == receiver.own.id && source.owner_generation as f64 == receiver.own.generation;
+                if source.action == "reload" && !own && self.reloads.len() < self.reloads.capacity()
+                    && self.runtime.phase.family() == bfe_family::GameFamily::Swbf2
+                {
+                    self.reloads.push((source.owner_id, source.owner_generation));
+                }
+                return;
+            }
             _ => None,
         };
         if let Some(event) = event {
@@ -1036,7 +1134,7 @@ impl Sound {
         listener: &[f64; 16],
         dt: f64,
         prediction: &super::replay::Replay,
-        battle: ([f64; 4], bool),
+        battle: ([f64; 4], bool, u8),
         hulls: &super::hulls::Hulls,
     ) {
         self.frame_inner(receiver, listener, dt, Some(prediction), battle, Some(hulls));
@@ -1049,7 +1147,7 @@ impl Sound {
         listener: &[f64; 16],
         dt: f64,
         prediction: Option<&super::replay::Replay>,
-        battle: ([f64; 4], bool),
+        battle: ([f64; 4], bool, u8),
     ) {
         self.frame_inner(receiver, listener, dt, prediction, battle, None);
     }
@@ -1060,12 +1158,13 @@ impl Sound {
         listener: &[f64; 16],
         dt: f64,
         prediction: Option<&super::replay::Replay>,
-        battle: ([f64; 4], bool),
+        battle: ([f64; 4], bool, u8),
         hulls: Option<&super::hulls::Hulls>,
     ) {
         if self.output.is_some() {
             return;
         }
+        self.deployed_ok = receiver.deployed_agrees(&self.deployed);
         // The device was opened again (another width, or a fallback after a
         // width it would not play): resolve the layout against it again.
         if crate::audio::device_generation() != self.device_seen && !self.audio.output.is_empty() {
@@ -1111,13 +1210,22 @@ impl Sound {
                 let throw_base = hold_base + audio_control::swbf2::powers::MAX_POWER_HOLDS;
                 self.runtime.phase.queue_power_holds(hold_base, &[]);
                 self.runtime.phase.queue_saber_throws(throw_base, &[]);
+                if let Some(swbf2) = self.runtime.phase.swbf2_mut() {
+                    swbf2.director.own_hero_class = None;
+                }
             }
+            self.hero_lives.fill(None);
+            self.announced_hero_spawns.clear();
+            self.announced_hero_defeats.clear();
             self.space_tick = None;
             self.space_hull_lives.fill(None);
             self.space_hull_tricks.fill(bfe_sim::space::flight::SpaceTrick::None);
             self.pending.clear();
             self.pending_effects.clear();
             self.held.clear();
+            for row in &mut self.post_counts {
+                row.fill(0.);
+            }
         }
         if let Some(events) = receiver.contacts.as_deref() {
             use audio_control::engine::NONE;
@@ -1244,17 +1352,30 @@ impl Sound {
             }
         }
         // The player's own rounds fired in this frame's replay are heard now.
-        self.replaying = prediction.is_some_and(|p| p.ahead());
+        self.replaying = prediction.is_some_and(|p| p.shots_ahead());
+        let swbf2 = self.runtime.phase.family() == bfe_family::GameFamily::Swbf2;
         if let Some(prediction) = prediction {
             for shot in &prediction.shots {
                 let weapon = self.ahead.1.get(shot.weapon).copied().unwrap_or(0);
                 if self.ahead.0.get(weapon) == Some(&true) && self.pending.len() < self.pending.capacity() {
+                    // A 2005 fire sound plays where the round leaves the gun, as the world fires it
+                    // (the gun origin beside his head, the bolt's own origin), not at his feet.
+                    let position = (swbf2 && !shot.walker).then(|| {
+                        let basis = bfe_presentation::aim::Basis::new::<bfe_presentation::cameras::math::V8>(
+                            three::Vector3::new(shot.position[0], shot.position[1], shot.position[2]),
+                            shot.aim[0],
+                            shot.aim[1],
+                            shot.posture,
+                            shot.air,
+                        );
+                        [basis.origin.x, basis.origin.y, basis.origin.z]
+                    });
                     self.pending.push(Shot {
                         owner_id: receiver.own.id as u32,
                         owner_generation: receiver.own.generation as u32,
                         weapon_id: weapon,
                         channel: shot.button as usize,
-                        position: None,
+                        position,
                         repair: false,
                     });
                     self.events += 1;
@@ -1269,7 +1390,13 @@ impl Sound {
                 && field.row[r::SCHEMA] == 2.
                 && field.length >= 23
             {
-                apply_post_summary(&mut self.posts, &self.post_building, &mut self.pending_effects, &field.bytes[..field.length]);
+                apply_post_summary(
+                    &mut self.posts,
+                    &mut self.post_counts,
+                    &self.post_building,
+                    &mut self.pending_effects,
+                    &field.bytes[..field.length],
+                );
             }
             // applyWorldPresentation, schema 7: a building's state leads its
             // record, after its place among the live buildings. Only "built"
@@ -1335,6 +1462,21 @@ impl Sound {
                     }
                 }
             }
+            // A 2005 auto turret has no soldier to fire: each of its rounds
+            // plays its gun's FireSound where the round leaves.
+            if field.row[r::KIND] == k::COMBAT as f64 && field.row[r::SCHEMA] == 1. && !self.turret_fire.is_empty()
+                && bfe_sim::wire::cosmetics::decode_bolt_into(1., field.row[r::TICK], &field.bytes[..field.length], &mut self.cosmetic).is_ok()
+            {
+                let definition = self.cosmetic.definition as usize;
+                let class = self.turret_fire.get(definition).copied().filter(|&c| c != usize::MAX && self.definition_known(definition));
+                if let (Some(class), Some(at)) = (class, self.cosmetic.view.position) {
+                    if self.pending_effects.len() == self.pending_effects.capacity() {
+                        self.pending_effects.remove(0);
+                        self.refused += 1;
+                    }
+                    self.pending_effects.push(super::sound_events::placed(event_kind::FIRE, class, at));
+                }
+            }
             // NetworkCombatViews dispatches the terminal's sound as well as
             // its visual effect. Retain it if the audio clock has not moved.
             if field.row[r::KIND] == k::COMBAT as f64 && field.row[r::SCHEMA] == 2. {
@@ -1346,10 +1488,12 @@ impl Sound {
                 )
                 .is_ok()
                 {
+                    super::water::shot_end(self.shown_water.as_ref(), &mut self.cosmetic);
+                    let definition = self.cosmetic.definition as usize;
                     if let Some(&class) = self
                         .combat_classes
-                        .get(self.cosmetic.definition as usize)
-                        .filter(|&&c| c != usize::MAX)
+                        .get(definition)
+                        .filter(|&&c| c != usize::MAX && self.definition_known(definition))
                     {
                         if self.pending_effects.len() == self.pending_effects.capacity() {
                             self.pending_effects.remove(0);
@@ -1516,7 +1660,7 @@ impl Sound {
             frame[frame::FX + axis] = -listener[8 + axis];
             frame[frame::UX + axis] = listener[4 + axis];
         }
-        frame[frame::TEAM] = receiver.own.team as f64;
+        frame[frame::TEAM] = f64::from(self.choosing_team.unwrap_or(receiver.own.team));
         frame[frame::HUMAN] = 1.;
         for (at, volume) in [
             frame::EFFECTS_VOLUME,
@@ -1531,9 +1675,16 @@ impl Sound {
             frame[at] = volume.clamp(0., 1.);
         }
         frame[frame::CHANNELS] = rendering.channels as f64;
+        frame[frame::WATER_LEVEL] = self.water_level;
         frame[frame::TICKETS1] = battle.0[0];
         frame[frame::TICKETS2] = battle.0[1];
-        frame[frame::OVER] = battle.1 as u8 as f64;
+        // Over: 1 the own team won, 2 it lost, 3 a draw (the 2005 director picks the end music by it).
+        frame[frame::OVER] = match (battle.1, battle.2) {
+            (false, _) => 0.,
+            (true, 0) => 3.,
+            (true, loser) if loser == receiver.own.team => 2.,
+            _ => 1.,
+        };
         frame[frame::BLEED1] = self.bleed[0];
         frame[frame::BLEED2] = self.bleed[1];
         // Stable receiver storage slots are native emitter ids. Wire ids and
@@ -1549,9 +1700,12 @@ impl Sound {
             }
         }
         for (slot, (_, row)) in self.posts.iter().enumerate() {
-            runtime.phase.posts[slot] = *row;
+            if slot < runtime.phase.posts.len() {
+                runtime.phase.posts[slot] = *row;
+                runtime.phase.post_counts[slot] = self.post_counts[slot];
+            }
         }
-        runtime.phase.post_count = self.posts.len();
+        runtime.phase.post_count = self.posts.len().min(runtime.phase.posts.len());
         let mut seen = [false; OWN + 1];
         // Build the current pilot relation once. Looking through every unit
         // for every hull turns this frame into O(vehicles * actors), despite
@@ -1777,6 +1931,7 @@ impl Sound {
         {
             self.sync_hero_audio_wire(receiver, prediction);
         }
+        self.sync_swbf2_hero_presence(receiver);
         let runtime = &mut self.runtime;
         // SceneSounds.updateStations: every supply station is an emitter the
         // shared scene keeps humming with its class AmbientSound while it
@@ -1808,6 +1963,9 @@ impl Sound {
         let selected = prediction.map_or([0.; 2], |p| p.selected());
         runtime.phase.emitters[OWN][emitter::SELECTED0] = -1.;
         runtime.phase.emitters[OWN][emitter::SELECTED1] = -1.;
+        for spin in self.spins.iter_mut().filter(|s| s.owner == OWN) {
+            spin.winding = false;
+        }
         if let Some(prediction) = prediction {
             for state in prediction.weapons() {
                 let Some((metadata, channel)) = self
@@ -1849,6 +2007,16 @@ impl Sound {
                 // PlayerSounds compares it), so a switch plays WeaponChangeSound.
                 runtime.phase.emitters[OWN][[emitter::SELECTED0, emitter::SELECTED1][channel]] =
                     ordinal as f64;
+                // A held chaingun trigger spins the barrels up before any round leaves: its
+                // warm-up timer rises (or holds at the top) while the trigger is held.
+                if let Some(class_hash) = (row[weapon::CLASS] >= 0.).then(|| runtime.phase.swbf2_spinning_class(row[weapon::CLASS] as usize)).flatten() {
+                    if state.timer > 0. || self.spins.iter().any(|s| s.weapon == id) {
+                        if let Some(spin) = spin_entry(&mut self.spins, id, OWN, class_hash) {
+                            spin.winding = state.timer > 0. && state.timer >= spin.timer;
+                            spin.timer = state.timer;
+                        }
+                    }
+                }
             }
         }
         for (channel, present) in selected_present.into_iter().enumerate() {
@@ -1911,11 +2079,46 @@ impl Sound {
             event[event::OWNER] = owner as f64;
             event[event::WEAPON] = weapon_id as f64;
             event[event::CLASS] = class;
+            // A 2005 round's fire sound plays at the point it left the gun.
+            if let (Some(position), bfe_family::GameFamily::Swbf2) = (source.position, runtime.phase.family()) {
+                event[event::PLACED] = 1.;
+                event[event::X..event::X + 3].copy_from_slice(&position);
+            }
             event[event::VALUE] = source.repair as u8 as f64;
             if runtime.events.len() + 1 < runtime.events.capacity() {
                 runtime.events.push(event);
             }
+            if let Some(class_hash) = (class >= 0.).then(|| runtime.phase.swbf2_spinning_class(class as usize)).flatten() {
+                let now = runtime.phase.engine.time;
+                if let Some(spin) = spin_entry(&mut self.spins, weapon_id, owner, class_hash) {
+                    spin.shot = now;
+                }
+            }
         }
+        // Other soldiers' reloads, at them, with the gun their row names this frame.
+        for (id, generation) in self.reloads.drain(..) {
+            let Some(owner) = receiver
+                .active_slots()
+                .find(|(_, row)| row[r::ID] == f64::from(id) && row[r::GENERATION] == f64::from(generation))
+                .map(|(slot, _)| slot + 1)
+            else {
+                continue;
+            };
+            let class = runtime.phase.weapons[owner][weapon::CLASS];
+            if class >= 0. && runtime.phase.weapons[owner][weapon::OWNER] == owner as f64 {
+                runtime.phase.play_class(
+                    class as usize,
+                    audio_control::layout::class::RELOAD,
+                    audio_control::engine::EFFECTS,
+                    owner,
+                    None,
+                    None,
+                );
+            }
+        }
+        // Spinning weapons: barrels turn while the trigger winds them up or rounds keep
+        // coming, and the barrel loop plays while rounds come. A weapon left out stops both.
+        sync_spins(&mut self.spins, runtime.phase.engine.time, |input| runtime.phase.update_chaingun(input));
         if !runtime.phase.started {
             let mut start = [0.; event::STRIDE];
             start[event::KIND] = event_kind::START as f64;
@@ -1957,6 +2160,15 @@ impl Sound {
         }
         self.assets.update_durations(&mut runtime.phase.streams);
         runtime.step(&mut self.queries);
+        // The music the director plays, in the log once per change, with the team it chose for.
+        let music = runtime.phase.director.tracks.iter().find(|t| t.playing()).map(|t| t.sound);
+        if music != self.music_logged {
+            self.music_logged = music;
+            if let Some(sound) = music {
+                let name = self.sound_names.get(sound).map_or("?", String::as_str);
+                eprintln!("battle music: {name} for team {}", runtime.phase.frame[frame::TEAM]);
+            }
+        }
         // For a battle's summary: the supply stations humming after this step.
         self.station_loops = self
             .stations
@@ -1987,7 +2199,7 @@ impl Sound {
         batch.placements.clear();
         batch.placements.extend_from_slice(placements);
         batch.mask = runtime.info[info::ROOM_CHANGED] as u32;
-        batch.volume = self.volumes[0].clamp(0., 1.) as f32;
+        batch.volume = (self.volumes[0].clamp(0., 1.) * self.fade) as f32;
         for (i, v) in batch.room.iter_mut().enumerate() {
             *v = runtime.info[info::ROOM + i];
             if batch.mask & (1 << i) != 0 {
@@ -2055,6 +2267,88 @@ impl Sound {
             .write
             .store(write.wrapping_add(1), Ordering::Release);
         self.batches += 1;
+    }
+
+    /// Tracks 2005 hero spawns, defeats, and local-player hero music across
+    /// both local Instant Action and online replicated receivers.
+    fn sync_swbf2_hero_presence(&mut self, receiver: &Receiver) {
+        if self.runtime.phase.family() != bfe_family::GameFamily::Swbf2 {
+            return;
+        }
+        use audio_control::engine::NONE;
+        use audio_control::swbf2::director::HeroVoKind;
+
+        let Some(swbf2) = self.runtime.phase.swbf2_mut() else {
+            return;
+        };
+        let cap = self.hero_lives.len();
+        let mut observe = |slot: usize, life: (f64, f64), raw_class: usize, alive: bool| {
+            let class_id = self
+                .actors
+                .get(raw_class.wrapping_sub(1))
+                .copied()
+                .filter(|&c| c != usize::MAX);
+            let is_hero = class_id
+                .and_then(|c| swbf2.classes.get(c))
+                .is_some_and(|c| c.hero_spawned != NONE || c.hero_defeated != NONE || c.soldier_music != NONE);
+            if !is_hero {
+                self.hero_lives[slot] = None;
+                return;
+            }
+            let class_id = class_id.unwrap();
+            let prev = self.hero_lives[slot];
+            if alive {
+                if !self.announced_hero_spawns.contains(&life) {
+                    if self.announced_hero_spawns.len() == self.announced_hero_spawns.capacity() {
+                        self.announced_hero_spawns.remove(0);
+                    }
+                    self.announced_hero_spawns.push(life);
+                    swbf2.director.push_hero_vo(class_id, HeroVoKind::Spawned);
+                }
+                self.hero_lives[slot] = Some((life.0, life.1, true));
+            } else {
+                if matches!(prev, Some((id, generation, true)) if (id, generation) == life)
+                    && !self.announced_hero_defeats.contains(&life)
+                {
+                    if self.announced_hero_defeats.len() == self.announced_hero_defeats.capacity() {
+                        self.announced_hero_defeats.remove(0);
+                    }
+                    self.announced_hero_defeats.push(life);
+                    swbf2.director.push_hero_vo(class_id, HeroVoKind::Defeated);
+                }
+                self.hero_lives[slot] = Some((life.0, life.1, false));
+            }
+        };
+
+        for (slot, row) in receiver.active_slots() {
+            if row[r::ID] == receiver.own.id && row[r::GENERATION] == receiver.own.generation {
+                continue;
+            }
+            let id = slot + 1;
+            if id >= cap {
+                continue;
+            }
+            if row[r::KIND] as u32 != k::SOLDIER {
+                observe(id, (0., 0.), 0, false);
+                continue;
+            }
+            observe(id, (row[r::ID], row[r::GENERATION]), row[r::CLASS_ID] as usize, row[r::DEAD] == 0.);
+        }
+
+        if receiver.own.id > 0. {
+            observe(OWN, (receiver.own.id, receiver.own.generation), receiver.own.class, receiver.own.alive);
+        } else {
+            observe(OWN, (0., 0.), 0, false);
+        }
+
+        swbf2.director.own_hero_class = if receiver.own.alive {
+            self.actors
+                .get(receiver.own.class.wrapping_sub(1))
+                .copied()
+                .filter(|&c| c != usize::MAX && swbf2.classes.get(c).is_some_and(|cl| cl.soldier_music != NONE))
+        } else {
+            None
+        };
     }
 
     /// Feeds 2005 space battle facts (all fighters, turrets, weapons, hits,
@@ -2957,6 +3251,46 @@ fn resolve_hero_emitter(receiver: &Receiver, slot: u32, generation: u32) -> Opti
         .map(|(rslot, _)| rslot + 1)
 }
 
+/// The spinning weapon in sound slot `weapon`, made fresh when the slot is new or now holds
+/// another owner's or another class's gun. None when the table is full (no allocation).
+fn spin_entry(spins: &mut Vec<Spin>, weapon: usize, owner: usize, class_hash: u32) -> Option<&mut Spin> {
+    let fresh = Spin { weapon, owner, class_hash, shot: f64::NEG_INFINITY, timer: 0., winding: false };
+    let at = match spins.iter().position(|s| s.weapon == weapon) {
+        Some(at) => {
+            if spins[at].owner != owner || spins[at].class_hash != class_hash {
+                spins[at] = fresh;
+            }
+            at
+        }
+        None if spins.len() < spins.capacity() => {
+            spins.push(fresh);
+            spins.len() - 1
+        }
+        None => return None,
+    };
+    spins.get_mut(at)
+}
+
+/// This frame's state of every spinning weapon at audio time `now`: its barrels turn while
+/// the trigger winds them up or rounds keep coming, and its barrel loop plays while rounds
+/// come. A weapon whose barrels stopped leaves the table (the bank then fades both loops).
+fn sync_spins(spins: &mut Vec<Spin>, now: f64, mut push: impl FnMut(audio_control::swbf2::vehicles::ChaingunInput)) {
+    spins.retain(|spin| {
+        let firing = now - spin.shot <= SPIN_FIRING;
+        let spinning = firing || spin.winding;
+        if spinning {
+            push(audio_control::swbf2::vehicles::ChaingunInput {
+                weapon: spin.weapon,
+                owner: spin.owner,
+                class_hash: spin.class_hash,
+                spinning,
+                firing,
+            });
+        }
+        spinning
+    });
+}
+
 /// The space a listener at `ear` takes (docs/formats.md, "Sound"): the one
 /// he has while still inside one of its boxes, else the earliest box (in load
 /// order) holding him, else none (the dry default).
@@ -3053,7 +3387,13 @@ fn registered(table: &[usize], id: usize) -> Option<usize> {
 /// died goes inactive with its owner kept and is lost by that owner, as the
 /// local battle's CommandPost.destroy event is. The
 /// first sample of a post only initializes it.
-fn apply_post_summary(posts: &mut [(usize, [f64; post::STRIDE])], building: &[bool], effects: &mut Vec<[f64; event::STRIDE]>, b: &[u8]) {
+fn apply_post_summary(
+    posts: &mut [(usize, [f64; post::STRIDE])],
+    post_counts: &mut [[f64; 16]],
+    building: &[bool],
+    effects: &mut Vec<[f64; event::STRIDE]>,
+    b: &[u8],
+) {
     let id = u16::from_le_bytes([b[0], b[1]]) as usize;
     let Some((slot, (_, p))) = posts.iter_mut().enumerate().find(|(_, p)| p.0 == id) else { return };
     let old = p[post::TEAM];
@@ -3074,6 +3414,23 @@ fn apply_post_summary(posts: &mut [(usize, [f64; post::STRIDE])], building: &[bo
     p[post::CONTESTED] = b[20] as f64;
     p[post::PROGRESS] = f64::from_le_bytes(b[4..12].try_into().unwrap());
     p[post::NEUTRALIZE] = f64::from_le_bytes(b[12..20].try_into().unwrap());
+    if let Some(counts) = post_counts.get_mut(slot) {
+        counts.fill(0.);
+        if b.len() >= 23 {
+            let n = b[22] as usize;
+            for i in 0..n {
+                let at = 23 + i * 3;
+                if at + 3 > b.len() {
+                    break;
+                }
+                let t = b[at] as usize;
+                let count = u16::from_le_bytes([b[at + 1], b[at + 2]]) as f64;
+                if t < counts.len() {
+                    counts[t] = count;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3088,20 +3445,74 @@ mod post_tests {
         b
     }
 
+    fn summary_with_counts(
+        id: u16,
+        team: u8,
+        progress: f64,
+        neutralize: f64,
+        contested: u8,
+        active: u8,
+        counts: &[(u8, u16)],
+    ) -> Vec<u8> {
+        let mut b = Vec::with_capacity(23 + counts.len() * 3);
+        b.extend_from_slice(&id.to_le_bytes());
+        b.push(team);
+        b.push(0); // toward
+        b.extend_from_slice(&progress.to_le_bytes());
+        b.extend_from_slice(&neutralize.to_le_bytes());
+        b.push(contested);
+        b.push(active);
+        b.push(counts.len() as u8);
+        for &(t, n) in counts {
+            b.push(t);
+            b.extend_from_slice(&n.to_le_bytes());
+        }
+        b
+    }
+
     #[test]
     fn a_destroyed_building_post_is_announced_lost_by_its_owner() {
         let mut posts = vec![(1, [0.; post::STRIDE]), (2, [0.; post::STRIDE])];
+        let mut counts = vec![[0.; 16]; 2];
         let building = [true, false];
         let mut events = Vec::with_capacity(8);
-        for id in [1, 2] { apply_post_summary(&mut posts, &building, &mut events, &summary(id, 2, 1)); }
+        for id in [1, 2] {
+            apply_post_summary(&mut posts, &mut counts, &building, &mut events, &summary(id, 2, 1));
+        }
         assert!(events.is_empty(), "the first sample only initializes");
-        apply_post_summary(&mut posts, &building, &mut events, &summary(2, 2, 0));
+        apply_post_summary(&mut posts, &mut counts, &building, &mut events, &summary(2, 2, 0));
         assert!(events.is_empty(), "a post without a building going inactive is not a loss");
-        apply_post_summary(&mut posts, &building, &mut events, &summary(1, 2, 0));
+        apply_post_summary(&mut posts, &mut counts, &building, &mut events, &summary(1, 2, 0));
         assert_eq!(events.len(), 1);
         assert_eq!((events[0][event::OWNER], events[0][event::VALUE], events[0][event::SECONDS]), (0., 2., 2.));
-        apply_post_summary(&mut posts, &building, &mut events, &summary(1, 2, 0));
+        apply_post_summary(&mut posts, &mut counts, &building, &mut events, &summary(1, 2, 0));
         assert_eq!(events.len(), 1, "announced once");
+    }
+
+    #[test]
+    fn post_summary_decodes_team_counts_and_clears_stale_entries() {
+        let mut posts = vec![(1, [0.; post::STRIDE])];
+        let mut counts = vec![[0.; 16]; 1];
+        let building = [false];
+        let mut events = Vec::with_capacity(8);
+        let pkt = summary_with_counts(1, 2, 0.0, 0.35, 0, 1, &[(1, 2), (2, 1)]);
+        apply_post_summary(&mut posts, &mut counts, &building, &mut events, &pkt);
+        assert_eq!(counts[0][1], 2.0);
+        assert_eq!(counts[0][2], 1.0);
+        assert_eq!(posts[0].1[post::NEUTRALIZE], 0.35);
+
+        let empty = summary_with_counts(1, 0, 0.4, 0.0, 0, 1, &[(1, 1)]);
+        apply_post_summary(&mut posts, &mut counts, &building, &mut events, &empty);
+        assert_eq!(counts[0][1], 1.0);
+        assert_eq!(counts[0][2], 0.0, "absent teams must clear to zero");
+        assert_eq!(events.len(), 1, "team 2 -> 0 transition emits lost event");
+        assert_eq!((events[0][event::VALUE], events[0][event::SECONDS]), (2.0, 2.0));
+
+        let captured = summary_with_counts(1, 1, 0.0, 0.0, 0, 1, &[]);
+        apply_post_summary(&mut posts, &mut counts, &building, &mut events, &captured);
+        assert_eq!(counts[0][1], 0.0);
+        assert_eq!(events.len(), 2, "team 0 -> 1 transition emits capture event");
+        assert_eq!((events[1][event::VALUE], events[1][event::SECONDS]), (1.0, 0.0));
     }
 }
 
@@ -3111,6 +3522,40 @@ mod batch_tests {
 
     // A frame may publish up to COMMANDS words of its own; stream completions
     // received after that must not take the batch past the device's reserve.
+    #[test]
+    fn a_chaingun_spins_while_wound_up_or_firing_and_its_barrel_loops_only_while_rounds_come() {
+        let mut spins = Vec::with_capacity(4);
+        let mut sent = Vec::new();
+        // The player's trigger winds the barrels up before any round leaves: spinning, not firing.
+        spin_entry(&mut spins, OWN, OWN, 7).unwrap().winding = true;
+        sync_spins(&mut spins, 0.0, |i| sent.push((i.weapon, i.class_hash, i.spinning, i.firing)));
+        assert_eq!(sent, [(OWN, 7, true, false)]);
+        // Rounds come (the player's and a bot's): both spin and fire.
+        spin_entry(&mut spins, OWN, OWN, 7).unwrap().shot = 0.5;
+        spin_entry(&mut spins, 3, 3, 7).unwrap().shot = 0.5;
+        sent.clear();
+        sync_spins(&mut spins, 0.6, |i| sent.push((i.weapon, i.class_hash, i.spinning, i.firing)));
+        assert_eq!(sent, [(OWN, 7, true, true), (3, 7, true, true)]);
+        // The bot's rounds stop: it leaves the table; the player still holds the trigger.
+        sent.clear();
+        sync_spins(&mut spins, 0.5 + SPIN_FIRING + 0.01, |i| sent.push((i.weapon, i.class_hash, i.spinning, i.firing)));
+        assert_eq!(sent, [(OWN, 7, true, false)]);
+        assert_eq!(spins.len(), 1);
+        // Released: nothing is sent and the table is empty.
+        spins[0].winding = false;
+        sent.clear();
+        sync_spins(&mut spins, 2.0, |i| sent.push((i.weapon, i.class_hash, i.spinning, i.firing)));
+        assert!(sent.is_empty() && spins.is_empty());
+        // Another class in the same slot starts fresh; a full table refuses without growing.
+        spin_entry(&mut spins, 3, 3, 7).unwrap().shot = 5.0;
+        assert_eq!(spin_entry(&mut spins, 3, 3, 9).unwrap().shot, f64::NEG_INFINITY);
+        for w in 10..13 {
+            spin_entry(&mut spins, w, w, 7).unwrap();
+        }
+        assert!(spin_entry(&mut spins, 20, 20, 7).is_none());
+        assert_eq!(spins.capacity(), 4);
+    }
+
     #[test]
     fn the_listener_keeps_his_space_while_inside_it_else_takes_the_earliest_box() {
         use super::super::sound_data::SpaceBox;
@@ -3242,6 +3687,9 @@ mod batch_tests {
             actor_classes: Vec::new(),
             weapon_classes: Vec::new(),
             combat_classes: Vec::new(),
+            turret_fire: Vec::new(),
+            combat_count: usize::MAX,
+            deployed: Vec::new(),
             stations: Vec::new(),
             posts: Vec::new(),
             post_building: Vec::new(),
@@ -3257,6 +3705,8 @@ mod batch_tests {
             sound_names: (0..10).map(|i| format!("s{i}")).collect(),
             spaces: Vec::new(),
             space_boxes: Vec::new(),
+            water_level: f64::NEG_INFINITY,
+            shown_water: None,
         };
         let collision = std::rc::Rc::new(std::cell::RefCell::new(Box::new(bfe_sim::collision::CollisionOwner::new())));
         let mut sound = Sound::new(prepared, collision, 0);
@@ -3498,12 +3948,17 @@ mod batch_tests {
             weapon_classes: Vec::new(),
             prediction_weapons: Vec::new(),
             combat_classes: Vec::new(),
+            turret_fire: Vec::new(),
+            combat_count: usize::MAX,
+            deployed: Vec::new(),
             stations: Vec::new(),
             posts: Vec::new(),
             post_building: Vec::new(),
             music: Vec::new(),
             spaces: Vec::new(),
             space_boxes: Vec::new(),
+            water_level: f64::NEG_INFINITY,
+            shown_water: None,
             enhanced: Vec::new(),
             enhanced_base: 0,
             headphones: None,
@@ -3715,12 +4170,17 @@ mod batch_tests {
             weapon_classes: Vec::new(),
             prediction_weapons: Vec::new(),
             combat_classes: Vec::new(),
+            turret_fire: Vec::new(),
+            combat_count: usize::MAX,
+            deployed: Vec::new(),
             stations: Vec::new(),
             posts: Vec::new(),
             post_building: Vec::new(),
             music: Vec::new(),
             spaces: Vec::new(),
             space_boxes: Vec::new(),
+            water_level: f64::NEG_INFINITY,
+            shown_water: None,
             enhanced: Vec::new(),
             enhanced_base: 0,
             headphones: None,
@@ -3977,12 +4437,17 @@ mod batch_tests {
             weapon_classes: Vec::new(),
             prediction_weapons: Vec::new(),
             combat_classes: Vec::new(),
+            turret_fire: Vec::new(),
+            combat_count: usize::MAX,
+            deployed: Vec::new(),
             stations: Vec::new(),
             posts: Vec::new(),
             post_building: Vec::new(),
             music: Vec::new(),
             spaces: Vec::new(),
             space_boxes: Vec::new(),
+            water_level: f64::NEG_INFINITY,
+            shown_water: None,
             enhanced: Vec::new(),
             enhanced_base: 0,
             headphones: None,
@@ -4052,7 +4517,7 @@ mod batch_tests {
         let listener = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
         let step = |sound: &mut Sound, receiver: &mut Receiver| {
             sound.advance_test_clock(800);
-            sound.frame_for_test(receiver, &listener, 1.0 / 60.0, None, ([100., 100., 100., 100.], false));
+            sound.frame_for_test(receiver, &listener, 1.0 / 60.0, None, ([100., 100., 100., 100.], false, 0));
             receiver.publications.clear();
             sound.drain_test_mailbox();
         };
@@ -4151,6 +4616,160 @@ mod batch_tests {
         let live_after_epoch = live_sounds(&sound);
         assert!(!live_after_epoch.contains(&2) && !live_after_epoch.contains(&7) && !live_after_epoch.contains(&9),
             "no hum/choke/throw loops may survive epoch reset: {live_after_epoch:?}");
+    }
+
+    #[test]
+    fn swbf2_hero_presence_drives_spawn_defeat_vo_and_own_hero_music() {
+        use audio::output::Output;
+        use audio_control::engine::Sound as EngineSound;
+        use audio_control::runtime::Runtime;
+        use audio_control::streams::{Segment, Stream};
+        use audio_control::swbf2::Swbf2Class;
+        use bfe_family::GameFamily;
+        use super::super::sound_data::Prepared;
+
+        let mut runtime = Runtime::new_for_family(1, GameFamily::Swbf2);
+        let output = Output::new(48000., 2, false, false, false, false, false);
+        runtime.phase.streams.definitions.push(Stream { slots: 1, channels: 1 });
+        runtime.phase.streams.segments.push(Segment { stream: 0, duration: 1.0, channels: 1, variants: [usize::MAX; 4] });
+        runtime.phase.streams.segments.push(Segment { stream: 0, duration: 1.0, channels: 1, variants: [usize::MAX; 4] });
+        runtime.phase.streams.configure();
+        runtime.phase.swbf2_mut().unwrap().director.bind_stream_group(0, 0);
+        let mk_stream = |seg: usize| EngineSound {
+            kind: 4,
+            bus: usize::MAX,
+            pitch: 1.,
+            pitch_dev: 0.,
+            gain: 0.8,
+            gain_dev: 0.,
+            reverb: 0.,
+            looping: false,
+            pan: 0.,
+            mode3d: false,
+            doppler: false,
+            bias: 1.0,
+            priority: 1.0,
+            curve: audio_control::engine::Curve { roll_in: 0., min: 15., mute: 80., max: 80., roll: 1. },
+            probability: 1.,
+            interval: 0.,
+            interval_dev: 0.,
+            random_position: false,
+            cycle: -2,
+            next: f64::NEG_INFINITY,
+            stream: 0,
+            entries: vec![audio_control::engine::Entry {
+                id: seg,
+                weight: 1.0,
+                interval: 0.0,
+                dev: 0.0,
+                next: f64::NEG_INFINITY,
+            }],
+        };
+        // sound 0 = hero_spawned, sound 1 = hero_defeated
+        runtime.phase.engine.sounds.push(mk_stream(0));
+        runtime.phase.engine.sounds.push(mk_stream(1));
+        runtime.phase.classes = vec![[-1.; class::STRIDE]; 2];
+        let hero_cls = Swbf2Class {
+            hero_spawned: 0,
+            hero_defeated: 1,
+            soldier_music: 0,
+            ..Swbf2Class::default()
+        };
+        runtime.phase.swbf2_mut().unwrap().classes = vec![Swbf2Class::default(), hero_cls];
+        runtime.phase.swbf2_mut().unwrap().finalize_lookups();
+
+        let adpcm_path = std::env::temp_dir().join(format!("bfe_hero_vo_test_{}.adpcm", std::process::id()));
+        std::fs::write(&adpcm_path, vec![0u8; 36 * 400]).unwrap();
+        let mk_asset = || super::super::stream_assets::Segment {
+            file: adpcm_path.clone(),
+            offset: 0,
+            length: 36 * 400,
+            rate: 22050.,
+            channels: 1,
+            substreams: 1,
+            interleave: 36,
+        };
+        let prepared = Prepared {
+            runtime,
+            output,
+            streams: super::super::stream_assets::Assets::new(vec![mk_asset(), mk_asset()], Vec::new()),
+            voice_segments: vec![true, true],
+            actor_classes: vec![0, 1],
+            actor_limits: vec![[300., 9., 0.]; 3],
+            swbf2_hero_classes: vec![None; 3],
+            weapon_classes: Vec::new(),
+            prediction_weapons: Vec::new(),
+            combat_classes: Vec::new(),
+            turret_fire: Vec::new(),
+            combat_count: usize::MAX,
+            deployed: Vec::new(),
+            stations: Vec::new(),
+            posts: Vec::new(),
+            post_building: Vec::new(),
+            music: Vec::new(),
+            spaces: Vec::new(),
+            space_boxes: Vec::new(),
+            water_level: f64::NEG_INFINITY,
+            shown_water: None,
+            enhanced: Vec::new(),
+            enhanced_base: 0,
+            headphones: None,
+            sound_names: vec!["hero_spawn".into(), "hero_defeat".into()],
+        };
+        let collision = std::rc::Rc::new(std::cell::RefCell::new(Box::new(
+            bfe_sim::collision::CollisionOwner::new(),
+        )));
+        let mut sound = Sound::new(prepared, collision, 0);
+        sound.output = None;
+
+        let mut receiver = Receiver::new(serde_json::json!({}));
+        receiver.epoch = 1.0;
+        receiver.own.team = 1;
+        receiver.own.id = 10.0;
+        receiver.own.generation = 1.0;
+        receiver.own.alive = true;
+        receiver.own.class = 2; // 1-based -> actor_classes[1] = sound class 1 (hero)
+
+        let listener = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let step = |sound: &mut Sound, receiver: &mut Receiver| {
+            sound.advance_test_clock(800);
+            sound.frame_for_test(receiver, &listener, 1.0 / 60.0, None, ([100., 100., 100., 100.], false, 0));
+            sound.drain_test_mailbox();
+        };
+
+        let vo_active_or_queued = |sound: &Sound, id: usize| -> bool {
+            sound.runtime.phase.streams.has_active_sound(id)
+                || sound
+                    .runtime
+                    .phase
+                    .swbf2()
+                    .unwrap()
+                    .director
+                    .logical_queues[0]
+                    .iter()
+                    .flatten()
+                    .any(|req| req.options.ask.sound == id)
+        };
+
+        step(&mut sound, &mut receiver);
+        assert_eq!(sound.runtime.phase.swbf2().unwrap().director.own_hero_class, Some(1));
+        assert!(vo_active_or_queued(&sound, 0), "hero spawn VO must queue on hero spawn");
+        assert!(!vo_active_or_queued(&sound, 1), "hero defeat VO must not fire while alive");
+
+        // Dying clears own_hero_class and queues hero_defeated without cutting off active spawn VO.
+        receiver.own.alive = false;
+        step(&mut sound, &mut receiver);
+        assert_eq!(sound.runtime.phase.swbf2().unwrap().director.own_hero_class, None);
+        assert!(vo_active_or_queued(&sound, 0), "active spawn VO must not be cut off");
+        assert!(vo_active_or_queued(&sound, 1), "hero defeat VO must queue on death");
+
+        // Epoch reset clears dedup tables and own hero state.
+        receiver.epoch = 2.0;
+        receiver.own.alive = true;
+        step(&mut sound, &mut receiver);
+        assert_eq!(sound.runtime.phase.swbf2().unwrap().director.own_hero_class, Some(1));
+        drop(sound);
+        let _ = std::fs::remove_file(&adpcm_path);
     }
 }
 

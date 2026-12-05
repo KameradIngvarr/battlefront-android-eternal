@@ -66,6 +66,7 @@ pub(crate) struct SeatCameraSpec {
     pub move_tension: [f64; 6],
     pub first_fov: f64,
     pub third_fov: f64,
+    pub force_mode: u8,
 }
 
 impl Default for SeatCameraSpec {
@@ -79,6 +80,7 @@ impl Default for SeatCameraSpec {
             move_tension: [30.0; 6],
             first_fov: DEFAULT_FOV,
             third_fov: DEFAULT_FOV,
+            force_mode: 0,
         }
     }
 }
@@ -218,6 +220,11 @@ fn apply_seat_prop(seat: &mut SeatCameraSpec, has_eye: &mut bool, has_center: &m
             if deg > 0.0 {
                 seat.third_fov = deg * DEG;
             }
+        }
+    } else if key.eq_ignore_ascii_case("ForceMode") || key.eq_ignore_ascii_case("9d1f5707") {
+        if let Some(mode) = parse_f64_value(value) {
+            let mode = mode as i32;
+            seat.force_mode = if mode == 1 || mode == 2 { mode as u8 } else { 0 };
         }
     }
 }
@@ -508,7 +515,6 @@ impl ChaseSolver {
     ) -> ChaseOutput {
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 };
         let fresh = self.mount != Some(mount_key);
-        let view_changed = !fresh && self.first_person != first_person;
         let carried = self.carried.take().filter(|p| fresh && p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
         let sec = if seat == 0 {
             &spec.body
@@ -517,6 +523,12 @@ impl ChaseSolver {
                 .get(seat as usize - 1)
                 .unwrap_or(&spec.body)
         };
+        let first_person = match sec.force_mode {
+            1 => false,
+            2 => true,
+            _ => first_person,
+        };
+        let view_changed = !fresh && self.first_person != first_person;
 
         let nose = norm(rotate(Vector3::new(0.0, 0.0, 1.0), unbanked_q));
         let hull_up = norm(rotate(UP, unbanked_q));
@@ -934,8 +946,6 @@ pub(crate) struct Fleet {
     foot_view: bool,
     /// The gun's forward axis while the player sits in a turret chair: the reticle's aim.
     chair_aim: Option<Vector3>,
-    /// World-space aim origin (craft center / gunner pivot / turret pivot) for converged reticle projection.
-    aim_origin: Option<Vector3>,
     /// `BFE_DEV_SWBF2_CAMERA_TRACE`: one line per drawn frame while seated in a
     /// craft, the frame's step, the craft's drawn frame and the camera.
     trace: Option<std::io::BufWriter<std::fs::File>>,
@@ -1086,7 +1096,6 @@ impl Fleet {
             death_cam: None,
             foot_view: false,
             chair_aim: None,
-            aim_origin: None,
             trace: std::env::var_os("BFE_DEV_SWBF2_CAMERA_TRACE")
                 .and_then(|path| std::fs::File::create(path).ok())
                 .map(std::io::BufWriter::new),
@@ -1170,39 +1179,14 @@ impl Fleet {
 
     /// World-space reticle aim target for the currently piloted or gunned space craft.
     pub fn pilot_aim(&self, camera: &MapCamera) -> Option<crate::online::hud::Aim> {
-        let (dir, fallback_project_x) = self.chase.aim.or(self.chair_aim.map(|dir| (dir, true)))?;
-        if let Some(origin) = self.aim_origin {
-            const SELF_CLEARANCE: f64 = 6.0;
-            const AIM_REACH: f64 = 1024.0;
-            let ray = bfe_sim::collision::Ray {
-                ox: origin.x + SELF_CLEARANCE * dir.x,
-                oy: origin.y + SELF_CLEARANCE * dir.y,
-                oz: origin.z + SELF_CLEARANCE * dir.z,
-                dx: dir.x,
-                dy: dir.y,
-                dz: dir.z,
-            };
-            let dist = self
-                .collision
-                .borrow_mut()
-                .ray_hit(self.world, ray, AIM_REACH - SELF_CLEARANCE, -1)
-                .map_or(AIM_REACH, |(_, h)| (h.distance + SELF_CLEARANCE).min(AIM_REACH));
-            return Some(crate::online::hud::Aim {
-                point: [
-                    origin.x + dist * dir.x,
-                    origin.y + dist * dir.y,
-                    origin.z + dist * dir.z,
-                ],
-                project_x: true,
-            });
-        }
+        let (dir, project_x) = self.chase.aim.or(self.chair_aim.map(|dir| (dir, true)))?;
         Some(crate::online::hud::Aim {
             point: [
                 camera.position[0] + 1024.0 * dir.x,
                 camera.position[1] + 1024.0 * dir.y,
                 camera.position[2] + 1024.0 * dir.z,
             ],
-            project_x: fallback_project_x,
+            project_x,
         })
     }
 
@@ -1233,7 +1217,6 @@ impl Fleet {
         let length = (fx * fx + fy * fy + fz * fz).sqrt();
         if length > 1e-9 {
             self.chair_aim = Some(Vector3::new(fx / length, fy / length, fz / length));
-            self.aim_origin = Some(pivot);
         }
         let mut position = if camera.first_person {
             Vector3::default()
@@ -1265,7 +1248,6 @@ impl Fleet {
         self.drawn.clear();
         self.bone_matrices.clear();
         self.chair_aim = None;
-        self.aim_origin = None;
         let Some((frame, alpha)) = history.sample(shown) else {
             self.chase.reset();
             self.foot_view = false;
@@ -1383,6 +1365,7 @@ impl Fleet {
                     let v = Vector3::new(velocity[0], velocity[1], velocity[2]);
                     let facing = if v.length_sq() > 1e-8 { look_basis(norm(v), UP) } else { unbanked_q };
                     self.chase.reset();
+                    camera.forced_view = rocket.body.force_mode;
                     let out = self.rocket_chase.step(
                         rocket,
                         0,
@@ -1400,7 +1383,6 @@ impl Fleet {
                         &mut cast,
                     );
                     self.chase.aim = Some((out.aim_dir, out.project_x));
-                    self.aim_origin = Some(position);
                     let forward = if v.length_sq() > 1e-8 { norm(v) } else { rotate(Vector3::new(0.0, 0.0, 1.0), facing) };
                     self.rocket_last = Some((out, position, forward, *death, seat));
                     let mut eye = Matrix4::default();
@@ -1421,6 +1403,16 @@ impl Fleet {
                     // camera starts, and it eases out to its point from there.
                     self.chase.carry(Vector3::new(camera.position[0], camera.position[1], camera.position[2]));
                 }
+                camera.forced_view = if frame.mount_seat == 0 {
+                    craft.camera.body.force_mode
+                } else {
+                    craft
+                        .camera
+                        .seats
+                        .get(frame.mount_seat as usize - 1)
+                        .unwrap_or(&craft.camera.body)
+                        .force_mode
+                };
                 let out = self.chase.step(
                     &craft.camera,
                     frame.mount_seat,
@@ -1438,17 +1430,6 @@ impl Fleet {
                     &mut cast,
                 );
                 self.chase.aim = Some((out.aim_dir, out.project_x));
-                self.aim_origin = Some(if frame.mount_seat == 0 {
-                    unbanked_pos
-                } else {
-                    craft.camera.seats.get(frame.mount_seat as usize - 1).map_or(unbanked_pos, |sec| {
-                        let hull_up = norm(rotate(UP, unbanked_q));
-                        let nose = norm(rotate(Vector3::new(0.0, 0.0, 1.0), unbanked_q));
-                        let mut unbanked_mat = Matrix4::default();
-                        unbanked_mat.compose(&unbanked_pos, &unbanked_q, &Vector3::new(1.0, 1.0, 1.0));
-                        SeatFrame::new(sec, gunner_aim.map(norm).unwrap_or(nose), hull_up, &unbanked_mat).origin
-                    })
-                });
                 if let Some(trace) = &mut self.trace {
                     use std::io::Write;
                     let axis = |v: [f64; 3], q: Quaternion| rotate(Vector3::new(v[0], v[1], v[2]), q);
@@ -1457,7 +1438,7 @@ impl Fleet {
                     let _ = writeln!(
                         trace,
                         "{dt:.6},{:?},{},{},{:.4},{:.4},{:.4},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.4},{:.5},{:.5},{:.5},{:.4}",
-                        hull.state, frame.mount_seat, u8::from(camera.first_person),
+                        hull.state, frame.mount_seat, u8::from(self.chase.first_person),
                         unbanked_pos.x, unbanked_pos.y, unbanked_pos.z, f.x, f.y, f.z, u.x, u.y, u.z,
                         out.position.x, out.position.y, out.position.z, look.x, look.y, look.z, out.hfov,
                     );
@@ -1473,7 +1454,7 @@ impl Fleet {
                 view.values[EYE..EYE + 3]
                     .copy_from_slice(&[out.position.x, out.position.y, out.position.z]);
                 camera.drawn_view(view);
-                if camera.first_person {
+                if self.chase.first_person {
                     continue;
                 }
             }
@@ -1483,7 +1464,7 @@ impl Fleet {
         // own body came first): drawn where the prediction puts it.
         if let (false, Some(&OwnSpaceOverride::Pilot { class, matrix, .. })) = (own_pilot_drawn, own_override) {
             if let Some(index) = self.craft.iter().position(|c| c.class == class) {
-                if !camera.first_person {
+                if !camera.effective_first_person() {
                     self.push_drawn(index, matrix, 1.0);
                 }
             }
@@ -1733,7 +1714,8 @@ mod tests {
             bones: Vec::new(),
             unboned: Vec::new(),
         };
-        let wing = craft.rig.by_name.named(Some("WING")).expect("mixed-case bone lookup");
+        let wing = craft.rig.by_name.named(Some("Wing")).unwrap();
+        assert_eq!(craft.rig.by_name.named(Some("WING")), Some(wing));
         for (lift, degrees) in [(0.0, 0.0), (0.5, 15.0), (1.0, 30.0), (1.4, 30.0)] {
             craft.pose_at(lift);
             let m = craft.bone_matrix(wing).elements;
@@ -2141,44 +2123,5 @@ mod tests {
         assert!(gun.project_x);
         assert!((gun.hfov - 58.0 * DEG).abs() < 1e-9);
         assert!((gun.aim_dir.x - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn pilot_aim_converges_from_aim_origin_onto_world_hit() {
-        use bfe_content::install::CollisionKernel;
-        let mut collision = Box::new(bfe_sim::collision::CollisionOwner::new());
-        let vertices = [-20., -20., 100., 20., -20., 100., 0., 20., 100.];
-        let index = [0, 2, 1];
-        let bvh = bfe_content::bvh::build(bfe_content::bvh::Positions::F32(&vertices), &index);
-        let positions = collision.positions(&vertices);
-        let tree = collision.tree(positions, &index, &bvh);
-        let world = collision.world(tree, -1, -1);
-        let fleet = Fleet {
-            craft: Vec::new(),
-            gun_eyes: std::collections::BTreeMap::new(),
-            drawn: Vec::new(),
-            bone_matrices: Vec::new(),
-            props: Vec::new(),
-            collision: std::rc::Rc::new(std::cell::RefCell::new(collision)),
-            world,
-            chase: ChaseSolver {
-                aim: Some((Vector3::new(0.0, 0.0, 1.0), false)),
-                ..Default::default()
-            },
-            rocket_chase: ChaseSolver::default(),
-            rocket_last: None,
-            death_cam: None,
-            foot_view: false,
-            chair_aim: None,
-            aim_origin: Some(Vector3::new(0.0, 0.0, 0.0)),
-            trace: None,
-            lens: Lens::player(1.0, 1.0, 1.0),
-        };
-        let camera = MapCamera::new([0.0, 4.0, -10.0], [1280, 720]).unwrap();
-        let aim = fleet.pilot_aim(&camera).unwrap();
-        assert!(aim.project_x);
-        assert!((aim.point[0] - 0.0).abs() < 1e-6);
-        assert!((aim.point[1] - 0.0).abs() < 1e-6);
-        assert!((aim.point[2] - 100.0).abs() < 1e-6);
     }
 }

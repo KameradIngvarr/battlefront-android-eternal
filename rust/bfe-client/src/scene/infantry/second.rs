@@ -201,6 +201,14 @@ impl Scene {
                 characters.set_hidden_crew(&[]);
                 characters.set_chair_riders(&[]);
             }
+            // A ground battlefield's animated props stand where the battle's
+            // group clocks put them at its shown tick (Scene::present does the same).
+            if receiver.space.is_none() {
+                self.static_content
+                    .update_battle_animations(receiver.world_anim_clocks.as_deref(), receiver.clock.shown);
+            }
+            // Energy materials pulse on every map, the ones without terrain too.
+            self.static_content.update_energy(&mut self.bridge, receiver.clock.shown / 60.);
             if let (Some(history), Some(fleet)) = (&receiver.space, &mut resources.space_fleet) {
                 let own_override = replay.space.as_ref().and_then(|s| s.override_pose.as_ref());
                 fleet.sample(
@@ -274,6 +282,7 @@ impl Scene {
                 let hidden = piloting || resources.cameras.hides_infantry(receiver, camera, scale);
                 characters.network(receiver, replay, resources, hidden);
                 resources.present_swbf2_powers(receiver, characters, dt.min(8. / 60.));
+                resources.present_swbf2_deaths(characters, dt.min(8. / 60.));
                 resources.present_swbf2_flags(
                     receiver,
                     characters,
@@ -299,6 +308,7 @@ impl Scene {
                 .core
                 .profile
                 .cpu("camera preparation", camera_timer);
+            resources.combat.map_effects.pose_attachments(&self.static_content);
             resources.finish_frame(
                 receiver,
                 replay,
@@ -378,6 +388,7 @@ impl Scene {
                 self.depth_texture,
                 &mut self.bridge,
             );
+            resources.set_window(self.size);
             resources.set_scene_wide(self.frame.as_ref().is_some_and(|frame| frame.wide));
             resources.present_weather(
                 dt.min(8. / 60.),
@@ -387,14 +398,16 @@ impl Scene {
                 &mut self.resources,
                 &mut self.bridge,
             );
-            resources.present_holograms(
-                receiver,
-                dt.min(8. / 60.),
-                camera.position,
-                &camera.snapshot().values,
-                &world.elements,
-                &mut self.bridge,
-            );
+            if !self.stage_backdrop {
+                resources.present_holograms(
+                    receiver,
+                    dt.min(8. / 60.),
+                    camera.position,
+                    &camera.snapshot().values,
+                    &world.elements,
+                    &mut self.bridge,
+                );
+            }
             self.bridge
                 .r
                 .core

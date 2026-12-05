@@ -16,6 +16,10 @@ pub struct Sky {
     pub slot: usize,
     pub follow: Option<[f64; 2]>,
     uniforms: Vec<(usize, usize, usize)>,
+    /// A seamed dome's picture, chosen per frame: its input slot, the picture as the
+    /// game samples it, and the same picture mirrored across its width.
+    map: Option<(usize, u32, u32)>,
+    end: usize,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SkyMode {
@@ -30,6 +34,15 @@ pub(crate) enum SkyMode {
 pub struct Admission {
     pub records: Vec<[f64; I::REC_STRIDE]>,
     pub record_names: Vec<Option<String>>,
+    /// Each record's prop instance (a 2005 map's placed props).
+    pub record_instances: Vec<Option<usize>>,
+    /// A 2005 ground battle's animated props.
+    pub ground_anims: Option<crate::world_anim::GroundAnimView>,
+    /// A 2005 map's energy materials drawn pulsing: (record, floor, speed) of prop parts and
+    /// (static world index, floor, speed) of world meshes, from the optional energy values.
+    pub energy_records: Vec<(usize, f64, f64)>,
+    pub energy_worlds: Vec<(usize, f64, f64)>,
+    energy_logged: u32,
     pub bones: Vec<f32>,
     pub skies: Vec<Sky>,
     pub props: usize,
@@ -223,6 +236,36 @@ pub(crate) fn actor_key_extended(
         .map(|s| s.key.clone())
         .ok_or_else(|| format!("unowned extended prop material {defines:?} skin={skinned} cascades={cascades}"))
 }
+/// The 2005 drawing's program for a placed or moving part. The catalog has no program for a
+/// blended, cut out or scrolled surface that also has a highlight (a blade, a canopy's glass):
+/// such a part takes its surface's program without the highlight, as the flags and the view
+/// models do. `Err` when the catalog has neither.
+pub(crate) fn prop_key_extended(
+    material: &bfe_content_native::loader::Material,
+    cascades: usize,
+    skinned: bool,
+    has_bump: bool,
+    baked: bool,
+) -> Result<String, String> {
+    actor_key_extended(material, cascades, skinned, has_bump, baked).or_else(|reason| {
+        if material.flags & 0x20 == 0 {
+            return Err(reason);
+        }
+        let plain = bfe_content_native::loader::Material {
+            kind: material.kind,
+            extended: material.extended.clone(),
+            blend: material.blend,
+            cutout: material.cutout,
+            double_sided: material.double_sided,
+            flags: material.flags & !0x20,
+            far: material.far,
+            texture: material.texture,
+            bump: material.bump,
+            record: material.record.clone(),
+        };
+        actor_key_extended(&plain, cascades, skinned, has_bump, baked).map_err(|_| reason)
+    })
+}
 // What a part uploads, hashed: two parts with one key share geometry only when their uploads are the same (a
 // baked part's posed positions and normals; a skinned part's joints and weights as well).
 fn contents(part: &bfe_content_native::placed::Part, positions: &[f32], normals: &[f32], bake: bool) -> u64 {
@@ -273,6 +316,20 @@ fn mul(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
         (0..4).map(|k| a[k * 4 + r] * b[c * 4 + k]).sum()
     })
 }
+/// The mesh of a placed part, or None, logged once a model, when the content has no such part:
+/// drawing is never the simulation's, so the rest of the model is drawn and the battle starts
+/// (only a part the simulation needs may refuse a battle).
+pub(crate) fn placed_part<'a>(content: &'a BattleContent, model: &str, source: usize) -> Option<&'a bfe_content_native::loader::Mesh> {
+    let mesh = content.placed_mesh(model, source);
+    if mesh.is_none() {
+        static LOGGED: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        if LOGGED.lock().map_or(true, |mut logged| logged.insert(model.to_string())) {
+            eprintln!("battle loading: placed model {model} has no part {source}; drawn without it");
+        }
+    }
+    mesh
+}
+
 pub fn props(
     bridge: &mut Bridge,
     content: &BattleContent,
@@ -284,6 +341,11 @@ pub fn props(
     let mut a = Admission {
         records: vec![],
         record_names: vec![],
+        record_instances: vec![],
+        ground_anims: None,
+        energy_records: vec![],
+        energy_worlds: vec![],
+        energy_logged: 0,
         bones: vec![],
         skies: vec![],
         props: 0,
@@ -302,9 +364,9 @@ pub fn props(
         if a.records.len() >= 65536 || part.bones.len() > I::BONES_LEN {
             return Err("placed prop admission capacity".into());
         }
-        let mesh = content
-            .placed_mesh(&part.model, part.source)
-            .ok_or("missing placed model resource")?;
+        let Some(mesh) = placed_part(content, &part.model, part.source) else {
+            continue;
+        };
         let material = &mesh.material;
         // Only the map's own props are baked: hosts that admit their models here (vehicles, turrets, animated
         // props) pose the bones afterwards, every frame.
@@ -427,21 +489,55 @@ pub fn props(
     Ok(a)
 }
 
-/// Every part of a 2005 moving prop, building or turret takes the 2005 drawing
-/// with its own material (glow, bump, specular, the 2005 lights), whether or not
-/// it carries baked vertex light; a 2004 one keeps the released drawing.
+/// Every part of a 2005 moving prop, building, turret or vehicle, and of a model a 2005
+/// battle carries, throws, drops or deploys, takes the 2005 drawing with its own material
+/// (glow, bump, specular, the 2005 lights), whether or not it carries baked vertex light;
+/// a 2004 one keeps the released drawing.
 fn swbf2_moving_parts(family: bfe_content_native::GameFamily) -> bool {
     family == bfe_content_native::GameFamily::Swbf2
 }
 
+/// The models a battle moves, in the drawing of the battle's own game. The released drawing
+/// lights a model with the map's one ambient colour, the sun and the lights near it, and that
+/// is the whole of a 2004 map's light. A 2005 map's light is also in its shade regions (each
+/// with its own ambient colours and sun scale), its second sun and its static lights, and its
+/// one ambient colour may be nothing at all: on the released drawing a 2005 model out of the
+/// sun was drawn dark or black, with its glow, specular and untextured parts lost.
 pub(crate) fn moving_props(
     bridge: &mut Bridge, content: &BattleContent, textures: &[u32],
     placed: bfe_content_native::placed::Placements, cascades: usize,
 ) -> Result<Admission, String> {
-    if swbf2_moving_parts(content.family) {
-        props_swbf2(bridge, content, textures, placed, cascades, false, &Default::default())
-    } else {
-        props(bridge, content, textures, placed, cascades, false)
+    if !swbf2_moving_parts(content.family) {
+        return props(bridge, content, textures, placed, cascades, false);
+    }
+    // A model takes the 2005 drawing whole or keeps the released one whole. A part whose
+    // material was resolved without a 2005 surface, or for whose surface the catalog has no
+    // 2005 program, has only the released drawing: no battle is refused for one.
+    let unfit = placed.parts.iter().find_map(|part| {
+        let mesh = placed_part(content, &part.model, part.source)?;
+        if mesh.material.extended.is_none() {
+            return Some((part.model.as_str(), "its material has no 2005 surface".to_string()));
+        }
+        let baked = part.colours.as_deref().is_some_and(|colours| !colours.light.is_empty());
+        prop_key_extended(&mesh.material, cascades, true, false, baked).err().map(|reason| (part.model.as_str(), reason))
+    });
+    if let Some((model, reason)) = unfit {
+        note_released(model, &reason);
+        return props(bridge, content, textures, placed, cascades, false);
+    }
+    props_swbf2(bridge, content, textures, placed, cascades, false, &Default::default())
+}
+
+/// Says once which model of a 2005 battle keeps the released drawing, and why (a rig's parts
+/// are numbered: the rig is named once).
+fn note_released(model: &str, reason: &str) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let name = match model.rsplit_once(':') {
+        Some((rig, part)) if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) => rig,
+        _ => model,
+    };
+    if SAID.lock().map(|mut said| said.insert(name.to_string())).unwrap_or(false) {
+        eprintln!("moving model {name}: kept on the released drawing ({reason})");
     }
 }
 
@@ -453,6 +549,18 @@ fn prop_swbf2_texture(texture: Option<usize>, textures: &[u32], untextured: Opti
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The pulse (floor, speed) of a 2005 energy material: its material flags carry the energy bit
+/// and the map's energy values name its texture with those flags. None draws it as authored.
+pub(crate) fn energy_of(energy: &[bfe_content_native::loader::EnergyMaterial], record: &Value, name: &str) -> Option<(f64, f64)> {
+    const ENERGY: u32 = 0x200_0000;
+    let flags = record["swbf2Flags"].as_u64().or_else(|| record["material"]["swbf2Flags"].as_u64()).and_then(|f| u32::try_from(f).ok())?;
+    if flags & ENERGY == 0 || energy.is_empty() {
+        return None;
+    }
+    let texture = record["texture"].as_str().unwrap_or(name).to_ascii_lowercase();
+    energy.iter().find(|e| e.flags == flags && e.texture == texture).map(|e| (e.floor, e.speed))
+}
+
 pub fn props_swbf2(
     bridge: &mut Bridge,
     content: &BattleContent,
@@ -465,6 +573,11 @@ pub fn props_swbf2(
     let mut a = Admission {
         records: vec![],
         record_names: vec![],
+        record_instances: vec![],
+        ground_anims: None,
+        energy_records: vec![],
+        energy_worlds: vec![],
+        energy_logged: 0,
         bones: vec![],
         skies: vec![],
         props: 0,
@@ -487,15 +600,15 @@ pub fn props_swbf2(
         if a.records.len() >= 65536 || part.bones.len() > I::BONES_LEN {
             return Err("placed prop admission capacity".into());
         }
-        let mesh = content
-            .placed_mesh(&part.model, part.source)
-            .ok_or("missing placed model resource")?;
+        let Some(mesh) = placed_part(content, &part.model, part.source) else {
+            continue;
+        };
         let material = &mesh.material;
-        let surface = material.extended.as_ref().ok_or("missing extended model surface")?;
+        let surface =material.extended.as_ref().ok_or("missing extended model surface")?;
         let bump_tex = surface.bump.as_ref().and_then(|name| bump_lookup.get(&name.to_ascii_lowercase()).copied());
         let colours = part.colours.as_deref();
         let baked = colours.is_some_and(|c| !c.light.is_empty());
-        let key = actor_key_extended(material, cascades, !bake, bump_tex.is_some(), baked)?;
+        let key = prop_key_extended(material, cascades, !bake, bump_tex.is_some(), baked)?;
         let program = bridge.add_owned_program(&key)?;
         let (positions, normals) = if bake { bake_pose(&part) } else { (part.positions.clone(), part.normals.clone()) };
         let mut fingerprint = contents(&part, &positions, &normals, bake);
@@ -638,6 +751,10 @@ pub fn props_swbf2(
             .map(str::to_owned);
         a.records.push(row);
         a.record_names.push(instance_name);
+        a.record_instances.push(Some(part.instance));
+        if let Some((floor, speed)) = energy_of(&content.energy, &material.record, &mesh.name) {
+            a.energy_records.push((a.records.len() - 1, floor, speed));
+        }
         a.props += 1;
     }
     Ok(a)
@@ -747,6 +864,8 @@ pub fn sky(
         slot,
         follow: serde_json::from_value(mesh.material.record["skyFollow"].clone()).ok(),
         uniforms,
+        map: None,
+        end: at,
     })
 }
 
@@ -755,12 +874,13 @@ pub fn sky(
 pub(crate) fn sky_swbf2(
     bridge: &mut Bridge,
     mesh: &bfe_content_native::loader::Mesh,
-    textures: &[u32],
     slot: usize,
-    empty: u32,
+    // The layer's picture, and (a seamed dome) the same picture mirrored across its width.
+    (plain, mirror): (u32, Option<u32>),
     mode: SkyMode,
     scale: f64,
 ) -> Result<Sky, String> {
+    let mut map = None;
     let scroll = mesh.material.record["scroll"]
         .as_array()
         .or_else(|| mesh.material.record["material"]["scroll"].as_array())
@@ -847,13 +967,18 @@ pub(crate) fn sky_swbf2(
         if let Some(source) = source {
             bridge.far_source(id, i as u32, source, &[], 0)
         } else if *name == "map" {
-            bridge.far_source(
-                id,
-                i as u32,
-                F::SRC_TEXTURE,
-                &[],
-                mesh.material.texture.map_or(empty, |t| textures[t]),
-            );
+            if let Some(mirror) = mirror {
+                // Read from the input each frame, so the look can change without a reload.
+                if at + 1 > F::FAR_INPUT_LEN {
+                    return Err("native sky uniform capacity".into());
+                }
+                bridge.far_source(id, i as u32, F::SRC_TEXTURE_INPUT, &[], at as u32);
+                bridge.r.far.input[at] = f64::from(plain);
+                map = Some((at, plain, mirror));
+                at += 1;
+            } else {
+                bridge.far_source(id, i as u32, F::SRC_TEXTURE, &[], plain);
+            }
         } else if *name == "sunScale" {
             bridge.far_source(id, i as u32, F::SRC_FLOATS, &[1.], 0)
         } else if *name == "scroll" {
@@ -880,12 +1005,19 @@ pub(crate) fn sky_swbf2(
         slot,
         follow: serde_json::from_value(mesh.material.record["skyFollow"].clone()).ok(),
         uniforms,
+        map,
+        end: at,
     })
 }
 pub fn sky_end(s: &Sky) -> usize {
-    s.uniforms
-        .last()
-        .map_or(s.slot + 17, |(at, _, len)| at + len)
+    s.end
+}
+/// The Enhanced sky joins a seamed dome's picture at its wraps (mirrored across its
+/// width); Classic keeps the game's own sampling and its seams.
+pub fn join_sky_seams(a: &Admission, bridge: &mut Bridge, joined: bool) {
+    for (at, plain, mirror) in a.skies.iter().filter_map(|s| s.map) {
+        bridge.r.far.input[at] = f64::from(if joined { mirror } else { plain });
+    }
 }
 fn gl_type(t: u32) -> u32 {
     match t {
@@ -923,6 +1055,43 @@ pub fn place_skies(a: &Admission, bridge: &mut Bridge, view: &[f64], follow: boo
 impl Admission {
     pub fn update_animations(&mut self, time: f64) {
         self.animations.apply(time, &mut self.records);
+    }
+
+    /// A battle's animated props at its shown `tick`: a 2005 ground battle's
+    /// from the group clocks its server sends (`clocks`, None before any or
+    /// from a server that sends none); any other's own groups from the start.
+    /// A 2005 map's energy materials at `seconds` of the battle: each pulsing prop part's
+    /// brightness and each pulsing world mesh's, by the game's rule. Nothing without energy values.
+    pub fn update_energy(&mut self, bridge: &mut Bridge, seconds: f64) {
+        for &(record, floor, speed) in &self.energy_records {
+            self.records[record][I::REC_LOOK + 3] = bfe_content_native::loader::energy_pulse(floor, speed, seconds);
+        }
+        for &(world, floor, speed) in &self.energy_worlds {
+            let value = bfe_content_native::loader::energy_pulse(floor, speed, seconds) as f32;
+            bridge.static_world_value(world, "brightness", &[value]);
+        }
+        // Optional bench-only capture of the drawn world items' stored `brightness` uniform.
+        if !self.energy_worlds.is_empty() && self.energy_logged < 8 {
+            static LOG_ENERGY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let want = *LOG_ENERGY.get_or_init(|| {
+                std::env::var("BFE_BENCH").is_ok_and(|q| q.split('&').any(|p| p == "energyLog=1"))
+            });
+            if want && (seconds * 4.0) as u32 >= self.energy_logged {
+                self.energy_logged += 1;
+                let vals: Vec<_> = self.energy_worlds.iter()
+                    .map(|&(w, _, _)| (w, bridge.static_world_value_get(w, "brightness").map(|v| v[0])))
+                    .collect();
+                eprintln!("bench: energy t={seconds:.3}s stored_brightness={vals:?}");
+            }
+        }
+    }
+
+    pub fn update_battle_animations(&mut self, clocks: Option<&[(u16, u8, u32)]>, tick: f64) {
+        if let Some(view) = self.ground_anims.as_mut() {
+            view.apply(clocks, tick, &mut self.records);
+        } else {
+            self.animations.apply(tick / 60., &mut self.records);
+        }
     }
 
     pub fn update_animations_sim(&mut self, tick: u32, alpha: f64) {
@@ -1146,6 +1315,46 @@ mod tests {
         // alone must still reach the 2005 drawing; a 2004 part never does.
         assert!(super::swbf2_moving_parts(GameFamily::Swbf2));
         assert!(!super::swbf2_moving_parts(GameFamily::Swbf1));
+    }
+    #[test]
+    fn a_2005_moving_part_whose_highlight_the_catalog_lacks_takes_its_surface_without_it() {
+        use bfe_content_native::loader::{Blend, Material, MaterialKind};
+        // A lit part (flag 1) with a highlight (flag 0x20 and a specular colour).
+        let part = |blend: Blend, cutout: bool| Material {
+            extended: None,
+            kind: MaterialKind::Dynamic,
+            blend,
+            cutout,
+            double_sided: false,
+            flags: 0x21,
+            far: false,
+            texture: None,
+            bump: None,
+            record: serde_json::json!({"specular": [40.0, 1.0, 1.0, 1.0]}),
+        };
+        // The shadow settings' cascades, as a vehicle is admitted; a held model has none.
+        for cascades in [0, 2, 3, 4] {
+            // An opaque one has its own program.
+            let opaque = part(Blend::Opaque, false);
+            let own = super::actor_key_extended(&opaque, cascades, true, false, false).unwrap();
+            assert_eq!(super::prop_key_extended(&opaque, cascades, true, false, false).unwrap(), own);
+            // A blade or a canopy's glass (blended) and a grille (cut out) have none: a battle
+            // that admitted one on the 2005 drawing was refused. Each takes its surface's
+            // program without the highlight.
+            for (blend, cutout) in [(Blend::Alpha, false), (Blend::Additive, false), (Blend::Opaque, true)] {
+                let lacking = part(blend, cutout);
+                assert!(super::actor_key_extended(&lacking, cascades, true, false, false).is_err());
+                let plain = Material { flags: 0x1, ..part(blend, cutout) };
+                let key = super::prop_key_extended(&lacking, cascades, true, false, false).unwrap();
+                assert_eq!(key, super::actor_key_extended(&plain, cascades, true, false, false).unwrap());
+                assert_ne!(key, own);
+            }
+            // A surface the catalog has in no form stays an error, with the reason of the
+            // surface as it is: the model then keeps the released drawing.
+            let neither = part(Blend::Alpha, true);
+            let reason = super::actor_key_extended(&neither, cascades, true, false, false).unwrap_err();
+            assert_eq!(super::prop_key_extended(&neither, cascades, true, false, false).unwrap_err(), reason);
+        }
     }
     use super::*;
     #[test]

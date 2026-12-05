@@ -32,7 +32,7 @@ layer or the layers above it in this list, never on a layer below it:
 
 ```text
  Foundations  v8math  jsrt  three  bfe-wide  bfe-family  bfe-storage
-              bfe-transport  basis-transcode  bfe-ui  sim-gen
+              bfe-transport  basis-transcode  bfe-ui  sim-gen  bfe-vectorize
       |
  Data and     content  bfe-script  bfe-pose  audio  audio-decode
  kernels      audio-control  bfe-environment  bfe-render
@@ -197,6 +197,14 @@ workspace crate. Serves both games.
 script calls it to write the `gen` module from `rust/sim/schema/*.json` into
 the build folder, and `xtask` uses it for the generated files that are
 checked in. It depends on no workspace crate. Serves both games.
+
+**`bfe-vectorize`** turns a small HUD picture (an aiming reticle, the hit ring,
+a scope overlay) into resolution-independent outlines and draws them crisp at
+any size. The client runs it on the player's own prepared pictures when a
+battle loads, so nothing derived from game art is in the repository. Same
+picture, same bytes on every platform (integer arithmetic and IEEE basic
+operations only); `tests/golden.rs` holds that to digests of a test picture the
+test draws itself. It depends on no workspace crate. Serves both games.
 
 ### Data and kernels
 
@@ -477,4 +485,4 @@ Tests live in `tests/test_*.py` at the repository root and run in CI through
 | Dedicated server options or admin | `rust/bfe-server/src/config.rs`, `rust/bfe-server/src/operator.rs`, `rust/bfe-server/src/main.rs` | Existing `config.json` files must keep working without edits. See [native-server.md](native-server.md). |
 | Finding games, preparing, updating the app | `rust/bfe-desktop/src/discover.rs`, `prepare.rs`, `update/` | See [desktop.md](desktop.md), [desktop-updates.md](desktop-updates.md). |
 | A new field in the simulation store | `rust/sim/schema/*.json`; `sim`'s build script generates the code | See [sim-store.md](sim-store.md). |
-| Packages or CI | `build/native/`, `build/ci/`, `.github/workflows/` | CI runs on GitHub-hosted runners only. |
+| Packages or CI | `build/native/`, `build/ci/`, `.github/workflows/` | CI workflows run on GitHub-hosted runners only; the macOS check of this repository's own branches is a commit status ([desktop.md](desktop.md#continuous-integration)). |

@@ -48,7 +48,6 @@ pub struct Cameras {
     pub arms_scale: f64,
     killer: Option<(u32, u32, i32)>,
     killer_tick: f64,
-    authored_pilot_chase: bool,
 }
 /// What DeathShot.frame reads from the bodies this client draws.
 #[derive(Clone, Copy, Default)]
@@ -117,9 +116,15 @@ impl Cameras {
         let mut definitions = vec![usize::MAX; defs.registry.classes.len() + 1];
         let mut first_fovs = Vec::new();
         let mut eye_heights = Vec::new();
+        let mut body_scales = Vec::new();
         for class in &defs.classes {
             if let Some(id) = class.registry_id {
                 definitions[id as usize] = cameras.definitions.len();
+                // The chase camera pulls in toward a point inside a body of this size.
+                body_scales.push((
+                    cameras.definitions.len(),
+                    bfe_content::odf::num(class.record.get("CollisionRootScale"), 1.),
+                ));
                 let def = bfe_sim::units::class::camera_def(&class.record);
                 first_fovs.push(def.first);
                 // Droideka.eyeHeight: the standing camera section's EyePointOffset.
@@ -156,8 +161,12 @@ impl Cameras {
             .iter()
             .map(|weapon| bfe_content::odf::num(weapon.record.get("channel"), 0.).min(1.) as usize)
             .collect();
+        let mut owner = Phase::new(cameras);
+        for (definition, scale) in body_scales {
+            owner.set_chase_scale(definition, scale);
+        }
         Ok(Self {
-            owner: Phase::new(cameras),
+            owner,
             gunner: Default::default(),
             collision,
             world,
@@ -183,7 +192,6 @@ impl Cameras {
             arms_scale: 1.0,
             killer: None,
             killer_tick: f64::NEG_INFINITY,
-            authored_pilot_chase: false,
         })
     }
     /// The unit the death camera turns to, for the caller to find where it is drawn.
@@ -244,7 +252,21 @@ impl Cameras {
         // As in the 2004 game, a droideka hands its own eyes to the chase camera while it folds, rolls and
         // unfolds, and takes them back once it stands; the player's choice of view is kept for then.
         let rolled = walker.is_some_and(|(mode, _)| mode >= 11);
-        self.eye_view = receiver.own.alive && receiver.own.remote.is_none() && (camera.first_person || scoped_eye) && !rolled;
+        camera.forced_view = match lease {
+            Some((id, generation, seat))
+                if receiver.own.mount_kind == bfe_presentation::network_layout::net_kind::VEHICLE =>
+            {
+                hulls.seat_force_mode(id as f64, generation as f64, seat)
+            }
+            Some((id, generation, _))
+                if receiver.own.mount_kind == bfe_presentation::network_layout::net_kind::TURRET =>
+            {
+                turrets.turret_force_mode(id as f64, generation as f64)
+            }
+            _ => 0,
+        };
+        let first_person = camera.effective_first_person();
+        self.eye_view = receiver.own.alive && receiver.own.remote.is_none() && (first_person || scoped_eye) && !rolled;
         hulls.hidden = None;
         turrets.hidden = None;
         let body = (receiver.own.id, receiver.own.generation, receiver.own.class);
@@ -286,7 +308,7 @@ impl Cameras {
         x.fill(0.);
         x[f::VERSION] = VERSION as f64;
         x[f::DT] = dt;
-        x[f::FIRST_PERSON] = (camera.first_person && !rolled) as u8 as f64;
+        x[f::FIRST_PERSON] = (first_person && !rolled) as u8 as f64;
         x[f::OWN_EYES] = (self.eye_view && lease.is_none()) as u8 as f64;
         x[f::ZOOM] = receiver.own.zoom.max(1.);
         x[f::CAMERA_POSITION..f::CAMERA_POSITION + 3].copy_from_slice(&camera.position);
@@ -457,18 +479,17 @@ impl Cameras {
         self.ignored = ignored;
         let swbf2 = receiver.control_family == bfe_family::GameFamily::Swbf2;
         self.owner.set_near_clearance(swbf2);
-        self.owner.set_authored_pilot_chase(swbf2);
-        self.authored_pilot_chase = swbf2;
+        self.owner.set_authored_pilot_chase(true);
         self.owner.set_lens(self.lens);
         self.arms_scale = if self.eye_view && !self.weapon_scales { self.lens.scale(Group::Foot) } else { 1. };
         let mut queries = Queries { collision: self.collision.clone(), world: self.world, ignored };
         self.owner.frame::<V8, _>(&mut queries);
         if self.owner.output[o::STATUS] == 0. {
             camera.accept_camera(&self.owner.output);
-            if camera.first_person && self.owner.output[o::ENCLOSED] != 0. {
+            if first_person && self.owner.output[o::ENCLOSED] != 0. {
                 hulls.hidden = hull;
             }
-            if camera.first_person && self.owner.output[o::TURRET_ENCLOSED] != 0. {
+            if first_person && self.owner.output[o::TURRET_ENCLOSED] != 0. {
                 turrets.hidden = turret;
             }
         }
@@ -497,8 +518,8 @@ impl Cameras {
         )
     }
 
-    // Vehicle seats keep the reticle centered on the displayed camera ray while
-    // converging on the aimed 3D point; flight pilots align to nose and turret keeps gunner convergence.
+    // PlayerCombat.updateHud projects a mounted direction from the displayed
+    // camera. Ground seats project both axes; a flying pilot keeps x centered.
     pub fn mounted_aim(&mut self, camera: &crate::scene::MapCamera) -> Option<super::hud::Aim> {
         use bfe_presentation::layout::camera_mode as mode;
         use bfe_presentation::visual_effects_layout::gunner_frame as g;
@@ -509,47 +530,24 @@ impl Cameras {
         }
         if kind == mode::VEHICLE {
             let pilot = a[f::VEHICLE_FLYING] != 0. && a[f::VEHICLE_SEAT] == 0.;
-            if pilot {
+            let direction = if pilot {
                 let q = &a[f::VEHICLE_FLIGHT_FRAME..f::VEHICLE_FLIGHT_FRAME + 4];
                 let mut direction = Vector3::new(0., 0., 1.);
                 direction.apply_quaternion(&Quaternion::new(q[0], q[1], q[2], q[3]));
-                return Some(super::hud::Aim {
-                    point: std::array::from_fn(|k| {
-                        camera.position[k] + 1024. * [direction.x, direction.y, direction.z][k]
-                    }),
-                    project_x: false,
-                });
-            }
-            let q = view_rotation(camera.snapshot());
-            let mut forward = Vector3::new(0., 0., -1.);
-            forward.apply_quaternion(&q);
-            forward.normalize();
-            let ray = bfe_sim::collision::Ray {
-                ox: camera.position[0],
-                oy: camera.position[1],
-                oz: camera.position[2],
-                dx: forward.x,
-                dy: forward.y,
-                dz: forward.z,
-            };
-            let far = self
-                .collision
-                .borrow_mut()
-                .ray_hit_masked(
-                    self.world,
-                    ray,
-                    512.0,
-                    self.ignored,
-                    bfe_content::collision::mask::ORDNANCE,
+                direction
+            } else {
+                let (yaw, pitch) = (a[f::SEAT_YAW], a[f::SEAT_PITCH]);
+                Vector3::new(
+                    bfe_pose::rig::math::sin(yaw) * bfe_pose::rig::math::cos(pitch),
+                    bfe_pose::rig::math::sin(pitch),
+                    bfe_pose::rig::math::cos(yaw) * bfe_pose::rig::math::cos(pitch),
                 )
-                .map_or(512.0, |(_, h)| h.distance.max(2.0));
+            };
             return Some(super::hud::Aim {
-                point: [
-                    camera.position[0] + far * forward.x,
-                    camera.position[1] + far * forward.y,
-                    camera.position[2] + far * forward.z,
-                ],
-                project_x: false,
+                point: std::array::from_fn(|k| {
+                    camera.position[k] + 1024. * [direction.x, direction.y, direction.z][k]
+                }),
+                project_x: !pilot,
             });
         }
         if kind != mode::TURRET {
@@ -563,7 +561,7 @@ impl Cameras {
         x[g::YAW] = a[f::TURRET_FACING] + a[f::TURRET_YAW];
         x[g::PITCH] = a[f::TURRET_PITCH];
         x[g::FACING] = a[f::TURRET_FACING];
-        x[g::FIRST] = camera.first_person as u8 as f64;
+        x[g::FIRST] = camera.effective_first_person() as u8 as f64;
         x[g::TILT] = a[f::TURRET_TILT];
         x[g::CAMERA..g::CAMERA + 3].copy_from_slice(&camera.position);
         for (from, to, count) in [
@@ -639,8 +637,11 @@ fn remote_definition(def: &bfe_content::Value) -> (bfe_presentation::cameras::so
     let section = Section { eye, center, offset, tilt };
     let first = bfe_content::odf::num(def.get("FirstPersonFOV"), 48.) * std::f64::consts::PI / 180.;
     let third = bfe_content::odf::num(def.get("ThirdPersonFOV"), 48.) * std::f64::consts::PI / 180.;
+    // A 2005 droid's guns are kept beside the registry (DEPLOYED_KEY).
     let zoom_min = def
         .get("weapons")
+        .filter(|v| v.truthy())
+        .or_else(|| def.get(bfe_content::battle::DEPLOYED_KEY).and_then(|d| d.get("weapons")).filter(|v| v.truthy()))
         .and_then(Value::as_array)
         .and_then(|w| w.first())
         .and_then(|w| w.get("ZoomMin"))
@@ -790,7 +791,6 @@ mod mounted_tests {
             arms_scale: 1.0,
             killer: None,
             killer_tick: f64::NEG_INFINITY,
-            authored_pilot_chase: false,
         }
     }
 
@@ -846,19 +846,13 @@ mod mounted_tests {
     #[test]
     fn ground_seat_and_flight_pilot_use_their_own_aim_frames() {
         let mut cameras = cameras();
-        let mut camera = crate::scene::MapCamera::new([1., 2., 3.], [1280, 720]).unwrap();
-        let mut cam_world = Matrix4::default();
-        cam_world.make_rotation_y(-std::f64::consts::FRAC_PI_2);
-        cam_world.set_position(1., 2., 3.);
-        let mut inv = cam_world;
-        inv.invert();
-        camera.place_observer([1., 2., 3.], &inv);
+        let camera = crate::scene::MapCamera::new([1., 2., 3.], [1280, 720]).unwrap();
         cameras.owner.output[o::MODE] = bfe_presentation::layout::camera_mode::VEHICLE as f64;
+        cameras.owner.input[f::SEAT_YAW] = std::f64::consts::FRAC_PI_2;
         let ground = cameras.mounted_aim(&camera).unwrap();
-        assert!(!ground.project_x);
-        assert!((ground.point[0] - 513.).abs() < 1e-6);
-        assert!((ground.point[1] - 2.).abs() < 1e-6);
-        assert!((ground.point[2] - 3.).abs() < 1e-6);
+        assert!(ground.project_x);
+        assert!((ground.point[0] - 1025.).abs() < 1e-9);
+        assert!((ground.point[2] - 3.).abs() < 1e-9);
         // A pilot's reticle follows the shown nose, independently of the
         // retained gunner/infantry angles, and stays horizontally centered.
         cameras.owner.input[f::VEHICLE_FLYING] = 1.;
@@ -866,50 +860,6 @@ mod mounted_tests {
         let flight = cameras.mounted_aim(&camera).unwrap();
         assert!(!flight.project_x);
         assert_eq!(flight.point, [1., 2., 1027.]);
-    }
-
-    #[test]
-    fn vehicle_reticle_ignores_own_hull_body_and_converges_on_world_hit() {
-        let mut cameras = cameras();
-        let body = {
-            let mut collision = cameras.collision.borrow_mut();
-            // Closer target/hull triangle at z = 15 (in front of the built-in z = 20 static wall).
-            let vertices = [-10., -10., 15., 10., -10., 15., 0., 10., 15.];
-            let index = [0, 2, 1];
-            let bvh = bfe_content::bvh::build(bfe_content::bvh::Positions::F32(&vertices), &index);
-            let positions = collision.positions(&vertices);
-            let tree = collision.tree(positions, &index, &bvh);
-            let body = collision.body_new(tree, 0) as u32;
-            collision.io_mut()[20..26].copy_from_slice(&[-10., -10., 15., 10., 10., 15.]);
-            collision.body_set(body);
-            let world = &mut collision.state.worlds[cameras.world as usize];
-            world.order.push(body);
-            world.version += 1;
-            collision.enable_body(body, true);
-            body
-        };
-        cameras.authored_pilot_chase = true;
-        let mut camera = crate::scene::MapCamera::new([0., 6., -8.], [1280, 720]).unwrap();
-        let mut cam_world = Matrix4::default();
-        cam_world.make_rotation_y(std::f64::consts::PI);
-        cam_world.set_position(0., 6., -8.);
-        let mut inv = cam_world;
-        inv.invert();
-        camera.place_observer([0., 6., -8.], &inv);
-        cameras.owner.output[o::MODE] = bfe_presentation::layout::camera_mode::VEHICLE as f64;
-        // First hit the unignored target body at z = 15 along the displayed camera center ray.
-        let target_aim = cameras.mounted_aim(&camera).unwrap();
-        assert!(!target_aim.project_x);
-        assert!((target_aim.point[0] - 0.).abs() < 1e-6);
-        assert!((target_aim.point[1] - 6.).abs() < 1e-6);
-        assert!((target_aim.point[2] - 15.).abs() < 1e-6);
-        // Ignoring own vehicle hull bypasses z = 15 and converges on the static world wall at z = 20.
-        cameras.ignored = body as i32;
-        let wall_aim = cameras.mounted_aim(&camera).unwrap();
-        assert!(!wall_aim.project_x);
-        assert!((wall_aim.point[0] - 0.).abs() < 1e-6);
-        assert!((wall_aim.point[1] - 6.).abs() < 1e-6);
-        assert!((wall_aim.point[2] - 20.).abs() < 1e-6);
     }
 
     #[test]

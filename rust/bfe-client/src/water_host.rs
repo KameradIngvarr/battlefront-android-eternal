@@ -35,11 +35,14 @@ use three::{Matrix4, Quaternion};
 pub struct Settings {
     pub quality: String,
     pub ocean: String,
+    /// The client's WATER SPLASHES AND STEAM choice (`environmentEffects`): a 2005 battle draws the
+    /// foam along the waterline only with "enhanced"; the 2005 game draws none.
+    pub environment: String,
 }
 impl Default for Settings {
     // The client's defaults (DEFAULTS).
     fn default() -> Self {
-        Self { quality: "high".into(), ocean: "enhanced".into() }
+        Self { quality: "high".into(), ocean: "enhanced".into(), environment: "enhanced".into() }
     }
 }
 
@@ -265,6 +268,8 @@ pub struct WaterHost {
     mirror_far: Option<Target>,
     surface: Option<Surface>,
     canvas: [i32; 2],
+    /// The window's own size: the scene copy never exceeds it.
+    window: [i32; 2],
     wide: bool,
     reflected: bool,
     // The effect-list rows this host appended last frame: where they began
@@ -286,6 +291,9 @@ pub struct WaterHost {
     rings_at: usize,
     shore_at: usize,
     shore_quality: f64,
+    // A 2005 battle's water (set by the scene), and whether the waterline foam is drawn.
+    pub(crate) swbf2: bool,
+    shore_foam: bool,
     shore_held: [usize; 2],
     gathered: bfe_sim::collision::spheres::Gathered,
     terrain: Vec<u32>,
@@ -375,6 +383,7 @@ impl WaterHost {
             mirror_far: None,
             surface: None,
             canvas: size,
+            window: size,
             wide: false,
             reflected: false,
             appended: None,
@@ -385,6 +394,8 @@ impl WaterHost {
             rings: None,
             rings_at: 0,
             shore_quality: 0.,
+            swbf2: false,
+            shore_foam: true,
             shore_held: [0; 2],
             gathered: Default::default(),
             terrain: Vec::new(),
@@ -492,6 +503,7 @@ impl WaterHost {
             "high" => 1.,
             _ => 0.,
         };
+        self.shore_foam = !self.swbf2 || settings.environment == "enhanced";
         let sea = settings.ocean == "enhanced";
         if let Some(ocean) = &mut self.ocean {
             ocean.set_enhanced(bridge, resources, sea)?;
@@ -523,8 +535,16 @@ impl WaterHost {
         self.appended.filter(|(_, end)| *end == count).map_or(count, |(start, _)| start)
     }
 
+    /// The scene copy's size: never above the window's own size. Its
+    /// readers sample it through the surface's own distortion (refraction,
+    /// shore depth) by screen position, so at a supersampled scene the
+    /// window's size already holds a sample a window pixel; the copy's
+    /// blit and fill stop growing with the render scale.
+    fn copy_size(&self, size: [i32; 2]) -> [i32; 2] {
+        [size[0].min(self.window[0]).max(1), size[1].min(self.window[1]).max(1)]
+    }
     fn surface_target(&self, resources: &mut Resources, bridge: &mut Bridge) -> Result<Surface, String> {
-        let (colour, depth) = target(resources, bridge, self.canvas, true, self.wide)?;
+        let (colour, depth) = target(resources, bridge, self.copy_size(self.canvas), true, self.wide)?;
         let (depth_source, depth_sample, depth_texture) = depth.ok_or("scene copy without depth")?;
         Ok(Surface { colour, depth_source, depth_sample, depth_texture })
     }
@@ -537,9 +557,16 @@ impl WaterHost {
         self.ocean.as_ref()
     }
 
+    /// The window's own size changed: the scene copy's cap follows it at
+    /// the next scene resize.
+    pub fn set_window(&mut self, window: [i32; 2]) {
+        self.window = window;
+    }
+
     /// The window changed size: the scene copy follows it.
     pub fn resize(&mut self, bridge: &mut Bridge, resources: &mut Resources, size: [i32; 2]) -> Result<(), String> {
         self.canvas = size;
+        let size = self.copy_size(size);
         if let Some(surface) = &mut self.surface {
             resources.source_desc(surface.colour.source, &scene_copy_image(size, self.wide))?;
             resources.source_desc(surface.depth_source, &image(size, 1027, 1020))?;
@@ -619,7 +646,7 @@ impl WaterHost {
         f[frame::LEVEL] = self.state.level();
         // OceanSurface.update's clock runs while its material is drawn.
         f[frame::OCEAN] = f64::from(sea);
-        f[frame::SHORE_QUALITY] = self.shore_quality;
+        f[frame::SHORE_QUALITY] = if self.shore_foam { self.shore_quality } else { 0. };
         let Self { phase, state, gathered, terrain, .. } = self;
         match collision {
             Some((collision, world)) => phase.update::<V8, _>(&mut Shore { collision, world: world as usize, state, gathered, terrain }),
@@ -949,7 +976,7 @@ impl WaterHost {
                 effects.input[fx::IN_DRAWS] = (draws + 1) as f64;
             }
         }
-        if let Some(batches) = self.shore.filter(|_| self.shore_quality > 0. && seen[0]) {
+        if let Some(batches) = self.shore.filter(|_| self.shore_quality > 0. && self.shore_foam && seen[0]) {
             let result = &self.phase.result;
             let count = (result[out::SHORE_COUNT] as usize).min(SHORE_PATCHES);
             let dirty = result[out::SHORE_DIRTY] != 0.;

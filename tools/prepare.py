@@ -23,7 +23,9 @@ Steps (keys in brackets), each after the ones it needs:
 9. [audio:<sub>]    after catalog-update: the Enhanced sound per battle (tools/enhance_audio.py;
                     needs numpy, scipy, soundfile and soxr, and ffmpeg)
 10. [textures]      after everything that writes textures: KTX2 copies (tools/ktx2.py;
-                    needs KTX-Software's `ktx`)
+                    needs KTX-Software's `ktx`). The steps before leave them to it
+                    (BFE_TEXTURES_LATER), so the game plays from the PNGs until it is done;
+                    each texture is encoded once a run (BFE_KTX2_CACHE)
 
 The movies are not converted: the catalog step lists where each one is in the
 game's own archives, and the client plays the Bink files from there.
@@ -57,6 +59,26 @@ offers them no more). .prepare.json lists them (addOnFailures) and the run
 is complete when the game's own content is. A failed add-on sound step
 (audio) or effects (environment) leaves only that part out. Every run tries
 them again.
+
+BFE_DEFER_EXTRAS=1 in the environment leaves every optional step ("extra":
+the Enhanced sound, the KTX2 textures) for a later run and finishes the record
+as complete without them: the desktop app's PLAY NOW, once the core is done.
+The Enhanced sound is recorded as missing (extras), so a later run adds it.
+BFE_LOW_PRIORITY=1 runs the tools at a lower priority (below normal on
+Windows, niceness 10 elsewhere); the steps they start inherit it.
+BFE_KEEP_COMPLETE=1 (the menu's background run of the optional work) keeps a
+complete record complete while the run goes on, so a run stopped for a battle
+does not leave the game looking unfinished; the end of the run records as usual.
+A run of it that cannot start (the 2005 mission recorder missing) leaves the
+record as it was, and an optional step that fails is tried again by a later run.
+--additions runs none of the steps: it adds to content already prepared the
+files that were added since and that one quick tool makes (the 2004 end of
+battle's picture and either game's list of its maps' suns, which the common
+step writes in a new preparation), and leaves the preparation's record as it is.
+
+The first line a run prints describes the computer (system, cores, memory,
+free disk and the drive's kind where cheaply known) for a prepare.log a player
+sends.
 
 --check looks at the installation and stops there, writing nothing: one
 "check" event (tools/prepare_check.py), with how much a run would prepare
@@ -95,8 +117,10 @@ import zero_addon
 import zero_family
 import zero_language
 import zero_memory
+from zero_outputs2 import same_or_moved
 from zero_addon import add_ons, missions
-from zero_paths import GAME, PUBLIC, install_dir, resolve, write_text_lf
+from zero_paths import GAME, PUBLIC, install_dir, install_root, resolve, shown_from_install, write_text_lf
+from zero_retry import replace, rmtree
 
 TOOLS = Path(__file__).resolve().parent
 # Re-exports the armies when it moves (stored as the state's muzzleVersion):
@@ -107,7 +131,7 @@ TOOLS = Path(__file__).resolve().parent
 # spelled on disk on every platform (tools/zero_addon.py child). The 2005
 # armies' craft rigs (sides/<side>/craftrigs.*, presentation only) need no new
 # number: a set prepared without them plays as before, its craft unposed.
-CONTENT_VERSION = json.loads((TOOLS / "content-version.json").read_text())
+CONTENT_VERSION = json.loads((TOOLS / "content-version.json").read_text(encoding="utf-8"))
 SIDE_EXPORT_VERSION = CONTENT_VERSION["sides"]
 MAP_IMPORT_VERSION = CONTENT_VERSION["maps"]  # 1: FOLG grid/scatter and painted mesh collision rules. 2: collision filed under the model a class draws. 3: every battle of a map (both eras), vehicle effects and sounds, posts' map icons. 4: haze, dust, snow, sky models and attached effects on every map. 5: turrets' damage effects and pieces, walkers' dying explosions. 6: geometry attached to placed props' hardpoints (Jabba, the rancor, sarlacc tentacles). 7: animated props and doors live, with their clips (props_anims.bin). 8: their bone-hung collision shapes (the closed trapdoor is solid). 9: soft-skinned props keep their bones' weights (the sarlacc tentacle, Jabba, the rancor), every Animation, AnimationTrigger and AttachTrigger of an animated prop, and the death regions a battle's script names (the sarlacc pit's Sarlac01). Hover suspension springs and walker foot bottoms/rules. 10: destructible command posts live (the shield generator, the Techno Union ships, the forward command center, the bunker control panel), their death clips and kill regions, the objective map icon and Info voice-over. 11: walker aimer and barrel records as the original game groups them, leg pairs (walkers stand on their legs), FireOutsideLimits per aimer. 12: traps live (Endor's Ewok log traps: their swing and build clips, build pad and DeathEffect), no longer baked; the power-ups the world places (props.json items; Yavin 4: Arena's health power-up). 13: the same bits on every platform: spawn paths' and posts' yaws, the sun's direction, foliage and collision shapes turned by tools/portable_math.py, not the platform's sin, cos and atan2 (Windows' differ from glibc's in the last bit), and an add-on map's recorded paths spelled as on disk. 14: flyers' takeoff clips (landing gear, gear doors, the X-wing's S-foils), drawn by flight state and left out of the content fingerprint. 15: the sky's flyers (SkyObject: sky/ beside map.json, for the battles that load their models; presentation only, outside the content fingerprint, so map.json and every fingerprinted file come out as at 14). 16: the Enhanced sky's flyers: every class of a battle's era (sky/flyers.json `enhanced`, with each class's era) and their models from the side archives, Bespin: Platforms' among them; presentation only, so the fingerprinted files come out as at 15.
 # What every side shares (the common step) moves with this: 2: the Hoth dish
@@ -146,11 +170,16 @@ class State:
     def __init__(self, path, installed=None, skipped=None):
         self.path = path
         try:
-            self.data = json.loads(path.read_text())
+            self.data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.data = {}
-        if self.data.get("version") != STATE_VERSION or self.data.get("game") != str(GAME):
+        loaded_done = list(self.data.get("done", [])) if isinstance(self.data.get("done"), list) else None
+        # The same copy by another spelling (letter case, a short 8.3 name, a link or junction on the way), or
+        # one that moved here (its old folder gone: another drive letter, a renamed user, another computer),
+        # keeps its progress, recorded under the spelling of this run, which the client compares next.
+        if self.data.get("version") != STATE_VERSION or not same_or_moved(self.data.get("game"), GAME):
             self.data = {"version": STATE_VERSION, "game": str(GAME), "done": []}
+        self.data["game"] = str(GAME)
         if self.data.get("mapImportVersion") != MAP_IMPORT_VERSION:
             # Reuse armies, audio and HUD; only map products and their
             # derived catalog/environment/texture stages need rebuilding.
@@ -179,9 +208,18 @@ class State:
             self.data["done"] = [key for key in self.data["done"] if key not in ADD_ON_STEPS]
             self.data["addOns"] = installed
             self.data["skippedAddOns"] = skipped
-        # A run in progress is not complete, whatever the last one recorded.
-        for key in ("complete", "finished", "failed", "failures", "skipped", "addOnFailures"):
-            self.data.pop(key, None)
+        # A run in progress is not complete, whatever the last one recorded; except the menu's
+        # background run of the optional work (BFE_KEEP_COMPLETE=1) on a record that was complete
+        # and needs no step of its core again: the game plays from it meanwhile, and a run stopped
+        # for a battle must not leave it looking unfinished.
+        keep = (os.environ.get("BFE_KEEP_COMPLETE") == "1" and self.data.get("complete") is True
+                and self.data.get("done") == loaded_done)
+        # The menu's background run keeps the record complete: an optional step it cannot do leaves
+        # the sound Classic (recorded as missing), never the game unprepared.
+        self.kept = keep
+        if not keep:
+            for key in ("complete", "finished", "failed", "failures", "skipped", "addOnFailures"):
+                self.data.pop(key, None)
 
     def done(self, key):
         return key in self.data["done"]
@@ -202,7 +240,7 @@ class State:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.path.with_suffix(".tmp")
         write_text_lf(temp, json.dumps(self.data, indent=1))
-        temp.replace(self.path)
+        replace(temp, self.path)
 
 
 def has_modules(*names):
@@ -246,6 +284,13 @@ def progress_of(line):
         return None
     return None if part is None or part != part else min(max(part, 0.), 1.)
 
+def step_priority():
+    """The creation flags of a tool a step starts: below normal on Windows under BFE_LOW_PRIORITY. Windows
+    passes that class on to children by itself, but not every system that runs Windows programs does."""
+    if sys.platform == "win32" and os.environ.get("BFE_LOW_PRIORITY") == "1":
+        return 0x4000  # BELOW_NORMAL_PRIORITY_CLASS
+    return 0
+
 
 def run_tool(script, *args, prefix="", env=None):
     """Runs a tool with this interpreter; a Ran, true when it succeeds. Its
@@ -263,7 +308,7 @@ def run_tool(script, *args, prefix="", env=None):
             env["BFE_TEXTURE_JOBS"] = str(TEXTURE_SHARE[0])
     child = subprocess.Popen(command, cwd=TOOLS.parent, env=env, stdin=subprocess.DEVNULL if client_lock_requested() else None,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, encoding="utf-8", errors="replace", bufsize=1)
+                             text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=step_priority())
     tail = deque(maxlen=12)
     for line in child.stdout:
         part = progress_of(line) if item else None
@@ -282,9 +327,52 @@ def why(result):
     that isn't part of a traceback's frames, paths from GameData on."""
     for line in reversed(getattr(result, "tail", None) or []):
         if not line.startswith(("Traceback", 'File "', "^", "~")):
-            root = GAME.parents[2] if len(GAME.parents) > 2 else GAME.parent
-            return line.replace(str(root) + os.sep, "")[:300]
+            return shown_from_install(line, GAME)[:300]
     return "It stopped with an error. The preparation log has the details."
+
+
+# What a system says when it, not the game's files and not these tools, stopped a step: no room, no
+# permission, a file another program holds, no memory.
+COMPUTER_FAULTS = ("no space left", "errno 28", "winerror 112", "disk full", "disk quota", "errno 122",
+                   "permission denied", "errno 13", "access is denied", "winerror 5]", "being used by another process",
+                   "winerror 32", "read-only file system", "errno 30", "write protected", "winerror 19]",
+                   "memoryerror", "cannot allocate memory", "winerror 8]", "winerror 1455")
+
+
+def cause(result):
+    """Whose fault a failed step most likely is, for the advice the player is given with it: "computer" when
+    the system refused (no room on the drive, a file another program holds, no permission, no memory), "copy"
+    when the step's last words name a file of the game (missing, cut or unreadable), else "program": a fault of
+    the preparation itself. Only a fault of the copy is cured by repairing the copy, so only then is the
+    player sent to verify the game's files."""
+    text = "\n".join(str(line) for line in (getattr(result, "tail", None) or []))
+    low = text.lower()
+    if any(mark in low for mark in COMPUTER_FAULTS):
+        return "computer"
+    try:
+        if str(install_dir(GAME)) in text:
+            return "copy"
+    except (IndexError, OSError, ValueError):
+        pass
+    if str(GAME) in text:
+        return "copy"
+    return "program"
+
+
+def plainly(error, during):
+    """A failed run's message for the player: what it was doing, the file it was at (the game's from GameData on)
+    and why, and what to do. Never empty and never a bare exception name alone."""
+    path = getattr(error, "filename", None)
+    reason = (getattr(error, "strerror", None) or str(error).strip() or type(error).__name__).rstrip(".")
+    ours = path is not None and str(path).startswith(str(PUBLIC))
+    shown = shown_from_install(str(path), GAME) if path is not None else None
+    if shown and shown in reason:
+        shown = None
+    advice = ("Check that the drive has free space and that Battlefront Eternal can write to that folder, then choose "
+              "TRY AGAIN." if ours else
+              "Check that the game folder is complete (repair it in Steam or GOG, or install it again from its disc), "
+              "then choose TRY AGAIN.")
+    return f"Preparation stopped while {during}: {f'{shown}: ' if shown else ''}{reason}. {advice} The preparation log has the details."
 
 
 def mission_sides(*, game=None):
@@ -311,7 +399,7 @@ def mission_sides(*, game=None):
 
 def catalog():
     try:
-        return json.loads((PUBLIC / "common" / "shell" / "shell.json").read_text())["maps"]
+        return json.loads((PUBLIC / "common" / "shell" / "shell.json").read_text(encoding="utf-8"))["maps"]
     except (OSError, ValueError, KeyError):
         return []
 
@@ -424,11 +512,11 @@ def unusable(key):
     kind, _, name = key.partition(":")
     try:
         if kind == "map":
-            world = json.loads((PUBLIC / "maps" / name / "map.json").read_text())
+            world = json.loads((PUBLIC / "maps" / name / "map.json").read_text(encoding="utf-8"))
             if not world.get("meshes") or not world.get("commandPosts"):
                 return "It came out empty: no world or command posts the game can use."
         elif kind == "side":
-            if not json.loads((PUBLIC / "sides" / name / "units.json").read_text()).get("units"):
+            if not json.loads((PUBLIC / "sides" / name / "units.json").read_text(encoding="utf-8")).get("units"):
                 return f"Its army {name} came out with no units the game can use."
     except (OSError, ValueError, AttributeError):
         return "Its prepared files are missing or unreadable."
@@ -447,7 +535,7 @@ def remove_map(map_id):
     folder = PUBLIC / "maps" / map_id
     if not re.fullmatch(r"[a-z0-9_]+", map_id) or not folder.is_dir():
         return False
-    shutil.rmtree(folder, ignore_errors=True)
+    rmtree(folder, ignore_errors=True)
     return True
 
 
@@ -456,13 +544,22 @@ def remove_map(map_id):
 EXTRACTION_MB = {"swbf1": 500, "swbf2": 350}
 
 
-def extraction_workers(jobs, free=None, total=None):
+def extraction_workers(jobs, free=None, total=None, running=0):
     """Extractions side by side: as many as the cores allow, at most six, that the tools' memory
-    (tool_budget: what is free, at most the ceiling) holds at EXTRACTION_MB each; at least two,
-    jobs permitting. The 2005 game's extractions ran two at a time on every computer before (when
-    each held its archives, up to 2.3 GB)."""
+    holds at EXTRACTION_MB each; at least two, jobs permitting. The tools' memory: what is free now
+    and what the `running` extractions were planned at (no longer free, but theirs), less the
+    smallest reserve (zero_memory.RESERVE_MIN), at most the ceiling. An extraction is short and its
+    archives are mapped from the files (only its private memory counts): the eighth of the computer
+    the sound stage keeps free held a 12-core computer with 2.6 GB free to two maps at a time, while
+    the effects packs beside them ran twelve at once (2005, 529 s of which 360 s two at a time).
+    The 2005 game's extractions ran two at a time on every computer before (when each held its
+    archives, up to 2.3 GB)."""
     per = EXTRACTION_MB["swbf2" if zero_family.is_swbf2() else "swbf1"] * zero_memory.MB
-    return max(min(2, jobs), min(jobs, tool_budget(jobs, free, total) // per, 6))
+    if free is None:
+        free = zero_memory.available()
+    room = zero_memory.UNKNOWN if free is None else free + running * per - zero_memory.RESERVE_MIN
+    budget = min(max(512 * zero_memory.MB, room), ceiling(jobs))
+    return max(min(2, jobs), min(jobs, budget // per, 6))
 
 
 def step(key, phase, label, weight, available, action, after=(), cores=1, maps=(), group=None):
@@ -523,8 +620,21 @@ def sound_plan(jobs, free=None, total=None, width=None, held=None):
     width = zero_memory.width() if width is None else width
     if held is None:
         held = zero_memory.own_private() + SOUND_SERVICE_MB * zero_memory.MB
-    room = max(256 * zero_memory.MB, int((tool_budget(jobs, free, total) - held) * width))
-    return max(1, round(jobs * width)), room
+    # This process's own memory is already gone from what is free: off the ceiling it comes, but off
+    # the free memory only the service still to start does (counting it twice there planned a 12-core
+    # computer with 2.6 GB free at 256 MB, one item at a time).
+    service = min(held, SOUND_SERVICE_MB * zero_memory.MB)
+    room = min(zero_memory.budget(free, total) - service, ceiling(jobs) - held)
+    room = max(256 * zero_memory.MB, int(room * width))
+    workers = max(1, round(jobs * width))
+    if jobs <= SOUND_SPARE_BELOW:
+        # A core left for the desktop: on a two-core computer the whole stage at once froze it.
+        workers = max(1, min(workers, jobs - 1))
+    return workers, room
+
+
+# Computers with this many cores or fewer keep one free of the sound's workers.
+SOUND_SPARE_BELOW = 4
 
 
 def sound_most(jobs, width=None, held=None):
@@ -585,10 +695,16 @@ class SoundStage:
                    "--memory-mb", str(memory // zero_memory.MB)]
         if self.most > memory:
             command += ["--memory-most-mb", str(self.most // zero_memory.MB)]
+        if self.share > 1 or zero_memory.width() < 1:
+            # Narrowed after memory ran out: no items past the plan, whatever is free.
+            command += ["--least", "1"]
         say("$ " + " ".join(command[2:]))
+        # On Windows below normal priority, which its workers and their encoders inherit: the desktop
+        # and the game's own window stay responsive while the sound takes every core it was given.
+        priority = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0) if os.name == "nt" else 0
         return subprocess.Popen(command, cwd=TOOLS.parent, env=dict(os.environ, BFE_STEP_PROGRESS="1"),
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, encoding="utf-8", errors="replace", bufsize=1)
+                                text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=priority)
 
     def _service(self):
         """The running service, started when there is none (called with the lock held)."""
@@ -726,7 +842,7 @@ def clear_stream_sessions(root):
     if locks.is_dir():
         for path in locks.iterdir():
             if path.name.startswith("streams-") and path.is_dir():
-                shutil.rmtree(path, ignore_errors=True)
+                rmtree(path, ignore_errors=True)
 
 
 def stream_session(root):
@@ -804,9 +920,18 @@ def plan(jobs, maps=None, locals_of=None, sublevels=None, add_on_maps=None, *, s
                               else sound.run(sublevel, *stream_args),
                               after=after, cores=sound_step_cores(jobs), maps=(map_id,) if add_on else (),
                               group=("sound", sound.at_once)))
-    steps.append(step("textures", "extra", "Compressing textures", 8, ktx_ok(), lambda: run_tool("ktx2.py", "--jobs", audio_jobs(jobs)),
+    # Every pack's textures, the core steps having left them for it (textures_later): an encoder per core,
+    # beside the sound steps once the game is playable.
+    steps.append(step("textures", "extra", "Compressing textures", 8, ktx_ok(), lambda: run_tool("ktx2.py", "--jobs", jobs),
                       after=("map:", "side:", "common", "shell", "environment", "hud"), cores=audio_jobs(jobs)))
     return steps, bool(maps)
+
+
+def textures_later(args):
+    """Whether the core steps leave the KTX2 copies to the textures step: when it runs in this preparation
+    (an encoder is there and the run goes past the core). The copies are optional (the game loads the PNGs
+    without them) and were most of a map step's time: the game is playable that much sooner."""
+    return ktx_ok() and not args.core_only
 
 
 def environment(maps, add_on_maps=()):
@@ -865,7 +990,7 @@ def run_steps(steps, jobs, finish, workers=None):
         while pending or running:
             used = sum(needs(item)["cores"] for item, _ in running.values())
             extractions = sum(1 for item, _ in running.values() if batch_of(item[0]))
-            limit = extraction_workers(jobs) if workers is None else workers
+            limit = extraction_workers(jobs, running=extractions) if workers is None else workers
             # Twice the equal split: an extraction spends part of its time in Python, so encoders a little
             # over the cores keep them busy (one each left a third of them idle).
             TEXTURE_SHARE[0] = max(2, 2 * jobs // max(1, limit))
@@ -1040,19 +1165,19 @@ def missing_step_outputs(key, root=None):
     base = PUBLIC if root is None else Path(root)
     if key in ("catalog", "catalog-update", "shell"):
         try:
-            data = json.loads((base / "common" / "shell" / "shell.json").read_text())
+            data = json.loads((base / "common" / "shell" / "shell.json").read_text(encoding="utf-8"))
             return not isinstance(data, dict) or not data.get("maps")
         except (OSError, ValueError):
             return True
     if key == "common":
         try:
-            data = json.loads((base / "common" / "common.json").read_text())
+            data = json.loads((base / "common" / "common.json").read_text(encoding="utf-8"))
             return not isinstance(data, dict)
         except (OSError, ValueError):
             return True
     if key.startswith("side:"):
         try:
-            return not json.loads((base / "sides" / key[5:] / "units.json").read_text()).get("units")
+            return not json.loads((base / "sides" / key[5:] / "units.json").read_text(encoding="utf-8")).get("units")
         except (OSError, ValueError):
             return True
     if key.startswith("map:"):
@@ -1146,19 +1271,62 @@ def damaged_sound_maps(damaged, game):
     return [map_id for map_id, names in banks.items() if None in damaged or damaged.intersection(names)]
 
 
-def maintain_sound(args, *, locked=False):
+# The sound upkeep a preparation ends with: each scope's label and its weight in the plan (the Enhanced
+# sound's verification asks after every prepared sound file: about as long as a small map's step).
+SOUND_UPKEEP = {"manifests": ("Updating battle sound manifests", 1), "enhanced": ("Verifying Enhanced Sound", 3)}
+
+
+def sound_upkeep(args, *, coming=False):
+    """The sound upkeep steps `maintain_sound` can run, in its order: the 2004 game's battle sound manifests
+    where it has prepared sound, and the Enhanced sound's verification where there is Enhanced sound to
+    verify. `coming`: asked for a plan, before the steps that make the sound have run, so both count as
+    there. A plan lists them from its start, or the time left would not count them until they begin."""
+    audio = PUBLIC / "audio"
+    scopes = []
+    if not zero_family.is_swbf2() and (coming or (audio.is_dir() and ((audio / "index.json").is_file()
+                                                                   or (PUBLIC / ".prepare.json").is_file()))):
+        scopes.append("manifests")
+    enhanced = audio / "enhanced"
+    if not args.no_enhanced_sound and (coming or (enhanced.is_dir() and os.access(enhanced, os.W_OK))):
+        scopes.append("enhanced")
+    return scopes
+
+
+def planned_sound_upkeep(args, steps):
+    """The plan's rows for the sound upkeep a whole preparation ends with (none for a run of the core alone,
+    which leaves it to a later run): the Enhanced sound's verification where this run can make Enhanced
+    sound (a sound step it has the tools for) or the folder already has some."""
+    if args.core_only:
+        return []
+    making = any(item[0].startswith("audio:") and item[4] for item in steps)
+    scopes = [scope for scope in sound_upkeep(args, coming=True)
+              if scope != "enhanced" or making or scope in sound_upkeep(args)]
+    return [dict(key="sound:" + scope, phase="extra", label=SOUND_UPKEEP[scope][0], weight=SOUND_UPKEEP[scope][1],
+                 available=True) for scope in scopes]
+
+
+def maintain_sound(args, *, locked=False, planned=()):
     """Run optional preparation steps for changed sound files. A clean folder needs only stat calls and a read of
-    its sound manifests (about 8 MB), whose contents the record holds."""
+    its sound manifests (about 8 MB), whose contents the record holds. `planned`: the upkeep rows this run's
+    plan listed (`planned_sound_upkeep`); one with nothing to do is told done as kept, so no planned step
+    is left waiting."""
+    told = set()
+    try:
+        upkeep_sound(args, locked, told)
+    finally:
+        for row in planned:
+            if row["key"] not in told:
+                emit("step", key=row["key"], label=row["label"], phase="extra", weight=row["weight"], status="done",
+                     cached=True)
+
+
+def upkeep_sound(args, locked, told):
     import zero_sound_health as health
     from zero_paths import child
     from zero_sound_upgrade import prepared_game, refresh_prepared
 
     audio = PUBLIC / "audio"
-    scopes = []
-    if not zero_family.is_swbf2() and audio.is_dir() and ((audio / "index.json").is_file() or (PUBLIC / ".prepare.json").is_file()):
-        scopes.append(("manifests", "Updating battle sound manifests"))
-    if not args.no_enhanced_sound and (audio / "enhanced").is_dir() and os.access(audio / "enhanced", os.W_OK):
-        scopes.append(("enhanced", "Verifying Enhanced Sound"))
+    scopes = [(scope, SOUND_UPKEEP[scope][0]) for scope in sound_upkeep(args)]
     if not scopes or not os.access(PUBLIC, os.W_OK) or not os.access(audio, os.W_OK):
         return
     def inputs(scope, digests=True):
@@ -1211,7 +1379,8 @@ def maintain_sound(args, *, locked=False):
             health.clean_temporaries(audio / "enhanced")
         for scope, label in pending:
             key = "sound:" + scope
-            emit("step", key=key, label=label, phase="extra", weight=1, status="start")
+            weight = SOUND_UPKEEP[scope][1]
+            emit("step", key=key, label=label, phase="extra", weight=weight, status="start")
             retry_reason = None
             blocked = {}
             try:
@@ -1221,7 +1390,7 @@ def maintain_sound(args, *, locked=False):
                     ok = True
                     if damaged:
                         game = prepared_game()
-                        install = game.parents[len(zero_family.profile().data_subpath)]
+                        install = install_root(game)
                         env = dict(os.environ, BFE_GAME_DIR=str(install), BFE_SOUND_REPAIR="1")
                         unchanged = saved.get("blockedManifests", {})
                         if unchanged and saved.get(scope) != inputs(scope):
@@ -1266,7 +1435,8 @@ def maintain_sound(args, *, locked=False):
             if can_save:
                 saved[scope] = inputs(scope)
                 health.save(PUBLIC, saved)
-            emit("step", key=key, label=label, phase="extra", weight=1, status=saved[scope + "Status"])
+            emit("step", key=key, label=label, phase="extra", weight=weight, status=saved[scope + "Status"])
+            told.add(key)
     except OSError as error:
         say(f"Sound maintenance deferred: {error}")
     finally:
@@ -1274,7 +1444,88 @@ def maintain_sound(args, *, locked=False):
             lock.close()
 
 
+def deferring_extras():
+    """The desktop app asked for the core only, finished as complete (PLAY NOW): the optional steps
+    wait for a later run."""
+    return os.environ.get("BFE_DEFER_EXTRAS") == "1"
+
+
+def lower_priority():
+    """BFE_LOW_PRIORITY=1: this process and every tool it starts run below normal priority."""
+    if os.environ.get("BFE_LOW_PRIORITY") != "1":
+        return
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+            kernel = ctypes.windll.kernel32
+            # A process handle is pointer-wide: without these types ctypes passes the pseudo handle
+            # as a 32-bit int and the call fails without a word.
+            kernel.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel.SetPriorityClass.restype = ctypes.c_int
+            if not kernel.SetPriorityClass(kernel.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS):
+                say(f"lower priority: not set ({ctypes.GetLastError()})")
+        else:
+            os.nice(10)
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
+def drive_kind(path):
+    """The kind of drive `path` is on, where the system says cheaply: "SSD" or "HDD" on Linux (the
+    block device's rotational flag), the drive type on Windows ("fixed", "removable", "network"),
+    else None."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            root = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
+            kinds = {2: "removable", 3: "fixed", 4: "network", 5: "optical", 6: "RAM disk"}
+            return kinds.get(ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root)))
+        if sys.platform.startswith("linux"):
+            device = os.stat(path).st_dev
+            base = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}")
+            for folder in (base, base.resolve().parent):
+                flag = folder / "queue" / "rotational"
+                if flag.is_file():
+                    return "HDD" if flag.read_text(encoding="utf-8").strip() == "1" else "SSD"
+    except (OSError, AttributeError, ValueError):
+        pass
+    return None
+
+
+def describe_computer():
+    """One line on the computer for a stranger's prepare.log: system and its version, cores,
+    memory, free disk where the output goes and the drive's kind. Nothing personal."""
+    import platform
+    gb = 1024 ** 3
+    parts = [f"{platform.system()} {platform.release()} ({platform.version()}, {platform.machine()})",
+             f"Python {platform.python_version()}", f"{os.cpu_count() or '?'} cores"]
+    try:
+        total, free = zero_memory.memory()
+    except Exception:  # noqa: BLE001 - a description must never stop the run
+        total, free = None, None
+    if total:
+        parts.append(f"memory {total / gb:.1f} GB" + (f", {free / gb:.1f} GB free" if free else ""))
+    folder = PUBLIC
+    while not folder.exists() and folder.parent != folder:
+        folder = folder.parent
+    try:
+        parts.append(f"disk {shutil.disk_usage(folder).free / gb:.1f} GB free")
+    except OSError:
+        pass
+    kind = drive_kind(folder)
+    if kind:
+        parts.append(f"drive {kind}")
+    return "computer: " + ", ".join(parts)
+
+
 def main():
+    lower_priority()
+    try:
+        say(describe_computer())
+    except Exception as error:  # noqa: BLE001 - a description must never stop the run
+        say(f"computer: not described ({error})")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
     parser.add_argument("--core-only", action="store_true", help="stop once the game is playable")
@@ -1282,15 +1533,22 @@ def main():
     parser.add_argument("--no-compressed-textures", action="store_true", help="skip KTX2 texture compression when packaging without ktx")
     parser.add_argument("--check", action="store_true", help="check the installation without writing any files")
     parser.add_argument("--maintain-sound", action="store_true", help="update prepared sound if its files changed")
+    parser.add_argument("--additions", action="store_true",
+                        help="add to prepared content the files added since it was prepared that one quick tool makes")
     parser.add_argument("--mod", action="store_true",
                         help="prepare a mod's add-on maps (BFE_MOD_ADDONS) into its own folder (tools/zero_mod1.py, zero_mod2.py)")
     args = parser.parse_args()
+    if deferring_extras():
+        # The Enhanced sound waits with the rest of the optional work; the record says it is missing.
+        args.no_enhanced_sound = True
 
     if args.check:
         report = check_install(args.jobs)
         emit("check", **report)
         return 0 if report["ok"] else 1
     prof = zero_family.profile()
+    if args.additions:
+        return add_missing(prof)
     if args.mod:
         return prepare_mod_folder(args, prof)
     if prof.id == zero_family.SWBF2:
@@ -1318,7 +1576,9 @@ def main():
         emit("error", message=f"No {prof.title} installation at {install_dir(GAME)}")
         return 2
     # A cut archive would prepare what it holds and lose the rest without a word: stop first.
-    from prepare_check import cut_archives
+    from prepare_check import cut_archives, notes
+    for note in notes(GAME):
+        say(f"note: {note['message']}")
     cut = cut_archives(GAME)
     if cut:
         more = f" and {len(cut) - 1} more" if len(cut) > 1 else ""
@@ -1334,13 +1594,22 @@ def main():
     if lock is None:
         emit("busy", message=f"Another preparation is already running in {PUBLIC}")
         return 3
+    # Each texture is encoded once a run, whichever step meets it first (tools/ktx2.py shared_copies).
+    texture_copies = PUBLIC / ".locks" / "ktx2"
+    os.environ["BFE_KTX2_CACHE"] = os.fspath(texture_copies)
+    # Every tool a step starts is a new interpreter: the desktop app runs them without writing compiled
+    # code (its own folders may not be writable), so each compiled the tools again (0.2 s a tool, 1.7 s
+    # a sound worker). The run keeps it in its own folder instead, made by the first tool to need it.
+    compiled = PUBLIC / ".locks" / "pycache"
+    os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+    os.environ["PYTHONPYCACHEPREFIX"] = os.fspath(compiled)
     try:
         if prof.id == zero_family.SWBF2:
             from zero_mission2 import prepare_opening
             try:
                 return prepare_opening(args, initializing=origin == "empty")
             except (OSError, ValueError) as error:
-                emit("error", message=str(error))
+                emit("error", message=plainly(error, f"preparing {prof.title}"))
                 return 1
         from zero_sound_health import clean_original_temporaries, clean_temporaries
         clean_original_temporaries(PUBLIC / "audio")
@@ -1353,7 +1622,47 @@ def main():
                 result = prepare_all(args, stream_session=session)
         return result
     finally:
+        for folder in (texture_copies, compiled):
+            rmtree(folder, ignore_errors=True)
         lock.close()
+
+
+def add_missing(prof):
+    """--additions: what content prepared by an earlier version lacks and one tool adds by itself, in
+    seconds, with nothing else run and the preparation's record left as it is: the picture the 2004 game
+    ends a battle with (tools/zero_end_picture.py) and, for either game, the list of the suns its maps
+    draw in the sky (tools/zero_sun.py). Content that has them, or none yet, is left alone."""
+    from zero_end_picture import FILE
+    from zero_sun import FILE as SUNS
+    if not (PUBLIC / "common" / "common.json").is_file():
+        emit("finished", failed=[], failures=[], addOnFailures=[])
+        return 0
+    tools = []
+    if prof.id != zero_family.SWBF2 and not (PUBLIC / FILE).is_file():
+        if not zero_language.common_archive(GAME).is_file():
+            emit("error", message=f"No {prof.title} installation at {install_dir(GAME)}")
+            return 2
+        tools.append("zero_end_picture.py")
+    if not (PUBLIC / SUNS).is_file():
+        if not GAME.is_dir():
+            emit("error", message=f"No {prof.title} installation at {install_dir(GAME)}")
+            return 2
+        tools.append("zero_sun.py")
+    if tools:
+        lock = hold_lock(PUBLIC / ".prepare.lock")
+        if lock is None:
+            emit("busy", message=f"Another preparation is already running in {PUBLIC}")
+            return 3
+        try:
+            for tool in tools:
+                result = run_tool(tool)
+                if not result:
+                    emit("error", message=why(result))
+                    return 1
+        finally:
+            lock.close()
+    emit("finished", failed=[], failures=[], addOnFailures=[])
+    return 0
 
 
 def prepare_mod_folder(args, prof):
@@ -1375,7 +1684,7 @@ def prepare_mod_folder(args, prof):
         try:
             return prepare_mod(args)
         except (OSError, ValueError, RuntimeError) as error:
-            emit("error", message=str(error))
+            emit("error", message=plainly(error, "preparing the mod"))
             return 1
     finally:
         lock.close()
@@ -1401,6 +1710,11 @@ def prepare_all(args, *, stream_session=None):
         if "shell" in damaged:
             state.unmark("shell")
     leave_out_checked(report, state)
+    # The core steps leave the KTX2 copies to the textures step (textures_later), which must then run again
+    # whenever one of them does (a map prepared this time, an add-on's army).
+    later = textures_later(args)
+    os.environ["BFE_TEXTURES_LATER"] = "1" if later else "0"
+    writing = []
     failed = []
     failures = []
     skipped = []
@@ -1427,8 +1741,18 @@ def prepare_all(args, *, stream_session=None):
             if extracting or RUN.changed:
                 for key in ("catalog-update", "environment"):
                     state.unmark(key)
-        emit("plan", total=sum(item[3] for item in steps), steps=[
-            {"key": k, "phase": p, "label": l, "weight": w, "available": a} for k, p, l, w, a, *_ in steps])
+        # The plan itself says which steps an earlier run left done: a run that continues or updates
+        # a library would else show every step as still to do until the catalog step has run. The
+        # steps a later decision of this run can send round again are left unsaid.
+        def kept(key):
+            return (key not in ("catalog", "catalog-update", "environment", "textures")
+                    and state.done(key) and not needs_output_repair(key))
+
+        # The sound upkeep the run ends with is in the plan from its start: the time left counts it.
+        upkeep = planned_sound_upkeep(args, steps)
+        emit("plan", total=sum(item[3] for item in steps) + sum(row["weight"] for row in upkeep), steps=[
+            {"key": k, "phase": p, "label": l, "weight": w, "available": a,
+             **({"status": "done", "cached": True} if kept(k) else {})} for k, p, l, w, a, *_ in steps] + upkeep)
 
         def runnable(item):
             key, phase, label, weight, available, *_ = item
@@ -1436,6 +1760,8 @@ def prepare_all(args, *, stream_session=None):
                 return False
             if args.core_only and phase != "core":
                 return False
+            if key == "textures" and writing:
+                state.unmark(key)
             if state.done(key) and not needs_output_repair(key):
                 emit("step", key=key, label=label, phase=phase, weight=weight, status="done", cached=True)
                 return False
@@ -1453,11 +1779,18 @@ def prepare_all(args, *, stream_session=None):
             ):
                 emit("step", key=key, label=label, phase=phase, weight=weight, status="off")
                 return False
+            if deferring_extras() and phase != "core":
+                # PLAY NOW: the textures wait for a later run, like the Enhanced sound above.
+                emit("step", key=key, label=label, phase=phase, weight=weight, status="off")
+                return False
             if not available:
                 if attempt:
-                    skipped.append(key)
+                    if not (state.kept and phase != "core"):
+                        skipped.append(key)
                 emit("step", key=key, label=label, phase=phase, weight=weight, status="unavailable")
                 return False
+            if later and phase == "core" and key not in ("catalog", "catalog-update"):
+                writing.append(key)
             return True
 
         def finish(item, result, started):
@@ -1484,8 +1817,11 @@ def prepare_all(args, *, stream_session=None):
                     RUN.leave_out(map_id, key, reason, state)
             else:
                 status = "failed"
-                failed.append(key)
-                failures.append({"key": key, "label": label, "reason": why(result)})
+                if state.kept and phase != "core":
+                    say(f"optional step {key} failed, left for a later run: {why(result)}")
+                else:
+                    failed.append(key)
+                    failures.append({"key": key, "label": label, "reason": why(result), "cause": cause(result)})
             emit("step", key=key, label=label, phase=phase, weight=weight, status=status,
                  seconds=round(time.time() - started, 1))
 
@@ -1505,13 +1841,22 @@ def prepare_all(args, *, stream_session=None):
     # and add-on maps left out don't count against it. extras says whether
     # the folder has the Enhanced sound (left out by choice, and not there
     # from an earlier run) and how many steps adding it takes.
+    # A background run that kept the record complete counts the battles it could not enhance too.
+    sound_missing = len(off) + (sum(1 for item in steps if item[0].startswith("audio:") and item[0] not in off
+                                    and not state.done(item[0]) and not left_out(item)) if state.kept else 0)
     state.save(finished=time.time(), failed=failed, failures=failures, skipped=skipped, complete=not args.core_only,
-               extras={"enhancedSound": not off, "soundSteps": len(off)}, addOnFailures=RUN.failures)
+               extras={"enhancedSound": not sound_missing, "soundSteps": sound_missing}, addOnFailures=RUN.failures)
     if not args.core_only:
-        maintain_sound(args, locked=True)
+        maintain_sound(args, locked=True, planned=upkeep)
     emit("finished", failed=failed, failures=failures, addOnFailures=RUN.failures)
     return 1 if core_failed else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as error:  # noqa: BLE001 - the player gets a plain message; the log gets the whole trace
+        import traceback
+        traceback.print_exc()
+        emit("error", message=plainly(error, "preparing the game"))
+        sys.exit(1)

@@ -16,6 +16,10 @@ use crate::layout::unit_limits::{
     ACTORS as MAX_ACTORS, COMMANDS as MAX_COMMANDS, NODES as MAX_NODES, WEAPONS as MAX_WEAPONS,
 };
 
+/// A WEAPON command's column saying the action plays on the whole body (a clip borrowed
+/// from the standing posture); the turn column is unused by that kind.
+pub const WEAPON_WHOLE_BODY: usize = c::TURN;
+
 #[derive(Deserialize)]
 pub struct Attachment {
     pub parent: u32,
@@ -65,6 +69,9 @@ struct Actor {
     chest: Option<usize>,
     generation: f64,
     pose_clock: f64,
+    /// Seconds until this actor's next LOD pose is due: the LOD cadence is a
+    /// rate in time, so slow frames pose as often per second as fast ones.
+    pose_wait: f64,
     step_offset: f64,
     last_step: f64,
     network: bool,
@@ -87,6 +94,10 @@ struct Actor {
     inverses: Vec<Matrix4>,
     /// Whether the bones' local matrices must be composed at placement.
     compose: bool,
+    /// The root place and parent matrix this actor was last placed with:
+    /// a retained pose under the same place needs no new world matrices.
+    placed_key: [f64; 26],
+    placed: bool,
     /// Posed but not yet placed: its world matrices, skin and node records
     /// wait for `place_actors` or `refresh_actor`.
     stale: bool,
@@ -251,6 +262,7 @@ impl Units {
             chest,
             generation: -1.0,
             pose_clock: 0.0,
+            pose_wait: (self.actors.len() % 6) as f64 / 60.0,
             step_offset: 0.0,
             last_step: 0.0,
             network: false,
@@ -269,6 +281,8 @@ impl Units {
             skin_start: self.skin_count - inverses.len(),
             inverses,
             compose: true,
+            placed_key: [0.; 26],
+            placed: false,
             stale: false,
         });
         let actor=&self.actors[id];
@@ -496,6 +510,7 @@ impl Units {
                     cmd[c::ACTION] as u32,
                     index(cmd[c::CLIP]),
                     cmd[c::SHOOTING] != 0.0,
+                    cmd[WEAPON_WHOLE_BODY] != 0.0,
                 ),
                 k::END_WEAPON => a.animator.end_weapon_action(if cmd[c::ACTION] < 0.0 {
                     None
@@ -766,7 +781,15 @@ impl Units {
                 } else {
                     0.0
                 };
-            let posed = every == 1 || (self.input[f::FRAME] + input[i::ID]) % every as f64 == 0.0;
+            // The LOD cadence is a rate in time (every 1/30 or 1/10 of a
+            // second), not a frame count: at slow frame rates a distant
+            // soldier still poses as often per second, and at fast ones no
+            // oftener. Actors keep their own phase within the period.
+            a.pose_wait -= dt;
+            let posed = every == 1 || a.pose_wait <= 0.0;
+            if posed && every > 1 {
+                a.pose_wait = (a.pose_wait + every as f64 / 60.0).max(0.0);
+            }
             if posed {
                 // The animator turns the root from the host's rotation (a
                 // seat or a hold may have left a tilt on it). A frame that
@@ -1064,6 +1087,19 @@ fn publish_root(tree: &mut TransformTree, root: NodeId, start: usize, nodes: &mu
     row[n::POSITION..n::SCALE + 3]
         .copy_from_slice(&[p.x, p.y, p.z, q.x, q.y, q.z, q.w, s.x, s.y, s.z]);
 }
+/// Where an actor's root stands for placement: its own place and its
+/// parent's world matrix (zeroes unattached), the whole input a retained
+/// pose's world matrices follow from.
+fn place_key(a: &Actor) -> [f64; 26] {
+    let root = a.rig.tree.node(a.rig.root);
+    let (p, q, s) = (root.position, root.quaternion, root.scale);
+    let mut key = [0.; 26];
+    key[..10].copy_from_slice(&[p.x, p.y, p.z, q.x, q.y, q.z, q.w, s.x, s.y, s.z]);
+    if let Some(parent) = root.parent {
+        key[10..].copy_from_slice(&a.rig.tree.node(parent).matrix_world.elements);
+    }
+    key
+}
 // Graphics.updateVisible over one actor's tree: world matrices from the pose
 // and parent of its last phase, then its skin and node records.
 fn place(
@@ -1078,6 +1114,17 @@ fn place(
     // Without a new pose the local matrices already hold the bones' pose;
     // only their world chain follows the root.
     let retained = !a.compose;
+    // A retained pose under the same root place and parent recomputes the
+    // same world matrices, skin and node records: keep last frame's.
+    if retained && a.placed {
+        let key = place_key(a);
+        if key.iter().zip(a.placed_key).all(|(x, y)| x.to_bits() == y.to_bits()) {
+            a.stale = false;
+            out[o::STALE] = 0.0;
+            out[o::SKIN_CHANGED] = 0.0;
+            return count;
+        }
+    }
     if retained {
         for &bone in &a.rig.bones {
             a.rig.tree.node_mut(bone).matrix_auto_update = false;
@@ -1091,6 +1138,8 @@ fn place(
     }
     a.compose = false;
     a.stale = false;
+    a.placed_key = place_key(a);
+    a.placed = true;
     out[o::STALE] = 0.0;
     publish_skin(a, out, skin);
     publish_nodes(&mut a.rig.tree, a.node_start, id, nodes, changed, count)

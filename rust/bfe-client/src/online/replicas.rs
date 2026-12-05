@@ -21,7 +21,12 @@ use bfe_presentation::{
 use bfe_render::instances as draw;
 use three::Matrix4;
 use crate::app::page_battle::appearance::{self,Appearance};
+use crate::characters::near;
 const POOL: usize = lim::ACTORS;
+/// Where the frame block holds the camera's place.
+static CAMERA_AT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    bfe_render::shader::FRAME_OFFSETS[bfe_render::shader::FRAME_MEMBERS.iter().position(|(name, _)| *name == "cameraPosition").unwrap_or(0)]
+});
 // FLASH_SCALE: the flash model's size at a muzzle.
 pub(super) const FLASH_SCALE: f64 = 0.6;
 
@@ -148,6 +153,9 @@ pub struct Looks {
     /// rocketEffects: Enhanced 2005 rockets, missiles, torpedoes and bombs and their
     /// explosions only when it says "enhanced".
     pub rockets: bool,
+    /// reticleEffects: the 2004 reticles drawn sharp at any size, with state motion, unless
+    /// it says "classic".
+    pub reticle: bool,
 }
 pub struct Replicas {
     /// A Space battle's rounds, hits, explosions, thrust and damage
@@ -171,8 +179,10 @@ pub struct Replicas {
     pub presented: presented::Presented,
     pub arcs: Box<super::lightning::Arcs>,
     jets: Box<super::jetpacks::Jetpacks>,
+    near_blends: near::Blends,
     pub rain: Option<Box<super::weather::Rain>>,
     pub snow: Option<Box<super::weather::Snow>>,
+    pub atmosphere: Option<Box<super::atmosphere::Atmosphere>>,
     pub steam: Option<Box<super::steam::Steam>>,
     pub fountains: Option<Box<super::fountains::Fountains>>,
     pub trails: Box<super::trails::Trails>,
@@ -232,7 +242,7 @@ pub struct Replicas {
     family: bfe_family::GameFamily,
     preview_banks: Vec<usize>,
     preview_class: usize,
-    preview_rng: jsrt::rng::ClassicRandom,
+    preview_highlight: crate::characters::highlight::Highlight,
     preview_skin: glow::Texture,
     preview_held: Vec<Vec<Appearance>>,
     slots: Vec<Slot>,
@@ -253,11 +263,45 @@ pub struct Replicas {
     pub refused: u64,
     frame: u64,
 }
+/// The program this registry's unit bodies are drawn with. A 2004 battle's are the released
+/// dynamic actor program. A 2005 battle's (its walkers: the droideka) take the 2005 game's own
+/// light as its soldiers do, the extended program: ambient from the map's top and bottom colours
+/// and from each shade region's own, the sun scaled by the region, the second sun, the map's
+/// static lights. The 2004 program knows one ambient for the whole map, and a 2005 map may leave
+/// that at nothing where its regions carry the light (Coruscant: a droideka out of the sun was
+/// drawn black).
+pub(crate) fn unit_program_key(family: bfe_family::GameFamily, cascades: usize) -> Result<String, String> {
+    // Actor geometry and programs are immutable resources. Model variants
+    // share them across every prepared skeleton in the retained pool.
+    let material = Material {
+        extended: None,
+        kind: MaterialKind::Dynamic,
+        blend: Blend::Opaque,
+        cutout: false,
+        double_sided: false,
+        flags: 1,
+        far: false,
+        texture: None,
+        bump: None,
+        record: serde_json::Value::Null,
+    };
+    if family == bfe_family::GameFamily::Swbf2 {
+        crate::static_scene::actor_key_extended(&material, cascades, true, false, false)
+    } else {
+        crate::static_scene::actor_key(&material, cascades, true)
+    }
+}
+/// A registry body's light look ([sun, darken, lighten, brightness]) from the unit light at its
+/// feet. The extended program reads the shade regions itself, a pixel at a time, so a 2005 body
+/// keeps only the map's brightness: a region's sun scale must not be applied twice.
+fn unit_look(family: bfe_family::GameFamily, light: [f64; 4]) -> [f64; 4] {
+    if family == bfe_family::GameFamily::Swbf2 { [1., 0., 0., light[3]] } else { light }
+}
 /// The entity registry a battle's client expects the server to name, from its
 /// own copy of the content.
 pub(crate) fn registry_descriptor(registry: &bfe_content::registry::EntityRegistry, family: bfe_family::GameFamily) -> serde_json::Value {
     let table = |names: &[String]| names.iter().enumerate().map(|(i, n)| serde_json::json!([i + 1, n])).collect::<Vec<_>>();
-    serde_json::json!({"contentEpoch":1,"combatDefinitions":registry.combat.iter().map(|(p,_)|p).collect::<Vec<_>>(),"classes":table(&registry.classes),"weapons":table(&registry.weapons),"posts":table(&registry.posts),"inputCodes":crate::input_family::WireInputs::new(family).codes(),"bindingProfiles":[[0,{}]]})
+    serde_json::json!({"contentEpoch":1,"combatDefinitions":registry.base_combat().iter().map(|(p,_)|p).collect::<Vec<_>>(),"classes":table(&registry.classes),"weapons":table(registry.base_weapons()),"posts":table(&registry.posts),"inputCodes":crate::input_family::WireInputs::new(family).codes(),"bindingProfiles":[[0,{}]]})
 }
 impl Replicas {
     pub(crate) fn reserve_space_fleet(&mut self, slots: usize) {
@@ -305,21 +349,7 @@ impl Replicas {
         let mut units = Box::new(Units::new());
         let mut models = Vec::new();
         let mut names = Vec::new();
-        // Actor geometry and programs are immutable resources. Model variants
-        // share them across every prepared skeleton in the retained pool.
-        let material = Material {
-            extended: None,
-            kind: MaterialKind::Dynamic,
-            blend: Blend::Opaque,
-            cutout: false,
-            double_sided: false,
-            flags: 1,
-            far: false,
-            texture: None,
-            bump: None,
-            record: serde_json::Value::Null,
-        };
-        let key = crate::static_scene::actor_key(&material, shadow_cascades, true)?;
+        let key = unit_program_key(family, shadow_cascades)?;
         let program = bridge.add_owned_program(&key)?;
         let preview_skin = unsafe {
             use glow::HasContext;
@@ -399,9 +429,7 @@ impl Replicas {
             row[draw::REC_LOOK] = 1.;
             row[draw::REC_LOOK + 3] = 1.;
             let inverses: Vec<[f64;16]> = actor.bones.iter().map(|b| b.inverse.elements).collect();
-            let emote=content.content.body_clips.iter().find(|(name,_)|name==body_key)
-                .and_then(|(_,clips)|clips.list.iter().position(|c|c.name=="human_rifle_stand_idle_emote"));
-            let preview_animation=preview::Animation::new(&input,emote);
+            let preview_animation=preview::Animation::new(&input);
             let id = units.load(input);
             let mut preview = Box::new(Units::preview());
             let preview_content = preview.share(units.content(id));
@@ -521,9 +549,16 @@ impl Replicas {
         }
         // buildBody: a class's OverrideTexture re-skins its body.
         // A class the world can field but no body draws would fight unseen.
+        // In a 2005 battle the soldiers are the 2005 character player's (this registry keeps only
+        // the walkers) and the vehicles are drawn as vehicles: neither is this registry's to draw.
+        let drawn_elsewhere = |class: &bfe_content::defs::ClassDef| {
+            family == bfe_family::GameFamily::Swbf2
+                && (class.body.is_none()
+                    || class.record.get("base").and_then(bfe_content::Value::as_str) == Some("soldier"))
+        };
         for class in &defs.classes {
             if let Some(id) = class.registry_id {
-                if classes[id as usize].is_none() {
+                if classes[id as usize].is_none() && !drawn_elsewhere(class) {
                     eprintln!("native unit admission: class {}/{} has no body model; its units would not be drawn", defs.names.text(class.side), defs.names.text(class.name));
                 }
             }
@@ -650,8 +685,7 @@ impl Replicas {
             }
             let mut parts=Vec::new();
             if let Some(name)=weapon.geometry.map(|n|defs.names.text(n)) {
-                let prefix=format!("{name}/");
-                for mesh in content.models.iter().filter(|m|m.name.starts_with(&prefix)) {
+                for mesh in content.model_parts(name) {
                     let geometry=mesh.geometry.register(&mut bridge.r,"interface/model")?;
                     let map=mesh.material.texture.map_or(-1,|t|textures[t]as i32);
                     let mut style=appearance::style("model");style.depth_test=Some(true);style.depth_write=Some(true);style.cutoff=Some(-1.);
@@ -716,7 +750,8 @@ impl Replicas {
         units.rider_sources.bind(&hulls.owner.sources, &turrets.owner.sources);
         crate::loading_work::frame().await;
         bridge.r.core.state.reset();
-        let hud = Box::new(hud.admit(bridge, textures, solid, size)?);
+        let mut hud = Box::new(hud.admit(bridge, textures, solid, size)?);
+        hud.draw_reticles(bridge, renderer);
         crate::loading_work::frame().await;
         bridge.r.core.state.reset();
         // The jetpacks' floats sit after the particles', before the arcs'.
@@ -802,7 +837,11 @@ impl Replicas {
         let snow = super::weather::Snow::new(content, bridge, textures, renderer, resources.collision.clone(), resources.world, snow_at)?.map(Box::new);
         crate::loading_work::frame().await;
         bridge.r.core.state.reset();
-        let steam_at = snow.as_ref().map_or(snow_at, |s| s.end());
+        // The map's haze and placed clouds, their floats after the snow's.
+        let atmosphere_at = snow.as_ref().map_or(snow_at, |s| s.end());
+        let atmosphere = super::atmosphere::Atmosphere::new(content, bridge, textures, resources.collision.clone(), resources.world, atmosphere_at)?.map(Box::new);
+        bridge.r.core.state.reset();
+        let steam_at = atmosphere.as_ref().map_or(atmosphere_at, |a| a.end());
         let steam = super::steam::Steam::new(content, bridge, textures, renderer, steam_at)?.map(Box::new);
         crate::loading_work::frame().await;
         bridge.r.core.state.reset();
@@ -835,7 +874,13 @@ impl Replicas {
             family: content.content.battle.family,
             first_person,
             descriptor,
-            space_effects: if space_fleet.is_some() { super::combat::swbf2::space::SpaceEffects::new(content, &mut combat)? } else { None },
+            space_effects: if space_fleet.is_some()
+                || content.content.battle.swbf2.as_ref().is_some_and(|s| !s.map_admission.has_terrain)
+            {
+                super::combat::swbf2::space::SpaceEffects::new(content, &mut combat)?
+            } else {
+                None
+            },
             space_fleet,
             wire_bounds,
             turns,
@@ -850,9 +895,11 @@ impl Replicas {
             jets,
             rain,
             snow,
+            atmosphere,
             steam,
             fountains,
             trails,
+            near_blends: Default::default(),
             rollers: Vec::with_capacity(16),
             hidden_crew: Vec::with_capacity(64),
             own: (0, 0),
@@ -894,7 +941,7 @@ impl Replicas {
             preview_weapons,
             preview_banks,
             preview_class:usize::MAX,
-            preview_rng:jsrt::rng::ClassicRandom::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.,|t|t.as_nanos()as u32 as f64)),
+            preview_highlight:crate::characters::highlight::Highlight::new(crate::characters::highlight::Highlight::seed()),
             preview_skin,
             preview_held,
             slots,
@@ -994,6 +1041,7 @@ impl Replicas {
         if let Some(yaw) = self.hulls.seat_yaw.or(self.turrets.gunner_yaw) {
             bridge.hud_model.input[bfe_render::hud_model::layout::HudFrame::PLAYER_YAW] = yaw;
         }
+        self.hud.gunner_yaw = self.turrets.gunner_yaw;
         self.buildings.frame(receiver, dt, &mut self.combat.hull_fx);
         self.items.frame(receiver, tick);
         self.items.ride(receiver, &self.hulls, dt);
@@ -2033,6 +2081,7 @@ impl Replicas {
         self.combat.enhanced_sniper = looks.sniper;
         self.combat.enhanced_rockets = looks.rockets;
         self.jets.enhanced = looks.jetpack;
+        self.hud.set_reticle_enhanced(looks.reticle);
         if let Some(rain) = &mut self.rain {
             rain.enhanced = looks.rain;
         }
@@ -2058,6 +2107,12 @@ impl Replicas {
     }
     /// Whether the scene's colour image is half-float: the heat haze's, blur
     /// particles' and fountains' copies of the scene are made the same kind.
+    /// The window's own size, for the copies that stop at it.
+    pub fn set_window(&mut self, window: [i32; 2]) {
+        if let Some(material) = &mut self.combat.particles.refraction {
+            material.window = window;
+        }
+    }
     pub fn set_scene_wide(&mut self, wide: bool) {
         self.combat.particles.haze_scene_wide(wide);
         if let Some(fountains) = &mut self.fountains {
@@ -2091,8 +2146,31 @@ impl Replicas {
             }
         }
         let (slots, models, units, names) = (&self.slots, &self.models, &self.units, &self.held_names);
-        let mut lookup = |unit: (u32, u32)| slots.iter().position(|s| s.active && s.identity == Some(unit)).and_then(|i| body_of(slots, models, units, names, i));
+        // A 2005 droid shorting out is drawn by the characters: its bones as they posed it.
+        let bones = &self.presented.swbf2_bones;
+        let mut lookup = |unit: (u32, u32)| {
+            slots.iter().position(|s| s.active && s.identity == Some(unit)).and_then(|i| body_of(slots, models, units, names, i)).or_else(|| {
+                bones.iter().find(|b| b.unit == unit).map(|b| crate::online::destruction::Body {
+                    unit,
+                    class: b.class,
+                    walker: false,
+                    dead: true,
+                    visible: true,
+                    position: b.position,
+                    velocity: [0.; 3],
+                    names: &b.names,
+                    parents: &b.parents,
+                    nodes: &b.world,
+                    stride: 16,
+                    at: 0,
+                    weapon: None,
+                })
+            })
+        };
         self.combat.destruction.stations(self.buildings.station_frames());
+        for at in self.buildings.newly_wrecked() {
+            self.combat.building_wrecked(at);
+        }
         self.combat.destruction.frame(dt, eye, &mut lookup);
         let hidden = std::mem::take(&mut self.combat.destruction.hidden);
         for unit in &hidden {
@@ -2115,7 +2193,7 @@ impl Replicas {
     }
     pub fn present_weather(&mut self, dt: f64, eye: [f64; 3], camera: &[f64], screen: [i32; 2], gpu: &mut crate::resources::Resources, bridge: &mut Bridge) {
         if let Some(material) = &mut self.combat.particles.refraction {
-            material.frame(screen, gpu, bridge);
+            material.frame(screen, camera, gpu, bridge);
         }
         self.combat.particles.haze_frame(camera, screen, gpu, bridge);
         self.present_weather_shared(dt, eye, camera, screen, gpu, bridge);
@@ -2155,6 +2233,12 @@ impl Replicas {
         }
         if let Some(snow) = &mut self.snow {
             snow.frame(dt, eye, camera, gpu, bridge);
+        }
+        if let Some(atmosphere) = &mut self.atmosphere {
+            atmosphere.frame(dt, eye, camera, bridge);
+            if self.frame.is_multiple_of(600) && crate::app::bench::fx().is_some() {
+                eprintln!("fx-haze fog={} clouds={} frames={}", atmosphere.drawn[0], atmosphere.drawn[1], atmosphere.frames);
+            }
         }
         // With the bench's fx key, how often each was drawn, every 600 frames.
         if self.frame % 600 == 0 && crate::app::bench::fx().is_some() {
@@ -2473,6 +2557,13 @@ impl Replicas {
         // Drawing clips at the renderer's existing record and bone budgets.
         // Filling either leaves gameplay, transport and the next frame alive.
         let camera = bridge.r.core.camera();
+        // The 2004 game's soldier near rule (`near`), in third-person views.
+        // 2005 soldiers are the characters', which apply it themselves.
+        let near_rule = (self.family == bfe_family::GameFamily::Swbf1 && !self.cameras.eye_view).then(|| {
+            let eye: [f64; 3] = std::array::from_fn(|i| bridge.r.core.input[*CAMERA_AT + i]);
+            let (forward, near) = near::view(&bridge.r.core.input[..16], &camera.view);
+            (eye, forward, near)
+        });
         for slot in &self.slots {
             if !slot.active {
                 continue;
@@ -2492,7 +2583,22 @@ impl Replicas {
             // its current displayed feet, then place only an actual draw.
             let center = [output[o::POSITION], output[o::POSITION + 1] + 0.9, output[o::POSITION + 2]];
             if !camera.frustum.sphere(&center, 2.2) { continue; }
+            // A soldier's torso nearer than the near distance is not drawn,
+            // gear and all; a little past it he is faded.
+            let fade = match near_rule {
+                Some((eye, forward, near)) if !slot.walker && !mounted => {
+                    let posture = if output[o::DIVE] != 0. { 1 } else if output[o::AIR] != 0. { 0 } else { output[o::POSTURE] as usize };
+                    let feet = [output[o::POSITION], output[o::POSITION + 1], output[o::POSITION + 2]];
+                    near::fade(near::torso(feet, posture), eye, forward, near)
+                }
+                _ => 0.,
+            };
+            if fade >= 1. {
+                continue;
+            }
+            let place_timer = bridge.r.core.profile.clock();
             self.units.refresh_actor(slot.actor);
+            bridge.r.core.profile.cpu("actor place", place_timer);
             let output = &self.units.output[slot.actor * o::STRIDE..];
             let count = output[o::SKIN_COUNT] as usize;
             if records == draw::MAX_RECORDS {
@@ -2513,7 +2619,8 @@ impl Replicas {
             if let Some((maps, _)) = self.skins.get(slot.class).and_then(Option::as_ref) {
                 row[draw::REC_TEXTURES..draw::REC_TEXTURES + 4].copy_from_slice(maps);
             }
-            row[draw::REC_LOOK..draw::REC_LOOK + 4].copy_from_slice(&self.light.at([output[o::ROOT_WORLD + 12], output[o::ROOT_WORLD + 13], output[o::ROOT_WORLD + 14]]));
+            let look = unit_look(self.family, self.light.at([output[o::ROOT_WORLD + 12], output[o::ROOT_WORLD + 13], output[o::ROOT_WORLD + 14]]));
+            row[draw::REC_LOOK..draw::REC_LOOK + 4].copy_from_slice(&look);
             row[draw::REC_WORLD..draw::REC_WORLD + 16].copy_from_slice(&output[o::ROOT_WORLD..o::ROOT_WORLD + 16]);
             row[draw::REC_BIND_INVERSE..draw::REC_BIND_INVERSE + 16].copy_from_slice(&output[o::BIND_INVERSE..o::BIND_INVERSE + 16]);
             row[draw::REC_BONES] = count as f64;
@@ -2522,6 +2629,7 @@ impl Replicas {
             bridge.r.core.bones[bones * 16..(bones + count) * 16].copy_from_slice(&self.units.skin[start..start + count * 16]);
             let at = draw::IN_RECORDS + records * draw::REC_STRIDE;
             bridge.r.core.input[at..at + draw::REC_STRIDE].copy_from_slice(&row);
+            let body = records;
             records += 1;
             bones += count;
             // PlayerCombat.updateHeld hides personal weapons while dead or
@@ -2537,6 +2645,9 @@ impl Replicas {
                 let first=records;
                 (records, bones) = model.append(bridge, &matrix, records, bones);
                 for part in first..records{let row=&mut bridge.r.core.input[draw::IN_RECORDS+part*draw::REC_STRIDE..][..draw::REC_STRIDE];row[draw::REC_MOTION_ID]=8589934592.+id as f64;row[draw::REC_MOTION_GENERATION]=generation as f64;row[draw::REC_MOTION_PART]=(part-first+1)as f64;row[draw::REC_FLAGS]=(row[draw::REC_FLAGS]as u32|shadow_flags)as f64;}
+            }
+            if fade > 0. {
+                self.near_blends.apply(bridge, body, records, fade);
             }
         }
         let first = records;
@@ -2905,5 +3016,33 @@ mod walker_aim_tests {
         assert!(!human(&characters, &roster, 8, 2));
         assert!(!human(&characters, &roster, 9, 2));
         assert!(!human(&characters, &roster, 10, 2));
+    }
+
+    // A 2005 map's light is also in its shade regions, and its one ambient colour may be
+    // nothing (Coruscant): a 2005 battle's droideka, drawn by the 2004 game's program, was
+    // black wherever the sun did not reach it. A registry body is drawn with its own game's
+    // light, at every shadow setting.
+    #[test]
+    fn a_battle_draws_its_unit_bodies_with_its_own_games_light() {
+        use bfe_family::GameFamily::{Swbf1, Swbf2};
+        let selectors: Vec<bfe_render::actor_resources::Selector> =
+            serde_json::from_str(include_str!("../../../bfe-render/src/actor-selectors.json")).unwrap();
+        let extended = |key: &str| {
+            let selector = selectors.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no actor program"));
+            selector.defines.iter().any(|(name, _)| name == "EXTENDED_LIGHT")
+        };
+        // The shadow settings' cascades: off, low, medium, high and ultra.
+        for cascades in [0, 2, 3, 4] {
+            let released = unit_program_key(Swbf1, cascades).unwrap();
+            assert!(!released.contains("-ext-"), "the 2004 game keeps its released program: {released}");
+            let own = unit_program_key(Swbf2, cascades).unwrap();
+            assert!(own.starts_with("actors/skinned-ext-") && extended(&own), "{cascades} cascades: {own}");
+            assert_ne!(released, own);
+        }
+        // The extended program reads the shade regions a pixel at a time: the body's own look
+        // carries the map's brightness only, or a region's sun scale would be applied twice.
+        let shaded = [0.4, 0.5, 0.25, 0.7];
+        assert_eq!(unit_look(Swbf1, shaded), shaded);
+        assert_eq!(unit_look(Swbf2, shaded), [1., 0., 0., 0.7]);
     }
 }

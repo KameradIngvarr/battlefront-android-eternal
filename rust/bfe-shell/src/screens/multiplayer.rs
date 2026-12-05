@@ -57,6 +57,22 @@ impl MultiplayerKind {
     }
 }
 
+/// The longest server name the online directory lists, counted as it counts: in UTF-16 units
+/// (a character outside the Basic Multilingual Plane, such as most emoji, counts twice). A
+/// longer name is refused there and the server is not listed at all.
+pub const SERVER_NAME_MAX_UNITS: usize = 80;
+
+/// `name` cut to the longest prefix of whole characters the directory accepts.
+pub fn clip_server_name(name: &str) -> String {
+    let mut units = 0;
+    name.chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= SERVER_NAME_MAX_UNITS
+        })
+        .collect()
+}
+
 /// The HOST A BATTLE form's choices,
 /// mapped to `bfe_desktop::host::HostOptions` when the hosted server starts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,8 +541,17 @@ impl ShellApp {
                 ("never", "Direct only, no relay"),
             ],
             9 => {
+                // The games this host has battles of: a player who owns one game is not offered
+                // the other's (empty) map list. With neither, both stay listed.
+                let (swbf1, swbf2) = self.host_offers();
+                let has = |family: &GameFamily| match family {
+                    GameFamily::Swbf1 => !swbf1.is_empty(),
+                    GameFamily::Swbf2 => !swbf2.is_empty(),
+                };
+                let neither = swbf1.is_empty() && swbf2.is_empty();
                 return [GameFamily::Swbf1, GameFamily::Swbf2]
                     .iter()
+                    .filter(|family| neither || has(family))
                     .map(|family| (family.as_str().to_string(), host::game_name(*family).to_string()))
                     .collect();
             }
@@ -1057,7 +1082,7 @@ impl ShellApp {
                     // `CREDITS` opens a notice popup describing Battlefront Eternal.
                     "credits" => {
                         self.sound_queue.push("shell_menu_enter");
-                        let mut message = "BATTLEFRONT ETERNAL\nA fan-made mod for the Steam versions of\nStar Wars: Battlefront (2004) and Battlefront II (2005).\nBattlefront II support is planned.".to_string();
+                        let mut message = "BATTLEFRONT ETERNAL\nA fan-made engine that plays\nStar Wars: Battlefront (2004) and Battlefront II (2005)\nfrom your own copies of the games.".to_string();
                         // The installed mods' authors are credited here too.
                         if !self.mod_credits.is_empty() {
                             message.push_str("\n\nMODS\n");
@@ -1187,6 +1212,16 @@ impl ShellApp {
         }
     }
 
+    /// Joins a server named by its address. Such an entry has no advertised playlist (its battle
+    /// is a placeholder until the server names its own during admission), so nothing about the
+    /// games it needs is read from it: the list's JOIN would take the placeholder for a server of
+    /// the 2004 game and send a player who has only the 2005 game to add the other.
+    pub fn join_direct_server(&mut self, server: ServerEntry, watch: bool) {
+        if self.require_profile_for(PendingMpAction::Join(Box::new(server.clone()), MultiplayerKind::Lan, watch)) {
+            self.launch_join(&server, MultiplayerKind::Lan, watch);
+        }
+    }
+
     /// Submit the address and choose a role before opening the authenticated connection.
     pub fn submit_direct(&mut self, watch: bool) {
         let address = self
@@ -1203,13 +1238,7 @@ impl ShellApp {
             Ok(server) => {
                 self.stack.pop();
                 self.rebuild_cached_rows();
-                if !self.require_profile_for(PendingMpAction::Join(
-                    Box::new(server.clone()),
-                    MultiplayerKind::Lan, watch,
-                )) {
-                    return;
-                }
-                self.launch_join(&server, MultiplayerKind::Lan, watch);
+                self.join_direct_server(server, watch);
             }
             Err(msg) => {
                 self.sound_queue.push("shell_menu_error");
@@ -1264,8 +1293,16 @@ impl ShellApp {
     /// playlist's first) and sets `pending_action = Some(ShellAction::LaunchMultiplayer(launch))`.
     pub fn execute_host(&mut self) {
         if self.host_config.playlist.is_empty() {
+            // An emptied playlist hosts the ready-made list of the games this host has, as the
+            // screen opens with: the 2004 list for a host with the 2005 game alone was empty,
+            // and the server then started on a 2004 battle he does not have.
             let (swbf1, swbf2) = self.host_offers();
-            self.host_config.playlist = host::ReadyMade::AllSwbf1.build(&swbf1, &swbf2);
+            let ready = match (swbf1.is_empty(), swbf2.is_empty()) {
+                (false, false) => host::ReadyMade::Mixed,
+                (true, false) => host::ReadyMade::AllSwbf2,
+                _ => host::ReadyMade::AllSwbf1,
+            };
+            self.host_config.playlist = ready.build(&swbf1, &swbf2);
         }
         if let Some(first) = self.host_config.playlist.first().cloned() {
             let era = first.era.clone().unwrap_or_else(|| "cw".to_string());
@@ -1452,6 +1489,10 @@ impl ShellApp {
                 self.move_horizontal(1);
                 true
             }
+            "Tab" if self.popup.is_some() => {
+                self.move_horizontal(1);
+                true
+            }
             "Enter" | " " => {
                 self.accept(browser);
                 true
@@ -1484,6 +1525,20 @@ pub fn default_server_browser() -> ServerBrowser {
 
 #[cfg(test)]
 mod endpoint_tests {
+    #[test]
+    fn server_names_are_clipped_as_the_directory_counts() {
+        let plain = "a".repeat(90);
+        assert_eq!(clip_server_name(&plain).len(), 80);
+        let wide = "\u{6226}".repeat(90);
+        assert_eq!(clip_server_name(&wide).chars().count(), 80);
+        // An emoji is two units: 39 of them and one more letter fill the 80.
+        let astral = format!("{}xy", "\u{1F680}".repeat(39));
+        assert_eq!(clip_server_name(&astral), format!("{}xy", "\u{1F680}".repeat(39)));
+        let over = "\u{1F680}".repeat(41);
+        assert_eq!(clip_server_name(&over).chars().count(), 40);
+        assert_eq!(clip_server_name("Short"), "Short");
+    }
+
     use super::*;
     #[test]
     fn lan_join_keeps_advertised_port_and_brackets_ipv6() {

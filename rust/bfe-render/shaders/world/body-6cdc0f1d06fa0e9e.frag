@@ -26,16 +26,16 @@ float luminance( const in vec3 rgb ) {
 #define RECIPROCAL_PI 0.3183098861837907
 #define RECIPROCAL_PI2 0.15915494309189535
 #define EPSILON 1e-6
-#ifndef saturate
-#define saturate( a ) clamp( a, 0.0, 1.0 )
+#ifndef bfeSaturate
+#define bfeSaturate( a ) clamp( a, 0.0, 1.0 )
 #endif
-#define whiteComplement( a ) ( 1.0 - saturate( a ) )
+#define whiteComplement( a ) ( 1.0 - bfeSaturate( a ) )
 float pow2( const in float x ) { return x*x; }
 vec3 pow2( const in vec3 x ) { return x*x; }
 float pow3( const in float x ) { return x*x*x; }
 float pow4( const in float x ) { float x2 = x*x; return x2*x2; }
-float max3( const in vec3 v ) { return max( max( v.x, v.y ), v.z ); }
-float average( const in vec3 v ) { return dot( v, vec3( 0.3333333 ) ); }
+float bfeMax3( const in vec3 v ) { return max( max( v.x, v.y ), v.z ); }
+float bfeAverage( const in vec3 v ) { return dot( v, vec3( 0.3333333 ) ); }
 highp float rand( const in vec2 uv ) {
 	const highp float a = 12.9898, b = 78.233, c = 43758.5453;
 	highp float dt = dot( uv.xy, vec2( a,b ) ), sn = mod( dt, PI );
@@ -45,7 +45,7 @@ highp float rand( const in vec2 uv ) {
 	float precisionSafeLength( vec3 v ) { return length( v ); }
 #else
 	float precisionSafeLength( vec3 v ) {
-		float maxComponent = max3( abs( v ) );
+		float maxComponent = bfeMax3( abs( v ) );
 		return length( v / maxComponent ) * maxComponent;
 	}
 #endif
@@ -61,7 +61,7 @@ struct ReflectedLight {
 	vec3 indirectSpecular;
 };
 #ifdef USE_ALPHAHASH
-	varying vec3 vPosition;
+	in vec3 vPosition;
 #endif
 vec3 transformDirection( in vec3 dir, in mat4 matrix ) {
 	return normalize( ( matrix * vec4( dir, 0.0 ) ).xyz );
@@ -201,7 +201,7 @@ vec3 getAmbientLightIrradiance( const in vec3 ambientLightColor ) {
 float getDistanceAttenuation( const in float lightDistance, const in float cutoffDistance, const in float decayExponent ) {
 	float distanceFalloff = 1.0 / max( pow( lightDistance, decayExponent ), 0.01 );
 	if ( cutoffDistance > 0.0 ) {
-		distanceFalloff *= pow2( saturate( 1.0 - pow4( lightDistance / cutoffDistance ) ) );
+		distanceFalloff *= pow2( bfeSaturate( 1.0 - pow4( lightDistance / cutoffDistance ) ) );
 	}
 	return distanceFalloff;
 }
@@ -224,7 +224,7 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
 	struct PointLight {
 		vec3 position;
 		vec3 color;
-		float distance;
+		float bfeDistance;
 		float decay;
 	};
 	uniform PointLight pointLights[ 0 ];
@@ -233,7 +233,7 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
 		light.direction = normalize( lVector );
 		float lightDistance = length( lVector );
 		light.color = pointLight.color;
-		light.color *= getDistanceAttenuation( lightDistance, pointLight.distance, pointLight.decay );
+		light.color *= getDistanceAttenuation( lightDistance, pointLight.bfeDistance, pointLight.decay );
 		light.visible = ( light.color != vec3( 0.0 ) );
 	}
 #endif
@@ -242,7 +242,7 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
 		vec3 position;
 		vec3 direction;
 		vec3 color;
-		float distance;
+		float bfeDistance;
 		float decay;
 		float coneCos;
 		float penumbraCos;
@@ -256,7 +256,7 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
 		if ( spotAttenuation > 0.0 ) {
 			float lightDistance = length( lVector );
 			light.color = spotLight.color * spotAttenuation;
-			light.color *= getDistanceAttenuation( lightDistance, spotLight.distance, spotLight.decay );
+			light.color *= getDistanceAttenuation( lightDistance, spotLight.bfeDistance, spotLight.decay );
 			light.visible = ( light.color != vec3( 0.0 ) );
 		} else {
 			light.color = vec3( 0.0 );
@@ -289,15 +289,15 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
 	}
 #endif
 #if 0 > 0
-	varying vec4 vSpotLightCoord[ 0 ];
+	in vec4 vSpotLightCoord[ 0 ];
 #endif
 #if 0 > 0
 	uniform sampler2D spotLightMap[ 0 ];
 #endif
 #ifdef USE_SHADOWMAP
 	#if 0 > 0
-		uniform sampler2D directionalShadowMap[ 0 ];
-		varying vec4 vDirectionalShadowCoord[ 0 ];
+
+		in vec4 vDirectionalShadowCoord[ 0 ];
 		struct DirectionalLightShadow {
 			float shadowIntensity;
 			float shadowBias;
@@ -320,7 +320,7 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
 	#endif
 	#if 0 > 0
 		uniform sampler2D pointShadowMap[ 0 ];
-		varying vec4 vPointShadowCoord[ 0 ];
+		in vec4 vPointShadowCoord[ 0 ];
 		struct PointLightShadow {
 			float shadowIntensity;
 			float shadowBias;
@@ -333,19 +333,19 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
 		uniform PointLightShadow pointLightShadows[ 0 ];
 	#endif
 	float texture2DCompare( sampler2D depths, vec2 uv, float compare ) {
-		return step( compare, unpackRGBAToDepth( texture2D( depths, uv ) ) );
+		return step( compare, unpackRGBAToDepth( texture( depths, uv ) ) );
 	}
 	vec2 texture2DDistribution( sampler2D shadow, vec2 uv ) {
-		return unpackRGBATo2Half( texture2D( shadow, uv ) );
+		return unpackRGBATo2Half( texture( shadow, uv ) );
 	}
 	float VSMShadow (sampler2D shadow, vec2 uv, float compare ){
 		float occlusion = 1.0;
 		vec2 distribution = texture2DDistribution( shadow, uv );
 		float hard_shadow = step( compare , distribution.x );
 		if (hard_shadow != 1.0 ) {
-			float distance = compare - distribution.x ;
+			float bfeDistance = compare - distribution.x ;
 			float variance = max( 0.00000, distribution.y * distribution.y );
-			float softness_probability = variance / (variance + distance * distance );			softness_probability = clamp( ( softness_probability - 0.3 ) / ( 0.95 - 0.3 ), 0.0, 1.0 );			occlusion = clamp( max( hard_shadow, softness_probability ), 0.0, 1.0 );
+			float softness_probability = variance / (variance + bfeDistance * bfeDistance );			softness_probability = clamp( ( softness_probability - 0.3 ) / ( 0.95 - 0.3 ), 0.0, 1.0 );			occlusion = clamp( max( hard_shadow, softness_probability ), 0.0, 1.0 );
 		}
 		return occlusion;
 	}
@@ -475,7 +475,11 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
 		return mix( 1.0, shadow, shadowIntensity );
 	}
 #endif
-  uniform sampler2D map;
+  // Painted ground reads its layers, not `map`: a sampler nobody reads is not declared, for a
+  // driver that counts declared samplers against its limit.
+  #if defined( SKY ) || defined( FAR ) || !defined( TERRAIN ) || !defined( TERRAIN_LAYERS )
+    uniform sampler2D map;
+  #endif
   uniform vec3 sunDirection;
   uniform vec3 sunColor;
   uniform vec3 characterAmbient;
@@ -508,13 +512,16 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
   uniform vec4 specular;
   #ifdef BUMP
     uniform sampler2D bumpMap;
-    varying vec3 vTangent;
-    varying vec3 vBinormal;
+    in vec3 vTangent;
+    in vec3 vBinormal;
   #endif
   #ifdef TERRAIN
-    uniform sampler2D layer1Map;
+    #if !defined( SKY ) && !defined( FAR ) && !defined( TERRAIN_LAYERS )
+      uniform sampler2D layer1Map;
+    #endif
     uniform sampler2D detailMap;
     uniform vec2 layerScales;
+    uniform vec4 groundReach;
     uniform vec2 farOrigin;
     uniform vec3 bakedLit;
   #endif
@@ -522,8 +529,8 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
     // Every map layer a patch paints with, summed by per-vertex weight.
     uniform vec4 layerScale0;
     uniform vec4 layerScale1;
-    varying vec4 vWeights0;
-    varying vec4 vWeights1;
+    in vec4 vWeights0;
+    in vec4 vWeights1;
     uniform sampler2D layerMap0;
     #if TERRAIN_LAYERS > 1
       uniform sampler2D layerMap1;
@@ -551,9 +558,11 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
     void paint(inout vec4 sum, sampler2D layer, float weight, float scale, vec2 ground, vec2 dx, vec2 dy) {
       if (weight > 0.002) sum += weight * textureGrad(layer, ground / scale, dx / scale, dy / scale);
     }
-    vec4 paintedGround(vec2 ground) {
-      vec2 dx = dFdx(ground);
-      vec2 dy = dFdy(ground);
+    // `soften` widens the gradients (1: as authored): far ground reads its
+    // layers from smaller levels, so their repeat fades into their own colour.
+    vec4 paintedGround(vec2 ground, float soften) {
+      vec2 dx = dFdx(ground) * soften;
+      vec2 dy = dFdy(ground) * soften;
       vec4 sum = vec4(0.0);
       paint(sum, layerMap0, vWeights0.x, layerScale0.x, ground, dx, dy);
       #if TERRAIN_LAYERS > 1
@@ -581,14 +590,14 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
       return sum / max(total, 0.004);
     }
   #endif
-  varying vec2 vUv;
-  varying vec4 vColor;
-  varying vec3 vAmbient;
-  varying vec3 vSun;
-  varying vec3 vPoint;
-  varying vec3 vNormalW;
-  varying vec3 vWorld;
-  varying float vDepth;
+  in vec2 vUv;
+  in vec4 vColor;
+  in vec3 vAmbient;
+  in vec3 vSun;
+  in vec3 vPoint;
+  in vec3 vNormalW;
+  in vec3 vWorld;
+  in float vDepth;
 
   // Receiver-plane PCF compares each tap against the depth of THIS triangle
   // at that tap. A constant normal offset can smear low-poly animated faces
@@ -672,14 +681,14 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
     #ifdef SKY
       // The dome is opaque; the models over it (mountains, a moon, cloud
       // layers) keep their texture's alpha.
-      vec4 sky = texture2D(map, vUv);
+      vec4 sky = texture(map, vUv);
       #ifdef ALPHA_TEST
         if (sky.a < 0.5) discard;
       #endif
       #ifdef BLENDED
-        gl_FragColor = sky;
+        pc_fragColor = sky;
       #else
-        gl_FragColor = vec4(sky.rgb, 1.0);
+        pc_fragColor = vec4(sky.rgb, 1.0);
       #endif
     #else
       #ifdef BUMP
@@ -692,17 +701,26 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
       #endif
       #ifdef FAR
         // Reject the hidden near portion before any material texture fetches.
-        if (vDepth < fade.x) discard;
+        #ifdef TERRAIN
+          // The far ground starts where the map's own near scene starts to
+          // fade, however long the view distance: outside the battlefield
+          // the near ground ends there too, and inside it draws over this.
+          float farStart = fade.x;
+          if (groundReach.w > 0.0 && fade.y > groundReach.w) farStart = groundReach.w * fade.x / fade.y;
+          if (vDepth < farStart) discard;
+        #else
+          if (vDepth < fade.x) discard;
+        #endif
       #endif
       #ifdef TERRAIN
         vec2 ground = vWorld.xz;
         #ifdef FAR
-          vec4 texel = texture2D(map, (ground - farOrigin) / layerScales);
+          vec4 texel = texture(map, (ground - farOrigin) / layerScales);
         #else
           #ifdef TERRAIN_LAYERS
-            vec4 texel = paintedGround(ground);
+            vec4 texel = paintedGround(ground, 1.0 + terrainShade * 23.0 * smoothstep(60.0, 220.0, vDepth));
           #else
-            vec4 texel = mix(texture2D(map, ground / layerScales.x), texture2D(layer1Map, ground / layerScales.y), vColor.a);
+            vec4 texel = mix(texture(map, ground / layerScales.x), texture(layer1Map, ground / layerScales.y), vColor.a);
           #endif
           float detail = 1.0 - smoothstep(30.0, 80.0, vDepth);
           // The detail texture is neutral past 80 m: no fetch there. Its
@@ -712,7 +730,7 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
           texel.rgb *= detail > 0.0 ? mix(vec3(0.5), textureGrad(detailMap, ground / 2.0, groundDx / 2.0, groundDy / 2.0).rgb, detail) * 2.0 : vec3(1.0);
         #endif
       #else
-        vec4 texel = texture2D(map, vUv);
+        vec4 texel = texture(map, vUv);
       #endif
       #ifdef ALPHA_TEST
         // Coverage AA smooths texture silhouettes (fences/leaves), which
@@ -799,14 +817,14 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
             normal = normalize(normalize(vTangent) * n.x + normalize(vBinormal) * n.y + normal * n.z);
             gloss = bumpTexel.a;
             // No sun at all on faces turned away from it.
-            float lit = dot(vNormalW, -sunDirection) > 0.0 ? max(dot(normal, -sunDirection), 0.0) : 0.0;
+            float bfeLit = dot(vNormalW, -sunDirection) > 0.0 ? max(dot(normal, -sunDirection), 0.0) : 0.0;
             #ifdef DYNAMIC
               vec3 base = characterAmbient;
               base = mix(mix(base, vec3(0.0), ambientPull.x), vec3(1.0), ambientPull.y);
             #else
               vec3 base = ambient;
             #endif
-            light = clamp(base + lit * sunColor * sunScale * shadow + point, 0.0, 1.0) * tint;
+            light = clamp(base + bfeLit * sunColor * sunScale * shadow + point, 0.0, 1.0) * tint;
           }
         #endif
       #endif
@@ -843,6 +861,16 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
         #endif
       #else
         float near = clamp((fade.y - vDepth) / max(fade.y - fade.x, 1.0), 0.0, 1.0);
+        #ifdef TERRAIN_LAYERS
+          // A view distance longer than the map's own (groundReach.w):
+          // outside the battlefield the ground still ends where the game
+          // ended it, over the same share of the range, and what the game
+          // showed past it (the far ground, or the sky) shows as it did.
+          if (groundReach.w > 0.0 && fade.y > groundReach.w) {
+            float end = mix(fade.y, groundReach.w, smoothstep(groundReach.z, groundReach.z + 80.0, distance(vWorld.xz, groundReach.xy)));
+            near = min(near, clamp((end - vDepth) / max(end * (1.0 - fade.x / fade.y), 1.0), 0.0, 1.0));
+          }
+        #endif
         #ifdef BLENDED
           color.a *= near * near;
         #else
@@ -857,6 +885,6 @@ float getSpotAttenuation( const in float coneCosine, const in float penumbraCosi
       #if defined( ALPHA_TEST ) && !defined( BLENDED )
         color.a = coverage;
       #endif
-      gl_FragColor = color;
+      pc_fragColor = color;
     #endif
   }

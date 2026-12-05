@@ -80,7 +80,13 @@ impl RecordNames {
                 if let Some(label) = text(def.get("displayName")) {
                     labels[0].insert(class.to_string(), label);
                 }
-                for w in def.get("weapons").and_then(V::as_array).unwrap_or(&[]) {
+                for w in def
+                    .get("weapons")
+                    .and_then(V::as_array)
+                    .unwrap_or(&[])
+                    .iter()
+                    .chain(def.get("awardWeapons").and_then(V::as_array).unwrap_or(&[]))
+                {
                     weapon(&mut labels, w);
                 }
             }
@@ -109,6 +115,29 @@ impl RecordNames {
     }
 }
 
+/// How many command post changes the HUD keeps for a message list.
+const POST_CHANGES_KEPT: usize = 8;
+
+/// A command post that changed hands: the battle tick its summary gave, the
+/// team that took it (`captured`) or lost it, and the post's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostChange {
+    pub sequence: u32,
+    pub tick: u32,
+    pub team: u8,
+    pub captured: bool,
+    pub post: String,
+}
+
+/// The line a message list shows for a post change: the language's own
+/// "%s captured the %s" / "%s lost the %s" (the 2005 tables' when the 2004
+/// keys are absent) with the team's name and the post's.
+pub fn post_change_line(strings: &HashMap<String, String>, change: &PostChange, team: &str) -> String {
+    let key = if change.captured { "game.infomsg.captured" } else { "game.infomsg.lost" };
+    let template = strings.get(key).or_else(|| strings.get(super::post_names::template_2005(key))).map(String::as_str);
+    super::hud_feed::fill(template, &[team, &change.post])
+}
+
 #[derive(Clone, Debug)]
 pub struct HudPostMeta {
     pub id: usize,
@@ -117,6 +146,11 @@ pub struct HudPostMeta {
     pub position: [f64; 3],
     pub team: u8,
     pub active: bool,
+    /// The class's SwitchClassRadius (2005): changing unit within it of the post object.
+    pub switch_radius: f64,
+    /// It names a spawn path or spawn points (a post its team spawns at). The one shipped 2005 post a change could
+    /// be asked at without one is Endor's bunker panel (a SwitchClassRadius, no capture region, no spawn path).
+    pub spawnable: bool,
 }
 
 /// Decoded `Summaries::own` (`SCHEMA == 3.`) record for the local player's spawn screen state.
@@ -132,6 +166,7 @@ pub struct HudOwnSummary {
     pub class_id: u16,
     pub post_id: u16,
     pub spawned_once: bool,
+    pub spawn_protected: bool,
     pub ended: bool,
     pub dead_time: f64,
     pub post_count: usize,
@@ -152,6 +187,7 @@ impl Default for HudOwnSummary {
             class_id: 0,
             post_id: 0,
             spawned_once: false,
+            spawn_protected: false,
             ended: false,
             dead_time: 0.0,
             post_count: 0,
@@ -162,6 +198,9 @@ impl Default for HudOwnSummary {
         }
     }
 }
+
+/// The picture the 2004 game ends a battle with, inside a prepared content folder.
+pub const END_PICTURE: &str = "common/end/ig_victory_defeat.png";
 
 struct Asset {
     image: Option<usize>,
@@ -229,7 +268,9 @@ fn weapon_lock(row: &[f64; W::WORDS], weapon: &bfe_sim::gen::Weapon) -> Option<L
 // update its mutable capture facts in place. Capture regions and labels are
 // cold resources, while HudModel retains progress animation, icon state,
 // text layout, fades and radar selection across displayed frames.
-struct Post{id:usize,row:[f64;P::WORDS],label:String,region:Option<bfe_content::regions::BuiltRegion>,counts:[[f64;PC::WORDS];8],count:usize,
+struct Post{id:usize,row:[f64;P::WORDS],label:String,
+    // The text the maps print beside the post (post_names), empty for none.
+    map:String,region:Option<bfe_content::regions::BuiltRegion>,counts:[[f64;PC::WORDS];8],count:usize,
     // Whether a destructible building is the post (commandposts.js
     // attachBuildings), and the team and standing its last summary gave.
     building: bool,
@@ -348,7 +389,11 @@ pub struct Prepared {
     buildings: Vec<(f64, u32)>,
     pub(crate) building_classes: Vec<(String, u8)>,
     repair_icon: u32,
+    // The end of battle's picture's asset, 0 where the content has none.
+    end_picture: u32,
     loadouts: Vec<super::mission::Loadout>,
+    /// Enhanced reticles: the HUD textures traced as outlines (2004 battles).
+    sharp: Option<Box<super::reticle_vectors::Reticles>>,
     infantry_weapons: usize,
     no_enter: Vec<bool>,
 }
@@ -361,6 +406,7 @@ pub struct Hud {
     // What a 2005 battle's screens call each weapon, by definition; empty in a
     // 2004 battle.
     loadouts: Vec<super::mission::Loadout>,
+    sharp: Option<Box<super::reticle_vectors::Reticles>>,
     weapons: Vec<Weapon>,
     mounts: Vec<MountHud>,
     remotes: Vec<RemoteHud>,
@@ -373,20 +419,28 @@ pub struct Hud {
     seat: Option<Option<(u32, u32, u32)>>,
     radar: super::radar::Teams,pub map:Option<[f64;5]>,posts:Vec<Post>,max_health:Vec<f64>,unit_defs:Vec<[f64;U::WORDS]>,
     pub countdown:f64,
+    // The host's spawn protection seconds left for the player's own soldier.
+    spawn_countdown: SpawnCountdown,
     pub losing:bool,
     pub over: bool,
     pub game_over:bool,
     pub finished: bool,
     pub loser: u8,
     end_labels: [u32; 2],
+    // The end of battle's picture where the content has it, else 0 and the words show.
+    end_picture: u32,
     pub names: HashMap<String, u32>,
     pub strings: HashMap<String, String>,
+    /// The latest command post changes (newest last), for a message list that words them itself.
+    pub post_changes: Vec<PostChange>,
     pub class_meta: Vec<HudClassMeta>,
     pub post_meta: Vec<HudPostMeta>,
     pub record_names: RecordNames,
     pub own_summary: HudOwnSummary,
     pub auto_build: bool,
     flight_key: String,
+    /// The Use key the 2004 change-unit prompt names.
+    use_key: String,
     pub scope: u32,
     pub scope_weapon: Option<usize>,
     pub zoom_first_person: bool,
@@ -408,6 +462,9 @@ pub struct Hud {
     // The weapons of the ground hull seat the player holds, by trigger, as
     // this frame predicts them (none on foot): the 2005 screens' seat slots.
     seat_weapons: [Option<SeatWeapon>; 2],
+    // The world heading of the manned turret's aim as this frame shows it (online/turrets.rs),
+    // for the 2005 seat's small map; none out of a turret.
+    pub(crate) gunner_yaw: Option<f64>,
     infantry_weapons: usize,
     no_enter: Vec<bool>,
     enterable_mount: Option<bfe_sim::units::infantry::screen::EnterableMount>,
@@ -467,7 +524,9 @@ impl Prepared {
             buildings: vec![],
             building_classes: Vec::new(),
             repair_icon: 0,
+            end_picture: 0,
             loadouts: vec![],
+            sharp: (content.content.battle.family == bfe_family::GameFamily::Swbf1).then(super::reticle_vectors::Reticles::new),
             infantry_weapons: defs.weapons.len(),
             no_enter: vec![false; defs.registry.classes.len() + 1],
             // Battle.names: each mission team's label, else
@@ -499,6 +558,11 @@ impl Prepared {
             let loaded = path.map(|s| Asset::load(&mut content.textures, &s, &raster)).transpose()?
                 .unwrap_or(Asset { image: None, width: 0., height: 0. });
             let id = result.assets.len() as u32;
+            if let (Some(image), Some(reticles)) = (loaded.image, result.sharp.as_mut()) {
+                if super::reticle_vectors::wanted(&lower) {
+                    reticles.pending.push((id, image));
+                }
+            }
             result.assets.push(loaded);
             result.names.insert(name.into(), id);
             result.names.insert(lower, id);
@@ -766,7 +830,70 @@ impl Prepared {
             .filter_map(|instance| instance.get("post").and_then(bfe_content::Value::as_str))
             .filter(|post| !post.is_empty())
             .collect();
-        for (index,desc) in content.content.battle.world.get("commandPosts").and_then(bfe_content::Value::as_array).unwrap_or(&[]).iter().enumerate().take(hud_model::MAX_POSTS){let name=desc.get("name").and_then(bfe_content::Value::as_str).map(str::to_string).unwrap_or_else(||format!("#{index}"));let Some(id)=defs.registry.posts.iter().position(|n|*n==name).map(|i|i+1)else{continue;};let d=authored_json(desc);let mut row=[0.;P::WORDS];row[P::X]=d["matrix"][12].as_f64().unwrap_or(0.);row[P::Z]=d["matrix"][14].as_f64().unwrap_or(0.);row[P::MAPPED]=(d.get("mapTexture").is_none()||(d["mapTexture"].as_str().is_some_and(|s|!s.is_empty())&&d["mapScale"].as_f64().unwrap_or(1.)>0.))as u8 as f64;row[P::ACTIVE]=1.;row[P::TEAM]=d["team"].as_f64().unwrap_or(0.);row[P::TEXTURE]=asset(d["mapTexture"].as_str().unwrap_or(""),&mut result)?as f64;row[P::SCALE]=d["mapScale"].as_f64().unwrap_or(2.5);let region=desc.get("capture").filter(|v|v.truthy()).map(bfe_content::regions::build_region);let label:String=d["displayName"].as_str().or_else(||d["label"].as_str()).unwrap_or("").into();let y=d["matrix"][13].as_f64().unwrap_or(0.);result.post_meta.push(HudPostMeta{id,name:name.clone(),display_name:if label.is_empty(){format!("COMMAND POST {}",index+1)}else{label.clone()},position:[row[P::X],y,row[P::Z]],team:row[P::TEAM]as u8,active:true});let building=!name.starts_with('#')&&objectives.contains(&name.as_str());result.posts.push(Post{id,row,label,region,counts:[[0.;PC::WORDS];8],count:0,building,seen:None,mobile:None});}
+        // The names players read for the posts (post_names): never their
+        // system names. The game's own "Command Post" in the copy's language.
+        let descs = content.content.battle.world.get("commandPosts").and_then(bfe_content::Value::as_array).unwrap_or(&[]);
+        let family = content.content.battle.family;
+        let word_key = if family == bfe_family::GameFamily::Swbf2 { super::post_names::COMMAND_POST_2005 } else { "game.spawndisplay.spawnpointtitle" };
+        let word = result.strings[word_key].as_str().filter(|s| !s.trim().is_empty())
+            .unwrap_or("Command Post")
+            .to_string();
+        let map_name = content.content.battle.world.get("name").and_then(bfe_content::Value::as_str).unwrap_or("");
+        let post_names = super::post_names::post_names(family, map_name, &descs.iter().map(super::post_names::facts).collect::<Vec<_>>(), &word);
+        let ai_mission = bfe_content::mission::select_ai_mission(
+            content.content.battle.ai_mission.as_ref(),
+            content.content.battle.world.get("mission"),
+        );
+        let ai_records = ai_mission
+            .as_ref()
+            .and_then(|m| m.get("posts"))
+            .and_then(bfe_content::Value::as_array)
+            .unwrap_or(&[]);
+        let world_spawns = content.content.battle.world.get("spawns");
+        let post_spawnable = |desc: &bfe_content::Value, index: usize, position: [f64; 3]| -> bool {
+            use bfe_content::Value as V;
+            let world_name = desc.get("name").and_then(V::as_str).map(str::to_string).unwrap_or_else(|| format!("#{index}"));
+            let record = ai_records
+                .iter()
+                .find(|r| r.get("name").and_then(V::as_str).is_some_and(|n| n.to_lowercase() == world_name.to_lowercase()))
+                .or_else(|| {
+                    if desc.get("name").and_then(V::as_str).is_some() {
+                        None
+                    } else {
+                        ai_records.iter().find(|r| {
+                            r.get("name").and_then(V::as_str).is_none()
+                                && r.get("position").and_then(V::as_array).is_some_and(|p| {
+                                    let d = |i: usize| bfe_content::js::to_number(p.get(i)) - position[i];
+                                    (d(0) * d(0) + d(1) * d(1) + d(2) * d(2)).sqrt() < 0.01
+                                })
+                        })
+                    }
+                });
+            match record {
+                Some(record) => {
+                    let has_path = record
+                        .get("spawnPath")
+                        .filter(|v| v.truthy())
+                        .and_then(|p| p.get("present"))
+                        .is_some_and(V::truthy);
+                    let class_points = bfe_content::js::to_number(record.get("classSpawnPoints"));
+                    has_path || (class_points.is_finite() && class_points > 0.0)
+                }
+                None => desc.get("spawnPath").filter(|v| v.truthy()).is_some_and(|path| {
+                    if desc.get("spawnPoints").and_then(V::as_array).is_some_and(|p| !p.is_empty()) {
+                        return true;
+                    }
+                    let wanted = path.as_str().unwrap_or("").to_lowercase();
+                    world_spawns
+                        .and_then(V::as_object)
+                        .and_then(|o| o.entries().find(|(k, _)| k.to_lowercase() == wanted))
+                        .and_then(|(_, v)| v.as_array())
+                        .is_some_and(|p| !p.is_empty())
+                }),
+            }
+        };
+        let is_swbf2 = content.content.battle.family == bfe_family::GameFamily::Swbf2;
+        for (index,desc) in descs.iter().enumerate().take(hud_model::MAX_POSTS){let name=desc.get("name").and_then(bfe_content::Value::as_str).map(str::to_string).unwrap_or_else(||format!("#{index}"));let Some(id)=defs.registry.posts.iter().position(|n|*n==name).map(|i|i+1)else{continue;};let d=authored_json(desc);let mut row=[0.;P::WORDS];row[P::X]=d["matrix"][12].as_f64().unwrap_or(0.);row[P::Z]=d["matrix"][14].as_f64().unwrap_or(0.);row[P::MAPPED]=(d.get("mapTexture").is_none()||(d["mapTexture"].as_str().is_some_and(|s|!s.is_empty())&&d["mapScale"].as_f64().unwrap_or(1.)>0.))as u8 as f64;row[P::ACTIVE]=1.;row[P::TEAM]=d["team"].as_f64().unwrap_or(0.);row[P::TEXTURE]=asset(d["mapTexture"].as_str().unwrap_or(""),&mut result)?as f64;row[P::SCALE]=d["mapScale"].as_f64().unwrap_or(2.5);let region=desc.get("capture").filter(|v|v.truthy()).map(bfe_content::regions::build_region);let named=post_names[index].clone();let label=named.title;let y=d["matrix"][13].as_f64().unwrap_or(0.);let position=[row[P::X],y,row[P::Z]];result.post_meta.push(HudPostMeta{id,name:name.clone(),display_name:label.clone(),position,team:row[P::TEAM]as u8,active:true,switch_radius:if is_swbf2{d["switchClassRadius"].as_f64().unwrap_or(0.)}else{0.},spawnable:post_spawnable(desc,index,position)});let building=!name.starts_with('#')&&objectives.contains(&name.as_str());result.posts.push(Post{id,row,label,map:named.map,region,counts:[[0.;PC::WORDS];8],count:0,building,seen:None,mobile:None});}
         // Vehicle pads reserve transport-N identities in the same registry as
         // placed posts. Their live position and owner come from hull records;
         // capture summaries only describe placed posts.
@@ -794,8 +921,8 @@ impl Prepared {
             // Mobile posts are additional spawn choices, not a second icon.
             row[P::MAPPED] = 0.;
             row[P::SCALE] = 2.5;
-            result.post_meta.push(HudPostMeta { id, name, display_name: label.clone(), position: [0.; 3], team: 0, active: false });
-            result.posts.push(Post { id, row, label, region: None, counts: [[0.; PC::WORDS]; 8], count: 0,
+            result.post_meta.push(HudPostMeta { id, name, display_name: label.clone(), position: [0.; 3], team: 0, active: false, switch_radius: 0., spawnable: true });
+            result.posts.push(Post { id, row, map: label.clone(), label, region: None, counts: [[0.; PC::WORDS]; 8], count: 0,
                 building: false, seen: None, mobile: Some((slot, classes)) });
         }
         let definitions = defs
@@ -858,7 +985,11 @@ impl Prepared {
                 &mut result,
             )?;
             let mut rem_weapons = [None, None];
-            if let Some(w_list) = def.get("weapons").and_then(bfe_content::Value::as_array) {
+            // A 2005 droid's guns are kept beside the registry (DEPLOYED_KEY).
+            let guns = def.get("weapons").filter(|v| v.truthy()).or_else(|| {
+                def.get(bfe_content::battle::DEPLOYED_KEY).and_then(|d| d.get("weapons")).filter(|v| v.truthy())
+            });
+            if let Some(w_list) = guns.and_then(bfe_content::Value::as_array) {
                 for (slot, weapon) in w_list.iter().enumerate().take(2) {
                     let d = authored_json(weapon);
                     let index = result.weapons.len();
@@ -891,7 +1022,16 @@ impl Prepared {
                 weapons: rem_weapons,
             });
         }
+        // The end of battle's picture, where the content has it (it is added to content prepared
+        // before it was made: app/content_additions.rs); the words show without it.
+        if let Ok(picture) = Asset::load(&mut content.textures, END_PICTURE, &raster) {
+            result.end_picture = result.assets.len() as u32;
+            result.assets.push(picture);
+        }
         if let Some(map_def)=world.get("minimap").filter(|m|!m.is_null()){let image=if let Some(texture)=map_def["texture"].as_str(){let image=content.textures.load(&format!("maps/{map}/{texture}"))?;let source=&content.textures.images[image];let id=result.assets.len();result.assets.push(Asset{image:Some(image),width:source.width as f64,height:source.height as f64});id as f64}else{0.};result.map=Some([map_def["center"][0].as_f64().unwrap_or(0.),map_def["center"][1].as_f64().unwrap_or(0.),map_def["half"].as_f64().unwrap_or(1.),world["commandPost"]["mapScale"].as_f64().unwrap_or(bfe_battle_ui::spawn::DEFAULT_POST_MAP_SCALE),image]);}
+        if let Some(reticles) = result.sharp.as_mut() {
+            reticles.trace(&content.textures);
+        }
         Ok(result)
     }
     pub fn admit(self, bridge: &mut Bridge, textures: &[u32], solid: u32, size: [i32; 2]) -> Result<Hud, String> {
@@ -982,7 +1122,7 @@ impl Prepared {
         }
         input[render::IN_SLOTS..render::IN_SLOTS + 3].copy_from_slice(&[2., 3., 4.]);
         input[render::IN_VIEWPORT..render::IN_VIEWPORT + 2].copy_from_slice(&[size[0] as f64, size[1] as f64]);
-        let mut posts=self.posts;for post in &mut posts{post.row[P::LABEL]=bridge.hud_model_text(&post.label,true)as f64;}
+        let mut posts=self.posts;for post in &mut posts{post.row[P::LABEL]=if post.map.is_empty(){0.}else{bridge.hud_model_text(&post.map,true)as f64};}
         let names: HashMap<String, u32> = self.names.into_iter().collect();
         let mut strings = HashMap::new();
         if let Some(obj) = self.strings.as_object() {
@@ -1000,6 +1140,7 @@ impl Prepared {
         ];
         let mut hud = Hud {
             loadouts: self.loadouts,
+            sharp: self.sharp,
             weapons,
             mounts,
             remotes: self.remotes,
@@ -1007,7 +1148,7 @@ impl Prepared {
             quads: 0,
             frames: 0,
             teams: [[0.; 4]; 8],
-            seat: None,radar:self.radar,map:self.map,posts,max_health:self.max_health,unit_defs:self.unit_defs,countdown:f64::NAN,losing:false,
+            seat: None,radar:self.radar,map:self.map,posts,max_health:self.max_health,unit_defs:self.unit_defs,countdown:f64::NAN,spawn_countdown:SpawnCountdown::default(),losing:false,
             over: false,
             game_over: false,
             finished: false,
@@ -1021,6 +1162,7 @@ impl Prepared {
             own_summary: HudOwnSummary::default(),
             auto_build: true,
             flight_key: String::new(),
+            use_key: String::new(),
             scope: 0,
             scope_weapon: None,
             zoom_first_person: false,
@@ -1032,12 +1174,14 @@ impl Prepared {
             aimed_building: None,
             feed: super::hud_feed::Feed::new(self.feed),
             team_names: self.team_names,
+            post_changes: Vec::new(),
             targets: super::hud_target::Targets::new(self.target_classes, self.turrets),
             reticles: self.reticles,
             target_icons: self.target_icons,
             aimed: [None; 2],
             locks: [None; 2],
             seat_weapons: [None; 2],
+            gunner_yaw: None,
             infantry_weapons: self.infantry_weapons,
             no_enter: self.no_enter,
             enterable_mount: None,
@@ -1048,6 +1192,7 @@ impl Prepared {
             buildings: self.buildings,
             building_classes: self.building_classes,
             repair_icon: self.repair_icon,
+            end_picture: self.end_picture,
         };
         let bindings = bfe_interface::default_flight_bindings();
         let code = bindings
@@ -1055,6 +1200,9 @@ impl Prepared {
             .and_then(|codes| codes.first())
             .map_or("", String::as_str);
         hud.set_flight_key(bridge, &bfe_interface::key_name(code));
+        // The change of unit at a post (an addition to 2004 battles): its prompt in the tool-tip line.
+        bridge.hud_model.input[H::POST_CHANGE_TEXT] =
+            bridge.hud_model_text(&format!("{} TO CHANGE UNIT", bfe_interface::key_name("KeyE")), false) as f64;
         Ok(hud)
     }
 }
@@ -1079,9 +1227,12 @@ impl Hud {
         Some((enemy, self.targets.point(enemy.key)?))
     }
     /// A 2005 weapon's loadout and the trigger it answers to, by definition.
-    /// The seat of a ground hull the player holds, as the 2005 screens draw it:
-    /// none on foot, in a turret, or while the hull's record has not come.
+    /// The seat of a ground hull or the turret the player holds, as the 2005 screens draw it:
+    /// none on foot or while the hull's or turret's record has not come.
     pub(crate) fn ground_seat(&self, receiver: &Receiver) -> Option<GroundSeat<'_>> {
+        if receiver.own.alive && receiver.own.mount_kind == k::TURRET {
+            return self.turret_seat(receiver);
+        }
         let lease = receiver.own.mount.filter(|_| receiver.own.alive && receiver.own.mount_kind == k::VEHICLE)?;
         let row = receiver.active().find(|row| {
             row[r::KIND] == k::VEHICLE as f64 && row[r::ID] == lease.0 as f64 && row[r::GENERATION] == lease.1 as f64
@@ -1128,6 +1279,73 @@ impl Hud {
             yaw: super::hulls::hull_heading(row),
             positions,
             holders,
+            weapons: self.seat_weapons,
+        })
+    }
+    /// Collects mounted seat weapons (ground hull or turret) by trigger channel.
+    fn collect_seat_weapons(&mut self, receiver: &Receiver, weapons: impl IntoIterator<Item = bfe_sim::gen::Weapon>) {
+        self.seat_weapons = [None; 2];
+        // A turret's gunner holds its weapon as a hull's seat holds the seat's.
+        if !(receiver.own.mount.is_some() && matches!(receiver.own.mount_kind, k::VEHICLE | k::TURRET)) {
+            return;
+        }
+        for weapon in weapons {
+            let def_id = weapon.def.0 as usize;
+            if def_id <= self.infantry_weapons {
+                continue;
+            }
+            let Some(def) = self.weapons.get(def_id - 1) else {
+                continue;
+            };
+            if def.channel >= 2 {
+                continue;
+            }
+            let slot = &mut self.seat_weapons[def.channel];
+            if slot.is_some() {
+                continue;
+            }
+            *slot = Some(SeatWeapon {
+                definition: weapon.def.0,
+                clip: weapon.clip,
+                reserve: weapon.reserve,
+                bottomless: weapon.bottomless,
+                heats: def.row[W::HEAT_PER_SHOT] > 0.,
+                heat: weapon.heat,
+                overheated: weapon.overheated,
+                wait: weapon.wait,
+                shot_delay: def.row[W::SHOT_DELAY],
+                reload_left: weapon.reload_left,
+                reload_time: def.row[W::RELOAD_TIME],
+                charging: weapon.charging,
+                charge: weapon.charge,
+            });
+        }
+    }
+    /// A manned turret as the 2005 screens draw its seat: the turret's weapon (its reticle,
+    /// heat and refire), the turret's own health over its MaxHealth by its HealthTexture's
+    /// gauge, and the small map turned to the aim. A turret has one seat and no seating chart.
+    fn turret_seat(&self, receiver: &Receiver) -> Option<GroundSeat<'_>> {
+        let lease = receiver.own.mount?;
+        let row = receiver.active().find(|row| {
+            row[r::KIND] == k::TURRET as f64 && row[r::ID] == lease.0 as f64 && row[r::GENERATION] == lease.1 as f64
+        })?;
+        // A turret record names its building; one that names none matches no building.
+        let building = row[r::BUILDING];
+        let building = if building.is_finite() && building >= 0. { building as usize } else { usize::MAX };
+        let max = self.mounts.iter().find(|m| m.kind == k::TURRET as f64 && m.source == building).map_or(1000., |m| m.health);
+        let position = self.targets.turrets().iter().find(|t| t.0 == building).map_or(receiver.own.position, |t| t.1);
+        Some(GroundSeat {
+            hull: (lease.0, lease.1),
+            seat: 0,
+            seats: 0,
+            health: if row[r::HEALTH].is_finite() { (row[r::HEALTH] / if max > 0. { max } else { 1000. }).clamp(0., 1.) } else { 0. },
+            boost: None,
+            flight_state: None,
+            flight_can_land: false,
+            position,
+            yaw: self.gunner_yaw.unwrap_or(receiver.own.yaw),
+            positions: &[],
+            holders: [None; MAX_SEATS],
             weapons: self.seat_weapons,
         })
     }
@@ -1194,6 +1412,37 @@ impl Hud {
             .map(|c| c[PC::TEAM] as u8);
         Some(((1. - post.row[P::PROGRESS]).clamp(0., 1.), toward as u8, contested))
     }
+    /// The post a soldier of `team` at `at`, looking along yaw and pitch, may change unit at (the 2005
+    /// game's rule, `bfe_sim::battle::rules::post_change`): its capture region holds him, his team holds
+    /// it, and he faces its centre. Its name.
+    pub fn change_unit_post(&self, team: u8, at: [f64; 3], yaw: f64, pitch: f64) -> Option<&str> {
+        let look = three::Vector3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
+        let here = three::Vector3::new(at[0], at[1], at[2]);
+        let own = |post: &&Post| post.mobile.is_none() && post.row[P::TEAM] == f64::from(team) && post.row[P::ACTIVE] != 0.;
+        let facing = |post: &Post, near: bool| {
+            let meta = self.post_meta.iter().find(|meta| meta.id == post.id)?;
+            let [x, y, z] = meta.position;
+            let centre = three::Vector3::new(x, y, z);
+            // Both passes require a post the team can spawn at (matching `post_change::spawns_at`).
+            let inside = meta.spawnable && if near { here.distance_to(&centre) < meta.switch_radius } else { post.holds(at) };
+            (inside && bfe_sim::battle::rules::post_change::facing(&here, &look, &centre)).then_some(meta.name.as_str())
+        };
+        self.posts.iter().filter(own).find_map(|post| facing(post, false))
+            .or_else(|| self.posts.iter().filter(own).find_map(|post| facing(post, true)))
+    }
+    /// For the bench: the nearest post `team` holds (not a mobile one), its centre and whether its
+    /// capture region holds `at`.
+    pub(crate) fn nearest_own_post(&self, team: u8, at: [f64; 3]) -> Option<(&str, [f64; 3], bool)> {
+        self.posts
+            .iter()
+            .filter(|post| post.mobile.is_none() && post.row[P::TEAM] == f64::from(team) && post.row[P::ACTIVE] != 0.)
+            .filter_map(|post| self.post_meta.iter().find(|meta| meta.id == post.id).map(|meta| (post, meta)))
+            .min_by(|a, b| {
+                let d = |p: [f64; 3]| (p[0] - at[0]).powi(2) + (p[2] - at[2]).powi(2);
+                d(a.1.position).total_cmp(&d(b.1.position))
+            })
+            .map(|(post, meta)| (meta.name.as_str(), meta.position, post.holds(at)))
+    }
     /// Every post as its last summary gave it, for the bench's telemetry:
     /// name, owner, active, the team it turns toward, capture and neutralize
     /// progress, and [team, head count] for each team standing in it.
@@ -1210,6 +1459,17 @@ impl Hud {
     pub fn team_look(&self, viewer: u8, team: usize) -> usize {
         self.radar.color_relation(viewer, team) as usize
     }
+    /// The 2004 change-unit prompt (an addition to 2004 battles) names the player's own Use key.
+    pub fn set_use_key(&mut self, bridge: &mut Bridge, key: &str) {
+        // An unbound Use key keeps the prompt it has; the text is built only when the key changes.
+        if key.is_empty() || self.use_key == key {
+            return;
+        }
+        self.use_key.clear();
+        self.use_key.push_str(key);
+        bridge.hud_model.input[H::POST_CHANGE_TEXT] = bridge.hud_model_text(&format!("{key} TO CHANGE UNIT"), false) as f64;
+    }
+
     // BattleHud.promptLine uses the first physical key of the flight binding.
     // This cold update follows settings changes; no text is built per frame.
     pub fn set_flight_key(&mut self, bridge: &mut Bridge, key: &str) {
@@ -1232,10 +1492,28 @@ impl Hud {
                 bridge.hud_model_text(&text, false) as f64;
         }
     }
+    /// Draws the Enhanced reticle pictures for the current screen size (at load and after
+    /// a resize). A failure keeps the authored textures; it never stops the battle.
+    pub fn draw_reticles(&mut self, bridge: &mut Bridge, renderer: &mut crate::resources::Resources) {
+        let size = self.size;
+        if let Some(sharp) = self.sharp.as_mut() {
+            if let Err(e) = sharp.draw(bridge, renderer, size) {
+                eprintln!("reticle vectors: kept the authored textures ({e})");
+                sharp.forget();
+            }
+        }
+    }
+    /// The reticleEffects setting: Enhanced unless it says "classic".
+    pub fn set_reticle_enhanced(&mut self, enhanced: bool) {
+        if let Some(r) = self.sharp.as_mut() {
+            r.enhanced = enhanced;
+        }
+    }
     pub fn set_size(&mut self, size: [i32; 2]) {
         self.size = size;
     }
-    pub fn audio_facts(&self)->([f64;4],bool){([self.teams[1][0],self.teams[2][0],self.teams[1][1],self.teams[2][1]],self.over)}
+    /// Tickets and bleed of both teams, whether the battle is over and its loser (0 none).
+    pub fn audio_facts(&self)->([f64;4],bool,u8){([self.teams[1][0],self.teams[2][0],self.teams[1][1],self.teams[2][1]],self.over,self.loser)}
     // Hud.update contributes gameplay observations once per displayed frame.
     // Health notifications wake the existing faders; summary records supply
     // tickets and objective facts without an authoritative client world.
@@ -1255,7 +1533,8 @@ impl Hud {
         let (lost, count) = self.feed.lost_posts(receiver);
         for &(team, class) in &lost[..count] {
             let name = self.team_names.get(team as usize).map_or("", String::as_str);
-            let line = super::hud_feed::fill(self.strings.get("game.infomsg.lost").map(String::as_str), &[name, self.feed.post_label(class)]);
+            let template = self.strings.get("game.infomsg.lost").or_else(|| self.strings.get(super::post_names::template_2005("game.infomsg.lost"))).map(String::as_str);
+            let line = super::hud_feed::fill(template, &[name, self.feed.post_label(class)]);
             self.feed.message(&mut bridge.hud_model, &line, self.radar.color_relation(receiver.own.team, team as usize));
         }
         // Only summaries delivered since the previous frame are decoded.
@@ -1339,8 +1618,20 @@ impl Hud {
                     let (team, active) = (bytes[2], bytes[21] != 0);
                     if let Some((key, by)) = super::hud_feed::post_change(post.seen.replace((team, active)), team, active, post.building) {
                         let name = self.team_names.get(by as usize).map_or("", String::as_str);
-                        let line = super::hud_feed::fill(self.strings.get(key).map(String::as_str), &[name, &post.label]);
+                        let template = self.strings.get(key).or_else(|| self.strings.get(super::post_names::template_2005(key))).map(String::as_str);
+                        let line = super::hud_feed::fill(template, &[name, &post.label]);
                         self.feed.message(&mut bridge.hud_model, &line, self.radar.color_relation(receiver.own.team, by as usize));
+                        let sequence = self.post_changes.last().map_or(0, |c| c.sequence.wrapping_add(1));
+                        if self.post_changes.len() == POST_CHANGES_KEPT {
+                            self.post_changes.remove(0);
+                        }
+                        self.post_changes.push(PostChange {
+                            sequence,
+                            tick: field.row[r::TICK].max(0.) as u32,
+                            team: by,
+                            captured: key == "game.infomsg.captured",
+                            post: post.label.clone(),
+                        });
                     }
                     post.row[P::TEAM] = bytes[2] as f64;
                     post.row[P::TOWARD] = bytes[3] as f64;
@@ -1363,7 +1654,8 @@ impl Hud {
                 self.own_summary.phase = bytes[9];
                 self.own_summary.class_id = u16::from_le_bytes([bytes[10], bytes[11]]);
                 self.own_summary.post_id = u16::from_le_bytes([bytes[12], bytes[13]]);
-                self.own_summary.spawned_once = bytes[14] != 0;
+                (self.own_summary.spawned_once, self.own_summary.spawn_protected) =
+                    decode_own_spawn_flags(bytes[14]);
                 self.own_summary.ended = bytes[15] != 0;
                 self.own_summary.dead_time = f64::from_le_bytes(bytes[16..24].try_into().unwrap());
                 let mut at = 24usize;
@@ -1410,6 +1702,7 @@ impl Hud {
                     let label = &classes.iter().find(|(id, _)| *id == hull[r::CLASS_ID] as usize).unwrap().1;
                     if post.label != *label {
                         post.label.clone_from(label);
+                        post.map.clone_from(label);
                         post.row[P::LABEL] = bridge.hud_model_text(label, true) as f64;
                     }
                     if let Some(meta) = self.post_meta.get_mut(i) {
@@ -1536,21 +1829,35 @@ impl Hud {
             }
         }
         x[H::BATTLE] = 1.;
+        let life = receiver.own.alive.then_some((receiver.own.id, receiver.own.generation));
+        let server_protected = life
+            .filter(|&cur| {
+                self.own_summary.valid
+                    && (f64::from(self.own_summary.unit_id), f64::from(self.own_summary.generation)) == cur
+            })
+            .map(|_| self.own_summary.spawn_protected);
+        x[H::SPAWN_PROTECTION] = self.spawn_countdown.left(
+            receiver.spawn_protection,
+            life,
+            receiver.own.tick,
+            receiver.opening_spawn,
+            server_protected,
+        );
         x[H::COUNTDOWN] = self.countdown;x[H::LOSING]=self.losing as u8 as f64;x[H::GAME_OVER]=self.game_over as u8 as f64;
-        // The banner starts at onOver and survives the seven-second end
-        // sequence. The board takes over only when finished is published.
+        // The 2004 game starts its end display (the VICTORY or DEFEAT picture), the end music and
+        // the seven-second end sequence together, at game over (two seconds after the battle is
+        // decided): the banner showed from the decision, two seconds ahead of its music. It stays
+        // until the board takes over (finished).
         let defeat = self.loser == receiver.own.team;
+        let shown = self.game_over && !self.finished;
         bridge.hud_model_observe(
             C::BANNER,
-            if self.over && !self.finished {
-                self.end_labels[defeat as usize] as f64
-            } else {
-                0.
-            },
+            if shown { self.end_labels[defeat as usize] as f64 } else { 0. },
             // HudModel color IDs differ from the signed team relation:
             // enemy is 2 (red), friendly is 1 (green).
             if defeat { 2. } else { 1. },
-            0.,
+            // The picture, drawn instead of the words where there is one.
+            if shown { f64::from(self.end_picture) } else { 0. },
             0.,
         );
         let x = &mut bridge.hud_model.input;
@@ -1607,7 +1914,6 @@ impl Hud {
         self.aimed = [None; 2];
         self.locks = [None; 2];
         self.seat_weapons = [None; 2];
-        let in_hull = receiver.own.mount.is_some() && receiver.own.mount_kind == k::VEHICLE;
         let mut any = false;
         self.scope = 0;
         self.scope_weapon = None;
@@ -1719,42 +2025,9 @@ impl Hud {
                 any = true;
             }
         }
-        // The weapons of the ground hull seat he holds (pilot or gunner, local
-        // or online): mounted definitions alone (id > infantry_weapons), the
-        // first of each trigger, as a seat selects none.
-        if in_hull {
-            for weapon in prediction.weapons() {
-                let def_id = weapon.def.0 as usize;
-                if def_id <= self.infantry_weapons {
-                    continue;
-                }
-                let Some(def) = self.weapons.get(def_id - 1) else {
-                    continue;
-                };
-                if def.channel >= 2 {
-                    continue;
-                }
-                let slot = &mut self.seat_weapons[def.channel];
-                if slot.is_some() {
-                    continue;
-                }
-                *slot = Some(SeatWeapon {
-                    definition: weapon.def.0,
-                    clip: weapon.clip,
-                    reserve: weapon.reserve,
-                    bottomless: weapon.bottomless,
-                    heats: def.row[W::HEAT_PER_SHOT] > 0.,
-                    heat: weapon.heat,
-                    overheated: weapon.overheated,
-                    wait: weapon.wait,
-                    shot_delay: def.row[W::SHOT_DELAY],
-                    reload_left: weapon.reload_left,
-                    reload_time: def.row[W::RELOAD_TIME],
-                    charging: weapon.charging,
-                    charge: weapon.charge,
-                });
-            }
-        }
+        // The weapons of the ground hull or turret seat held (pilot or gunner, local
+        // or online): mounted definitions alone (id > infantry_weapons), one per trigger.
+        self.collect_seat_weapons(receiver, prediction.weapons());
         let flight = flight_status(&receiver.own);
         for (at, value) in [
             H::FLIGHT_PILOT,
@@ -1901,6 +2174,9 @@ impl Hud {
                 point.is_some_and(|p| p.project_x), x[H::MARKER], x[H::MARKER_X], x[H::MARKER_Y],
                 self.locks[channel].map(|lock| (lock.key, (lock.progress * 100.).round() / 100.)),
             );
+        }
+        if let Some(reticles) = self.sharp.as_mut() {
+            reticles.frame(bridge, self.size);
         }
         if self.auto_build {
             bridge.hud_model_update();
@@ -2162,6 +2438,153 @@ fn flight_status(own: &super::receiver::Own) -> [f64; 4] {
     [1., state, warning, own.flight_can_land as u8 as f64]
 }
 
+/// The host's spawn protection on the player's HUD: the whole seconds left (the host's seconds
+/// less the whole seconds gone, as the 2004 HUD counts them), counted in the server's own ticks
+/// from an opening state that shows the soldier's life alive here (never by this computer's
+/// frame clock, so a hitch or a slow frame never stretches it). Only a life this HUD saw begin
+/// is counted: after a reconnect into a living soldier the protection may long be over, so it
+/// shows none. The server decides the damage; this is only what the player sees.
+fn decode_own_spawn_flags(byte: u8) -> (bool, bool) {
+    ((byte & 1) != 0, (byte & 2) != 0)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SpawnCountdown {
+    life: Option<(f64, f64)>,
+    /// The server tick of an opening state showing this life, when this HUD saw it begin.
+    from: Option<f64>,
+    /// Whether this HUD has seen the player without a living soldier (so the next life is new).
+    primed: bool,
+    /// The server tick of the last state showing his previous life alive.
+    seen: f64,
+}
+
+/// A new life that follows the last living state of the one before within this many server ticks replaced
+/// that soldier in place (a change of unit at a post): no respawn is that quick.
+const REPLACED_WITHIN: f64 = 30.;
+
+impl SpawnCountdown {
+    fn left(
+        &mut self,
+        seconds: u8,
+        life: Option<(f64, f64)>,
+        tick: f64,
+        opening_spawn: Option<((f64, f64), f64)>,
+        server_protected: Option<bool>,
+    ) -> f64 {
+        let Some(life) = life else {
+            (self.life, self.from, self.primed) = (None, None, true);
+            return 0.;
+        };
+        if self.life != Some(life) {
+            let replaced = self.life.is_some() && tick - self.seen <= REPLACED_WITHIN;
+            self.from = match opening_spawn {
+                Some((opening_life, at)) if opening_life == life => Some(at),
+                // His soldier replaced in place: the server's protection runs on from its own start.
+                _ if replaced => self.from,
+                _ => (self.primed || self.life.is_some()).then_some(tick),
+            };
+            self.life = Some(life);
+        }
+        self.seen = tick;
+        if server_protected == Some(false) {
+            self.from = None;
+            return 0.;
+        }
+        match self.from.filter(|_| seconds > 0) {
+            Some(from) => (f64::from(seconds) - ((tick - from).max(0.) / 60.).floor()).max(0.),
+            None => 0.,
+        }
+    }
+}
+
+#[cfg(test)]
+mod spawn_countdown_tests {
+    use super::SpawnCountdown;
+
+    // Off shows nothing; on, a new life counts 5, 4, ... down to 0 a second of server ticks at a
+    // time, and the next life starts again; a life already running when this HUD sees the player
+    // without an opening autoSpawn welcome (a reconnect) shows none; an opening autoSpawn life
+    // counts down from the welcome's spawn tick; when the server reports protection ended
+    // (`Some(false)`), the countdown drops to 0 immediately for the rest of that life.
+    #[test]
+    fn a_new_life_counts_the_hosts_seconds_down() {
+        let mut c = SpawnCountdown::default();
+        assert_eq!(c.left(5, None, 100., None, None), 0.);
+        assert_eq!(c.left(0, Some((1., 1.)), 110., None, Some(false)), 0.);
+        let mut c = SpawnCountdown::default();
+        assert_eq!(c.left(5, None, 100., None, None), 0.);
+        assert_eq!(c.left(5, Some((1., 1.)), 110., None, Some(true)), 5.);
+        assert_eq!(c.left(5, Some((1., 1.)), 169., None, Some(true)), 5.);
+        assert_eq!(c.left(5, Some((1., 1.)), 170., None, Some(true)), 4.);
+        assert_eq!(c.left(5, Some((1., 1.)), 409., None, Some(true)), 1.);
+        assert_eq!(c.left(5, Some((1., 1.)), 410., None, Some(false)), 0.);
+        assert_eq!(c.left(5, None, 500., None, None), 0.);
+        assert_eq!(c.left(5, Some((1., 2.)), 600., None, None), 5.);
+        // The next life straight after this one, without a frame between, is new as well.
+        assert_eq!(c.left(5, Some((1., 3.)), 900., None, Some(true)), 5.);
+        let mut reconnected = SpawnCountdown::default();
+        assert_eq!(reconnected.left(5, Some((1., 1.)), 5000., None, Some(true)), 0., "a reconnect into a running life");
+        assert_eq!(reconnected.left(5, Some((1., 1.)), 5060., None, Some(true)), 0.);
+        assert_eq!(reconnected.left(5, Some((1., 2.)), 6000., None, Some(true)), 5., "its next life counts");
+
+        // An autoSpawn server places the player straight onto the field at welcome tick 100:
+        // the opening life counts down from tick 100 even when the opening snapshot arrives alive.
+        let opening = Some(((1., 1.), 100.));
+        let mut auto_live = SpawnCountdown::default();
+        assert_eq!(auto_live.left(5, Some((1., 1.)), 108., opening, Some(true)), 5.);
+        assert_eq!(auto_live.left(5, Some((1., 1.)), 159., opening, Some(true)), 5.);
+        assert_eq!(auto_live.left(5, Some((1., 1.)), 160., opening, Some(true)), 4.);
+        assert_eq!(auto_live.left(5, Some((1., 1.)), 400., opening, Some(false)), 0.);
+        assert_eq!(auto_live.left(5, Some((1., 2.)), 600., opening, None), 5., "next life uses its own tick");
+
+        // Even if a HUD frame ran before the opening snapshot arrived, the opening autoSpawn life
+        // still anchors to the welcome's spawn tick rather than the later snapshot tick.
+        let mut auto_early_frame = SpawnCountdown::default();
+        assert_eq!(auto_early_frame.left(5, None, 0., opening, None), 0.);
+        assert_eq!(auto_early_frame.left(5, Some((1., 1.)), 165., opening, Some(true)), 4.);
+    }
+
+    #[test]
+    fn server_ended_protection_clears_countdown_immediately_and_restarts_next_life() {
+        assert_eq!(super::decode_own_spawn_flags(0), (false, false));
+        assert_eq!(super::decode_own_spawn_flags(1), (true, false));
+        assert_eq!(super::decode_own_spawn_flags(3), (true, true));
+        let mut c = SpawnCountdown::default();
+        assert_eq!(c.left(10, None, 100., None, None), 0.);
+        assert_eq!(c.left(10, Some((4., 1.)), 110., None, None), 10.);
+        assert_eq!(c.left(10, Some((4., 1.)), 140., None, Some(true)), 10.);
+        // Server clears protection on attack (own spawn summary bit 1 drops to 0).
+        assert_eq!(c.left(10, Some((4., 1.)), 141., None, Some(false)), 0.);
+        // Stays 0 for the rest of that life even if a later frame has no fresh summary.
+        assert_eq!(c.left(10, Some((4., 1.)), 142., None, None), 0.);
+        // Next life starts a fresh countdown.
+        assert_eq!(c.left(10, None, 300., None, None), 0.);
+        assert_eq!(c.left(10, Some((4., 2.)), 360., None, Some(true)), 10.);
+    }
+
+    // A change of unit at a post replaces the soldier alive within a tick or two: the count runs on from his
+    // spawn (the server carries his protection), it never starts again; a change after it ran out shows none.
+    #[test]
+    fn a_change_at_a_post_does_not_start_the_count_again() {
+        let mut c = SpawnCountdown::default();
+        assert_eq!(c.left(10, None, 100., None, None), 0.);
+        assert_eq!(c.left(10, Some((1., 1.)), 110., None, None), 10.);
+        assert_eq!(c.left(10, Some((1., 1.)), 230., None, None), 8.);
+        assert_eq!(c.left(10, Some((1., 2.)), 232., None, None), 8., "changed: the count runs on");
+        assert_eq!(c.left(10, Some((1., 2.)), 470., None, None), 4.);
+        assert_eq!(c.left(10, Some((1., 3.)), 471., None, None), 4., "changed again");
+        assert_eq!(c.left(10, Some((1., 3.)), 900., None, None), 0.);
+        assert_eq!(c.left(10, Some((1., 4.)), 901., None, None), 0., "changed after the protection: none");
+        // A death and a new spawn still counts again.
+        assert_eq!(c.left(10, None, 1200., None, None), 0.);
+        assert_eq!(c.left(10, Some((1., 5.)), 1500., None, None), 10.);
+        // The server says he attacked: none for the rest of the life, also across a change.
+        assert_eq!(c.left(10, Some((1., 5.)), 1560., None, Some(false)), 0.);
+        assert_eq!(c.left(10, Some((1., 6.)), 1561., None, None), 0.);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2170,7 +2593,7 @@ mod tests {
         let capture = bfe_content::json::parse(r#"{"type":"box","center":[0,0,0],"size":[4,4,4]}"#).unwrap();
         let mut row = [0.; P::WORDS];
         row[P::ACTIVE] = 1.;
-        let mut post = Post { id: 1, row, label: String::new(), region: Some(bfe_content::regions::build_region(&capture)),
+        let mut post = Post { id: 1, row, label: String::new(), map: String::new(), region: Some(bfe_content::regions::build_region(&capture)),
             counts: [[0.; PC::WORDS]; 8], count: 0, building: true, seen: None, mobile: None };
         assert!(post.holds([0.5, 0.5, 0.5]));
         assert!(!post.holds([9., 0., 0.]));
@@ -2527,7 +2950,7 @@ mod heading_tests {
         row[P::ACTIVE] = 1.;
         row[P::TEAM] = 2.;
         row[P::NEUTRALIZE] = 0.25;
-        hud.posts.push(Post { id: 1, row, label: String::new(), region: Some(bfe_content::regions::build_region(&capture)),
+        hud.posts.push(Post { id: 1, row, label: String::new(), map: String::new(), region: Some(bfe_content::regions::build_region(&capture)),
             counts: [[0.; PC::WORDS]; 8], count: 0, building: false, seen: None, mobile: None });
         let inside = [0.5, 0.5, 0.5];
         // An enemy post drains its owner's colour as he neutralises it; outside it, or in his own post, nothing.
@@ -2605,6 +3028,7 @@ mod heading_tests {
             max_health: Vec::new(),
             unit_defs: Vec::new(),
             countdown: 0.,
+            spawn_countdown: super::SpawnCountdown::default(),
             losing: false,
             over: false,
             game_over: false,
@@ -2619,8 +3043,10 @@ mod heading_tests {
             own_summary: super::HudOwnSummary::default(),
             auto_build: false,
             flight_key: String::new(),
+            use_key: String::new(),
             scope: 0,
             scope_weapon: None,
+            sharp: None,
             zoom_first_person: false,
             scoped: false,
             reticle_at: [0., 0.],
@@ -2630,12 +3056,14 @@ mod heading_tests {
             aimed_building: None,
             feed: super::super::hud_feed::Feed::new(super::super::hud_feed::Tables::default()),
             team_names: Default::default(),
+            post_changes: Vec::new(),
             targets: super::super::hud_target::Targets::new(Vec::new(), Vec::new()),
             reticles: Vec::new(),
             target_icons: Vec::new(),
             aimed: [None, None],
             locks: [None, None],
             seat_weapons: [None, None],
+            gunner_yaw: None,
             infantry_weapons: 0,
             no_enter: Vec::new(),
             enterable_mount: None,
@@ -2646,6 +3074,7 @@ mod heading_tests {
             buildings: Vec::new(),
             building_classes: Vec::new(),
             repair_icon: 0,
+            end_picture: 0,
         }
     }
 
@@ -2698,10 +3127,66 @@ mod heading_tests {
         hud.mounts[0].has_energy = false;
         assert_eq!(hud.ground_seat(&receiver).and_then(|s| s.boost), None);
 
-        // Turret and on-foot return None.
+        // A turret whose record has not come, and on foot, return None.
         receiver.own.mount_kind = k::TURRET;
         assert!(hud.ground_seat(&receiver).is_none());
         receiver.own.mount = None;
+        assert!(hud.ground_seat(&receiver).is_none());
+    }
+
+    #[test]
+    fn a_manned_turret_is_a_seat_with_its_health_place_aim_and_weapon() {
+        use super::{k, r, Receiver, W};
+        let mut hud = empty_hud();
+        hud.infantry_weapons = 1;
+        hud.weapons.push(super::Weapon { row: [0.; W::WORDS], channel: 0, scope: 0, scope_name: String::new(), sniper_scope: false, zoom_first_person: false });
+        let mut turret_row = [0.; W::WORDS];
+        turret_row[W::SHOT_DELAY] = 1.5;
+        hud.weapons.push(super::Weapon { row: turret_row, channel: 0, scope: 0, scope_name: String::new(), sniper_scope: false, zoom_first_person: false });
+        hud.targets = super::super::hud_target::Targets::new(Vec::new(), vec![(0, [99., 0., 99.], 4.), (3, [10., 2., -40.], 4.)]);
+        hud.mounts.push(super::MountHud { kind: k::TURRET as f64, source: 0, health: 500., icon: 0, target_icon: 0, seats: vec![], seat_keys: vec![],
+            has_energy: false, energy_bar: 0. });
+        hud.mounts.push(super::MountHud { kind: k::TURRET as f64, source: 3, health: 4000., icon: 0, target_icon: 0, seats: vec![], seat_keys: vec![],
+            has_energy: false, energy_bar: 0. });
+        hud.gunner_yaw = Some(1.2);
+        let mut receiver = Receiver::new(serde_json::Value::Null);
+        receiver.own.alive = true;
+        receiver.own.id = 1.;
+        receiver.own.position = [1., 2., 3.];
+        receiver.own.mount = Some((5, 1, 0));
+        receiver.own.mount_kind = k::TURRET;
+        let weapon = bfe_sim::gen::Weapon { def: bfe_sim::store::DefId(2), clip: 1., reserve: f64::INFINITY, bottomless: true, ..Default::default() };
+        hud.collect_seat_weapons(&receiver, [weapon]);
+        let mut row = [0.; r::STRIDE];
+        row[r::KIND] = k::TURRET as f64;
+        row[r::ID] = 5.;
+        row[r::GENERATION] = 1.;
+        row[r::BUILDING] = 3.;
+        row[r::HEALTH] = 3000.;
+        receiver.insert_fact(k::TURRET, row);
+        let seat = hud.ground_seat(&receiver).expect("a manned turret is a seat");
+        assert_eq!(seat.hull, (5, 1));
+        assert!((seat.health - 0.75).abs() < 1e-12);
+        assert_eq!(seat.position, [10., 2., -40.]);
+        assert_eq!(seat.yaw, 1.2);
+        // One seat, so no seating chart and no seat-change hint; no boost.
+        assert_eq!((seat.seats, seat.boost), (0, None));
+        assert_eq!(seat.weapons[0].map(|w| w.definition), Some(2));
+        // Hostile NaN health and negative/NaN building never produce NaN or match building 0.
+        for bad_building in [-1., f64::NAN] {
+            let mut bad = row;
+            bad[r::ID] = 6.;
+            bad[r::BUILDING] = bad_building;
+            bad[r::HEALTH] = f64::NAN;
+            receiver.insert_fact(k::TURRET, bad);
+            receiver.own.mount = Some((6, 1, 0));
+            let s = hud.ground_seat(&receiver).expect("hostile turret row still yields finite seat");
+            assert_eq!(s.health, 0.);
+            assert_eq!(s.position, [1., 2., 3.]);
+        }
+        // A dead gunner has no seat.
+        receiver.own.mount = Some((5, 1, 0));
+        receiver.own.alive = false;
         assert!(hud.ground_seat(&receiver).is_none());
     }
 }

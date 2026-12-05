@@ -43,27 +43,20 @@ pub fn ai_world_begin_in(w:&mut World)->u32 {
 }
 
 /// Native Battlefront II admission uses the same roster and settings row.
-pub(crate) fn ai_world_begin_swbf2(w: &mut World, sectors: Option<&bfe_content::Value>, doors: &[usize], classes: &[bfe_content::defs::ClassDef]) -> Result<u32, String> {
+pub(crate) fn ai_world_begin_swbf2(w: &mut World, _sectors: Option<&bfe_content::Value>, _doors: &[usize], _classes: &[bfe_content::defs::ClassDef]) -> Result<u32, String> {
     use crate::gen::AiWorldSetup;
     if w.ai.battle().is_some() { return Err("AI battle already admitted".into()); }
     let (words, heap) = w.sim.calls.args();
     let input = AiWorldSetup::take(words, heap);
     let navigation = super::load::Navigation::read_swbf2(&input.navigation)?;
     let crate::ai::nav::route::MapNavigation { common: nav, mut swbf2 } = navigation;
-    let mut nav = nav;
     if let Some(state) = &mut swbf2 {
         state.clearance.prepare();
         if let Some((epoch, order, flags)) = super::live::collision_snapshot(w) {
             state.clearance.observe_order(epoch, order, flags);
         }
-        if let Some(graph) = &state.graph {
-            let (floors, probe) = super::walk::survey_map(w, nav.source.get("bounds"), sectors, doors, classes, graph, &mut nav.barriers)?;
-            state.floors = floors;
-            state.floors.warm(graph, &mut nav.barriers);
-            w.ai.ground_probe = Some(Box::new(probe));
-        } else {
-            w.ai.ground_probe = Some(Box::new(super::walk::GroundSurvey::new(w, nav.source.get("bounds")).probe));
-        }
+        let _ = super::live::supported_floor(w, crate::ai::nav::math::Vec3::default(), 1.0, 2.0);
+        w.ai.ground_probe = Some(Box::new(super::walk::GroundProbe::new(w)));
     }
     let sizes = &input.settings.capacity;
     let capacity = sizes.registry as usize + sizes.characters as usize + sizes.controls as usize;
@@ -131,14 +124,14 @@ pub(crate) fn native_phase_in<const GOALS: bool>(w:&mut World)->u32 {
 }
 
 /// The 2005 game's AI auto balance, recomputed at every AI update of a 2005 Classic battle with
-/// one human team (00439470): the offsets the mission's mode, points and reinforcement counts
-/// give (`difficulty::auto_balance`), 0 otherwise. Enhanced bots and 2004 battles keep theirs.
+/// one human team: the offsets the mission's mode, points and reinforcement counts
+/// give (`difficulty::auto_balance`), 0 otherwise. Enhanced 2005 bots take it too; 2004 battles keep theirs.
 fn auto_balance_swbf2(w:&mut World) {
     use crate::ai::control::difficulty::{auto_balance,BalanceInputs,FlagMode};
     use crate::battle::rules::events::Reinforcements;
     let Some((p1,p2))=w.ai.battle().and_then(|b|{
         let d=b.settings.difficulty.borrow();
-        (d.swbf2&&!d.enhanced).then(||(d.is_player_team(1.0),d.is_player_team(2.0)))
+        d.swbf2.then(||(d.is_player_team(1.0),d.is_player_team(2.0)))
     }) else {return};
     let offsets=if p1==p2 {(0,0)} else {
         w.mission_view().map_or((0,0),|view|{
@@ -336,6 +329,11 @@ pub fn ai_world_roster_in(w:&mut World)->u32 {
         || !w.sim.store.battle.characters.is_empty() {return 0;}
     let (words,heap)=w.sim.calls.args();let input=crate::gen::AiRosterSetup::take(words,heap);
     let mut program=super::initial::Program::read(&input,&mut w.sim.strings);
+    for (team, names) in w.battle.mission_bot_names.drain(..) {
+        program.naming.teams[team] = Some(names);
+    }
+    // A scripted (2005) mission is installed before its roster: its characters keep their names.
+    let own_names=w.has_mission();
     let teams=crate::ai::control::world::TeamTable {
         relations:program.spawning.teams.iter().map(|team|Some(team.relations.iter().map(|value|*value as f64).collect())).collect(),
         factions:program.spawning.teams.iter().map(|team|team.faction).collect(),alliances:Vec::new(),
@@ -351,6 +349,7 @@ pub fn ai_world_roster_in(w:&mut World)->u32 {
             let facts=rows.state.bindings.facts(row_buildings!(rows));
             let world_id = crate::units::f3::collision_world_in(&rows.w.units);
             let mut world=super::initial::Native::new(&mut rows.w.sim.store,&input,&facts, &mut rows.w.collision, &mut rows.w.movement, &rows.w.fleet, world_id);
+            if own_names {world=world.keeping_own_names();}
             super::initial::begin(row_store_mut!(rows),&mut program,&mut rows.state.population,&mut battle.runtime.random,
                 &battle.runtime.core.teams,&facts,battle.runtime.core.options.bind.enhanced,&mut rows.w.sim.strings,&mut world);
         });

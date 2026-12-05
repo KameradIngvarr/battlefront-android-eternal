@@ -23,8 +23,6 @@ pub trait UnitsWorld {
 
     /// cast(origin, direction, far, hit): the first hit within `far`.
     fn cast(&mut self, origin: &Vector3, direction: &Vector3, far: f64) -> Option<CastHit>;
-    /// Whether a sphere of `radius` at `center` overlaps solid soldier collision geometry.
-    fn overlaps_sphere(&mut self, _center: [f64; 3], _radius: f64) -> bool { false }
     /// CollisionWorld.gather visits triangles in polygon order, each with
     /// whether its polygon belongs to a moving body and the polygon's id
     /// (unique in a gather). Consumers borrow each triangle during the
@@ -97,6 +95,8 @@ pub trait UnitsWorld {
     /// `None` for 2004 (`GameFamily::Swbf1`), which runs the legacy fixed box.
     fn carried_in_space(&self, _slot: u32, _life: f64) -> bool { false }
     fn map_world_bounds(&self) -> Option<super::damage::MapWorldBounds> { None }
+    /// Whether this spawn places the body at exact feet with no downward raycast (a change of unit at a post).
+    fn exact_spawn(&self) -> bool { false }
     /// remove()'s onRemoved: the factory takes the body back into its
     /// class's pool (UnitFactory.release).
     fn release(&mut self, id: u32, unit: &Unit);

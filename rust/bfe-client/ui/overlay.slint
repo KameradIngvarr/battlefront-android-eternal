@@ -32,8 +32,15 @@ import {
     BattleScorePlayerModel,
     BattleStatLineModel,
     BattlePauseActionModel,
+    CountMotionModel,
     BattleScreen,
-    BattleModalScreen
+    BattleModalScreen,
+    Stats2Model,
+    Stats2Row,
+    Stats2Team,
+    Stats2Rect,
+    Stats2Column,
+    BoardPlan
 } from "screens/battle.slint";
 import {
     MpModel,
@@ -83,7 +90,14 @@ export {
     BattlePinModel,
     BattleScorePlayerModel,
     BattleStatLineModel,
-    BattlePauseActionModel
+    BattlePauseActionModel,
+    Stats2Model,
+    Stats2Row,
+    Stats2Team,
+    Stats2Rect,
+    Stats2Column,
+    BoardPlan,
+    CountMotionModel
 } from "screens/battle.slint";
 export { IaModel } from "screens/ia.slint";
 export { ModsModel, ModRowItem, ModCardItem, ModFact, ModStep } from "screens/mods.slint";
@@ -108,6 +122,8 @@ export component GameUi inherits Window {
     changed width => { Theme.viewport-width = root.width; }
     changed height => { Theme.viewport-height = root.height; }
 
+    // The window's fade through black between menus, loading screen and battle (0 clear, 1 black).
+    in property <float> curtain: 0;
     in property <bool> replays-open;
     in property <[ReplayEntryItem]> replay-entries;
     in property <int> replay-selected;
@@ -180,6 +196,12 @@ export component GameUi inherits Window {
 
     in property <bool> popup-open: false;
     in property <string> popup-message: "";
+    in property <string> popup-notes-title: "";
+    in property <[string]> popup-notes-new: [];
+    in property <[string]> popup-notes-fixes: [];
+    in property <string> popup-notes-footer: "";
+    in property <int> popup-scroll-tick: 0;
+    in property <length> popup-scroll-delta: 0px;
     in property <string> popup-accept-label: "OK";
     in property <string> popup-middle-label: "";
     in property <string> popup-cancel-label: "";
@@ -458,6 +480,12 @@ export component GameUi inherits Window {
             x: 0px; y: 0px; width: parent.width; height: parent.height;
             background: Theme.popup-backdrop.transparentize(root.popup-open ? 1 - Motion.popup-fade : Motion.popup-out);
             message: root.popup-message;
+            notes-title: root.popup-notes-title;
+            notes-new: root.popup-notes-new;
+            notes-fixes: root.popup-notes-fixes;
+            notes-footer: root.popup-notes-footer;
+            scroll-tick: root.popup-scroll-tick;
+            scroll-delta: root.popup-scroll-delta;
             accept-label: root.popup-accept-label;
             middle-label: root.popup-middle-label;
             cancel-label: root.popup-cancel-label;
@@ -546,5 +574,9 @@ export component GameUi inherits Window {
         border-radius: 6px; border-width: 2px; border-color: #fff;
         background: #15202caa;
     }
-
+    // Last, so it covers every screen and dialog; not in the pass under a modal's blur.
+    if root.curtain > 0.001 && root.render-pass != 1: Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: rgba(0, 0, 0, min(1, root.curtain));
+    }
 }

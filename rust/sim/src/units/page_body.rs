@@ -29,15 +29,9 @@ pub(crate) mod module {
         let[x,y,z]=input.position;
         // Droideka.spawn's grounding and shield reset are shared with the
         // canonical unit body. No probe vector or hit object belongs to JS.
-        body.spawn_clear_with(
-            w,
-            x,
-            y,
-            z,
-            input.yaw,
-            |w, p, d, far| spawn_cast(w, world, p, d, far),
-            |w, c, r| super::super::native::overlaps_sphere_in(w, world as usize, c, r),
-        );
+        body.spawn_with(x,y,z,input.yaw,|p,d,far|{
+            spawn_cast(w,world,p,d,far)
+        });
         // Native Unit.spawn enters deployed mode and resets interpolation.
         // The screen sends the two animator reset commands after publication.
         let out=DroidekaSpawnOutput{position:body.position,previous:body.position,settled:body.position,
@@ -52,15 +46,9 @@ pub(crate) mod module {
         let (row, heap) = w.sim.calls.args(); let input = BodySpawn::take(row, heap);
         let mut body = Soldier::default(); body.jet.recharge = input.recharge;
         let [x,y,z] = input.position;
-        body.spawn_clear_with(
-            w,
-            x,
-            y,
-            z,
-            input.yaw,
-            |w, p, d, far| spawn_cast(w, world, p, d, far),
-            |w, c, r| super::super::native::overlaps_sphere_in(w, world as usize, c, r),
-        );
+        body.spawn_with(x,y,z,input.yaw, |p,d,far| {
+            spawn_cast(w,world,p,d,far)
+        });
         // The old exact-correction schema carries the probe origin even
         // though native movement does not read that overwritten scratch.
         let out = BodySpawnOutput { position:body.position, previous:body.previous, settled:body.settled,

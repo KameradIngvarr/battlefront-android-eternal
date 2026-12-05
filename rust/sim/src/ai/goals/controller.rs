@@ -21,6 +21,7 @@
 //! How a bot finds its next enemy, how far guards stand from their subject,
 //! and every distance and cadence below are this engine's choices.
 
+mod seekers;
 mod soldiers;
 pub use soldiers::SoldierInputs;
 
@@ -83,6 +84,12 @@ const PATROL_LEG: f64 = 6.0;
 const REROUTE: f64 = 3.0;
 /// Seconds between refreshes of the goals' subjects (their positions).
 const SUBJECT_CHECK: f64 = 0.5;
+/// Enhanced Conquest: seconds between a side's reports of where its players
+/// and soldiers are.
+const SEEKER_REPORT: f64 = 4.0;
+/// Enhanced Conquest: a soldier sent farther than this keeps walking while it
+/// shoots; nearer, it stops to fight as usual.
+const TRAVEL_RANGE: f64 = 35.0;
 /// Passes between new lookups of unchanged goal arguments (half a second at
 /// 60 Hz), so a rebuilt named object is found again.
 const RESOLVE_PASSES: u32 = 30;
@@ -182,6 +189,12 @@ impl Pursuit {
 
 #[derive(Clone, Debug)]
 struct Bot {
+    /// Enhanced Conquest: where the last team report sent this soldier, if anywhere.
+    approach: Option<Vec3>,
+    /// Enhanced Conquest: it goes after an opposing player.
+    seeks_player: bool,
+    /// Still far from where it was sent: it keeps walking and shoots on the move.
+    travelling: bool,
     /// The unit and its life this record steers.
     life: Option<(UKey, f64)>,
     /// The bot as this pass's freeing walk saw it.
@@ -203,6 +216,7 @@ struct Bot {
     goal: Option<Assigned>,
     attacking: Option<EntRef>,
     next_attack: f64,
+    destroy_sight: bool,
     sample_slot: Option<usize>,
     /// Keeps its course this pass (a flag offense carrying, escorting, or
     /// within reach of a lying flag).
@@ -214,6 +228,9 @@ struct Bot {
 impl Default for Bot {
     fn default() -> Self {
         Bot {
+            approach: None,
+            seeks_player: false,
+            travelling: false,
             life: None,
             view: None,
             team: None,
@@ -231,6 +248,7 @@ impl Default for Bot {
             goal: None,
             attacking: None,
             next_attack: f64::NEG_INFINITY,
+            destroy_sight: false,
             sample_slot: None,
             holds: false,
             aims: false,
@@ -288,6 +306,7 @@ pub struct GoalController {
     subjects: [Option<Subject>; GOAL_SLOTS],
     buildings: [Option<(u32, u32, Option<usize>)>; GOAL_SLOTS],
     subject_at: f64,
+    seekers: seekers::Seekers,
     regions: GoalRegions,
     bots: Vec<Bot>,
     route_budget: RouteBudget,
@@ -323,6 +342,7 @@ impl GoalController {
             subjects: [None; GOAL_SLOTS],
             buildings: [None; GOAL_SLOTS],
             subject_at: f64::NEG_INFINITY,
+            seekers: seekers::Seekers::default(),
             regions: GoalRegions::default(),
             bots: Vec::new(),
             route_budget: RouteBudget::default(),
@@ -372,6 +392,9 @@ impl GoalController {
     }
 
     pub fn set_block_mode(&mut self, mode: BlockMode) { self.soldiers.block = mode; }
+
+    /// Room for the Enhanced Conquest team reports, taken when the goals install.
+    pub(crate) fn reserve_seekers(&mut self, posts: usize, characters: usize) -> Option<()> { self.seekers.reserve(posts, characters) }
 
     /// The goal a bot is linked to.
     pub fn goal_of(&self, character: usize) -> Option<&Goal> { self.assignments.goal_of(character) }
@@ -434,6 +457,8 @@ impl GoalController {
         self.seen.try_reserve_exact(added).ok()?;
         self.soldiers.reserve(characters)?;
         self.assignments.try_reserve(characters)?;
+        // The seekers' lists grow with the roster too (their posts' list keeps its admitted size).
+        self.seekers.reserve(0, characters)?;
         pursuits.resize(pairs, Pursuit::default());
         for bot in 0..old {
             pursuits[bot * characters..bot * characters + old].copy_from_slice(&self.pursuits[bot * old..(bot + 1) * old]);
@@ -498,6 +523,12 @@ impl GoalController {
         if now >= self.subject_at {
             self.subject_at = now + SUBJECT_CHECK;
             self.refresh_subjects(world, table);
+            if core.swbf2_enhanced() && now >= self.seekers.next_check {
+                self.seekers.next_check = now + SEEKER_REPORT;
+                if self.assignments.goals().any(|goal| goal.active && goal.kind == GoalKind::Conquest) {
+                    self.seekers.report(&self.assignments, &mut self.bots, &mut core, world);
+                }
+            }
         }
         // First the wave's departures, then its vacancies.
         for character in 0..characters {
@@ -673,6 +704,7 @@ impl GoalController {
         bot.plan = Plan::Idle;
         bot.next_pick = now;
         bot.next_check = now;
+        bot.destroy_sight = false;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -682,7 +714,29 @@ impl GoalController {
     ) {
         let goal = *self.assignments.goal(link.slot).expect("assigned goal");
         self.change_goal(core, world, character, view, Some(link), now);
-        let base = match (goal.kind, world.character(character).objective) {
+        if goal.kind == GoalKind::Conquest && !view.mounted {
+            if let Some(to) = self.bots[character].approach {
+                core.set_base(view.ci, Base::Wait);
+                if now >= self.bots[character].next_check {
+                    self.bots[character].next_check = now + SUBJECT_CHECK;
+                    let position = world.unit_scalars(view.unit).position;
+                    self.bots[character].travelling = horizontal(position, to) > TRAVEL_RANGE;
+                    self.steer(core, world, character, view, Some(to), None);
+                }
+                self.bots[character].holds = self.bots[character].travelling;
+                self.bots[character].aims = true;
+                return;
+            }
+        }
+        let mut objective = world.character(character).objective;
+        if goal.kind == GoalKind::Conquest
+            && objective.is_none()
+            && world.rows.state.navigation.nav.swbf2.is_some()
+        {
+            let mut draws = world.random.share();
+            objective = core.request_objective(world, &mut draws, view.ci, false);
+        }
+        let base = match (goal.kind, objective) {
             (GoalKind::Conquest, Some(post)) => Base::Objective(post),
             _ => Base::Wait,
         };
@@ -939,10 +993,7 @@ impl GoalController {
                 }
                 let hub_idx = chosen?;
                 let hub = &graph.hubs[hub_idx];
-                let floor = swbf2
-                    .floors
-                    .hub_floor_point(hub_idx, Draws::b_uniform(world.random))
-                    .unwrap_or_else(|| hub.pos());
+                let floor = hub.pos();
                 Some((hub.pos(), hub.radius, floor))
             });
         if let Some((center, hub_radius, floor)) = selected {
@@ -1339,16 +1390,36 @@ impl GoalController {
         if self.bots[character].attacking.is_some_and(|t| t != target) {
             // The subject's combat target changed (a rebuilt object).
             self.bots[character].attacking = None;
+            self.bots[character].destroy_sight = false;
+            self.bots[character].next_check = now;
             let mut draws = world.random.share();
             core.cancel_attack(world, &mut draws, view.ci);
         }
-        if horizontal(position, subject.position) < ATTACK_RANGE {
-            if now >= self.bots[character].next_attack && core.attack(view.ci, target) == Attack::Started {
-                self.bots[character].attacking = Some(target);
-                self.bots[character].next_attack = now + ATTACK_RETRY;
+        let dist = horizontal(position, subject.position);
+        if dist < ATTACK_RANGE {
+            let swbf2 = world.rows.state.navigation.nav.swbf2.is_some();
+            let in_sight = if !swbf2 || dist < 4.0 {
+                true
+            } else {
+                if now >= self.bots[character].next_check {
+                    let from = crate::ai::owned::live::origin(world.rows, view.unit);
+                    let to = crate::ai::owned::live::sphere(world.rows, target.unit).center;
+                    self.bots[character].destroy_sight =
+                        crate::ai::owned::live::los(world.rows, &from, &to, Some(view.unit), Some(target.unit));
+                    self.bots[character].next_check = now + 0.5;
+                }
+                self.bots[character].destroy_sight
+            };
+            if in_sight {
+                if now >= self.bots[character].next_attack && core.attack(view.ci, target) == Attack::Started {
+                    self.bots[character].attacking = Some(target);
+                    self.bots[character].next_attack = now + ATTACK_RETRY;
+                }
+                self.steer(core, world, character, view, None, Some(subject.position));
+                return;
             }
-            self.steer(core, world, character, view, None, Some(subject.position));
-            return;
+        } else {
+            self.bots[character].destroy_sight = false;
         }
         self.steer(core, world, character, view, Some(subject.position), None);
     }
@@ -1739,8 +1810,13 @@ mod route_cadence {
         let hubs = vec![
             Swbf2HubInput { name: Some("hub_a".into()), position: [0.0, 0.0, 0.0], radius: 4.0, slots: vec![0.0], weight_counts: [0; 5], weights: Vec::new() },
             Swbf2HubInput { name: Some("hub_b".into()), position: [0.0, 0.0, 120.0], radius: 4.0, slots: vec![0.0], weight_counts: [0; 5], weights: Vec::new() },
+            Swbf2HubInput { name: Some("hub_c".into()), position: [130.0, 0.0, 0.0], radius: 4.0, slots: vec![1.0], weight_counts: [0; 5], weights: Vec::new() },
+            Swbf2HubInput { name: Some("hub_d".into()), position: [136.0, 0.0, 0.0], radius: 4.0, slots: vec![1.0], weight_counts: [0; 5], weights: Vec::new() },
         ];
-        let arcs = vec![Swbf2ArcInput { name: None, start: 0.0, end: 1.0, filter_flags: 1, type_flags: 0 }];
+        let arcs = vec![
+            Swbf2ArcInput { name: None, start: 0.0, end: 1.0, filter_flags: 1, type_flags: 0 },
+            Swbf2ArcInput { name: None, start: 2.0, end: 3.0, filter_flags: 1, type_flags: 0 },
+        ];
         let graph = Swbf2Graph::new(1, &hubs, &arcs, None);
         let swbf2 = Swbf2Nav::new(Some(graph), BarrierToggles::default(), 0);
         arena.w.ai.battle_mut().unwrap().state.navigation.set_swbf2(Box::new(swbf2), 16, 0);

@@ -34,13 +34,20 @@ pub(crate) struct Frame {
 struct Powerup { health: [f64;5], ammo: [f64;5] }
 #[derive(Clone, Copy, Default)]
 struct Supply { add_health: f64, health_effect: StrId, ammo_effect: StrId }
+impl Supply {
+    /// Whether a health power-up heals this class. Only a negative `AddHealth` refuses it; a class with no
+    /// `AddHealth` (read as not a number) or with 0 or more heals, in both games.
+    fn heals(&self) -> bool {
+        self.add_health.is_nan() || self.add_health >= 0.0
+    }
+}
 pub(crate) struct Items {
     classes: Vec<Option<PreparedItem>>,
     powerups: Vec<Powerup>,
     supplies: Vec<Supply>,
     // Items.update keeps its caller's target order through recursive mine
     // blasts. Only identities cross; geometry and supplies stay canonical.
-    targets: Vec<F3ItemTarget>,
+    pub(crate) targets: Vec<F3ItemTarget>,
     drops: Vec<std::rc::Rc<Vec<crate::items::Drop>>>,
     explosions: Vec<Option<crate::store::DefId>>,
     bindings: Vec<Vec<Binding>>,
@@ -131,7 +138,10 @@ impl Items {
         let scale = crate::ordnance::defs::HEALTH_TYPES
             .iter()
             .position(|&name| name == health)
-            .unwrap_or(0);
+            .unwrap_or(
+                // A 2005 auto turret is a building to a blast, as to a round.
+                if definition.base.is("portableturret") { crate::combat::impacts::HealthScale::Building as usize } else { 0 },
+            );
         self.classes[at] = Some(PreparedItem {
             base: row.base,
             pool: row.pool,
@@ -432,6 +442,33 @@ pub(crate) fn unit_sphere(unit: &Unit, model: Option<crate::combat::combat::Mode
     }
 }
 
+/// A 2005 power-up's other gifts to a soldier: its energy, up to his class's, while he has less; its offense and
+/// defense buffs, each while he holds none that lasts longer. Whether he took any.
+fn gifts_in(world_ctx: &mut crate::world::owner::World, r: Ref<Unit>, generation: f64, life: crate::combat::powers::LifeKey, definition: DefId) -> bool {
+    use crate::combat::powers::Buff;
+    let [energy, offense_time, offense, defense_time, defense] = crate::ordnance::module::defs_in(&mut world_ctx.ordnance).item(definition).gifts.clone();
+    let mut took = false;
+    let energy = energy.or_nullish(0.0);
+    if energy.is_finite() && energy > 0.0 {
+        if let Some(infantry) = world_ctx.units.infantry.as_deref_mut() {
+            took |= infantry.give_energy(&mut world_ctx.movement.swbf2, r.slot, r.gen, generation, energy);
+        }
+    }
+    // A buff needs a finite, positive time and a finite multiplier of at least 0; and the battle's powers, whose
+    // tick wears buffs off (a battle whose class powers were refused gives none).
+    let buff = |time: crate::ordnance::defs::Field, value: crate::ordnance::defs::Field| {
+        let (seconds, value) = (time.or_nullish(0.0), value.or_nullish(1.0));
+        (seconds.is_finite() && seconds > 0.0 && value.is_finite() && value >= 0.0).then_some(Buff { seconds, value })
+    };
+    let (offense, defense) = (buff(offense_time, offense), buff(defense_time, defense));
+    if world_ctx.combat.powers.is_some() && (offense.is_some() || defense.is_some()) {
+        let effects = &mut world_ctx.combat.power_effects;
+        effects.reserve(r.slot as usize + 1);
+        took |= effects.give(life, offense, defense, None);
+    }
+    took
+}
+
 // A power-up writes health and reserve ammunition directly. Hull health borrows the existing native death services, preserving
 // the original kill path even for a negative authored health amount.
 pub(crate) fn give_in(world_ctx: &mut crate::world::owner::World, index: usize, definition: DefId, services: Option<super::f3::WorldServices<'_>>) -> bool {
@@ -443,11 +480,11 @@ pub(crate) fn give_in(world_ctx: &mut crate::world::owner::World, index: usize, 
         let unit = world_ctx.sim.store.unit.get_mut(r).unwrap();
         let profile = super::f3::items_in(&mut world_ctx.units).supplies[unit.class_def.0 as usize];
         let amount = amounts.health[scale];
-        let health = amount != 0.0 && !amount.is_nan() && unit.combat.health < unit.combat.max_health && !(profile.add_health < 0.0);
-        if health { unit.combat.health = v8math::min(unit.combat.health + amount,unit.combat.max_health); }
+        let health = amount != 0.0 && amount.is_finite() && unit.combat.health < unit.combat.max_health && profile.heals();
+        if health { unit.combat.health = v8math::max(0.0, v8math::min(unit.combat.health + amount, unit.combat.max_health)); }
         let mut ammo = false;
         let amount = amounts.ammo[scale];
-        if amount != 0.0 && !amount.is_nan() {
+        if amount != 0.0 && amount.is_finite() {
             let defs = crate::combat::module::defs_in(&mut world_ctx.combat);
             for weapon in &mut unit.combat.weapons {
                 let level = weapon.level(defs.weapons.class(weapon.def));
@@ -455,20 +492,23 @@ pub(crate) fn give_in(world_ctx: &mut crate::world::owner::World, index: usize, 
             }
         }
         let p = unit.position(); let position = [p.x,p.y,p.z];
+        let generation = unit.generation;
+        let life_key = crate::combat::powers::LifeKey::of(r, unit);
         if health { F3PowerupEffect {name:profile.health_effect,position}.emit(&mut world_ctx.sim.events); }
         if ammo { F3PowerupEffect {name:profile.ammo_effect,position}.emit(&mut world_ctx.sim.events); }
         if health || ammo { super::f3::changed_in(world_ctx, r); }
-        health || ammo
+        let gifts = gifts_in(world_ctx, r, generation, life_key, definition);
+        health || ammo || gifts
     } else {
         let r = hull.unwrap();
         let scale = super::f3_hulls::health_scale_in(&world_ctx.units, r) as usize;
         let v = world_ctx.sim.store.vehicle.get(r).unwrap();
         let amount = amounts.health[scale];
-        let health = amount != 0.0 && !amount.is_nan() && v.health < v.max_health;
+        let health = amount != 0.0 && amount.is_finite() && v.health < v.max_health;
         let next = v8math::min(v.health + amount,v.max_health);
         if health { super::f3_hulls::mutate_in(world_ctx, r,next,None,services.expect("pickup hull world services")); }
         let amount = amounts.ammo[scale];
-        let ammo = amount != 0.0 && !amount.is_nan() && crate::vehicles::module::f2::firing::supply_in(world_ctx, r,amount,true);
+        let ammo = amount != 0.0 && amount.is_finite() && crate::vehicles::module::f2::firing::supply_in(world_ctx, r,amount,true);
         // givePowerup can change only ammunition on an undamaged hull.
         // Its dirty mounted rows still need the shared outer publication.
         if ammo { crate::vehicles::module::f2::pending_in(&mut world_ctx.fleet); }
@@ -516,6 +556,19 @@ mod tests {
         items.bind(&mut sim, row(3, 1.0, his));
         assert!(items.current(his) && !items.current(stock));
         assert_eq!(items.take(3, 1.0, DefId(2), 0).key, his);
+    }
+
+    #[test]
+    fn a_health_power_up_heals_a_class_without_add_health_and_refuses_only_a_negative_one() {
+        // Admission reads the class's AddHealth as the content's Number(value): absent is not a number.
+        let read = |v: Option<&bfe_content::Value>| Supply { add_health: bfe_content::js::to_number(v), ..Default::default() };
+        let absent = read(None);
+        assert!(absent.add_health.is_nan());
+        assert!(absent.heals(), "a class with no AddHealth heals from a health power-up");
+        for (value, heals) in [(0.0, true), (10.0, true), (-5.0, false)] {
+            let with = read(Some(&bfe_content::Value::Number(value)));
+            assert_eq!(with.heals(), heals, "AddHealth {value}");
+        }
     }
 
     #[test]

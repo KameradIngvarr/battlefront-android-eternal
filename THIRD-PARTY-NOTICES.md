@@ -5,14 +5,15 @@ version 3 only ([LICENSE](LICENSE)). It includes, derives from or bundles the
 third-party work below, each under its own license.
 
 No original game files are included in this repository or in the desktop
-packages. Battlefront Eternal prepares its data from the player's own copy of
-the game, on the player's machine.
+packages. Battlefront Eternal prepares its data from the player's own copies of
+*Star Wars: Battlefront* (2004) and *Star Wars: Battlefront II* (2005), on the
+player's machine.
 
 ## In this repository
 
 | Component | Where | Copyright | License |
 | --- | --- | --- | --- |
-| [Saira](https://github.com/Omnibus-Type/Saira) typeface | `rust/bfe-client/assets/fonts/saira-latin.ttf`; also used to draw `build/native/assets/steam/` | Copyright 2020 The Saira Project Authors (https://github.com/Omnibus-Type/Saira) | SIL Open Font License 1.1 (full text in `licenses/OFL-Saira.txt`) |
+| [Saira](https://github.com/Omnibus-Type/Saira) typeface | `rust/bfe-client/assets/fonts/saira-latin.ttf`; also used to draw `build/native/assets/steam/` and the menu logo in `rust/bfe-ui/art/` | Copyright 2020 The Saira Project Authors (https://github.com/Omnibus-Type/Saira) | SIL Open Font License 1.1 (full text in `licenses/OFL-Saira.txt`) |
 | Chromium audio platform | `rust/audio/src/hrtf.rs` translates HRTF kernel preparation, spatial convolution and delay; `rust/audio-decode/src/resample.rs` translates streaming asset-rate conversion; `rust/audio/data/irc-composite.f32` is its decoded composite response resource | Copyright 2015 The Chromium Authors<br>Copyright (C) 2010 Google Inc. All rights reserved. | BSD-3-Clause and the WebKit two-clause license (below) |
 | [OpenAL Soft](https://github.com/kcat/openal-soft) 1.20.1 | `rust/audio/src/stabilizer.rs` translates its band splitter and front stabilizer; `rust/audio/src/stereo.rs` retains its stereo panning law; `rust/audio/src/layouts.rs` carries its speaker decoder coefficients | OpenAL Soft contributors | LGPL-2.0-or-later. The derived code is distributed under GPL-3.0-only, as section 3 of that license allows. |
 | [libebur128](https://github.com/jiixyj/libebur128) | The K-weighting filter design in `rust/audio/src/meter.rs` and `tools/enhance_audio.py` | Copyright (c) 2011 Jan Kokemüller | MIT |
@@ -125,6 +126,7 @@ across the shipped native targets (`x86_64-unknown-linux-gnu`,
 | `hashbrown` | `0.15.5` | MIT OR Apache-2.0 | Amanieu d'Antras &lt;amanieu@gmail.com&gt; | <https://github.com/rust-lang/hashbrown> |
 | `hashbrown` | `0.17.1` | MIT OR Apache-2.0 | The crate authors | <https://github.com/rust-lang/hashbrown> |
 | `hashlink` | `0.9.1` | MIT OR Apache-2.0 | kyren &lt;kerriganw@gmail.com&gt; | <https://github.com/kyren/hashlink> |
+| `hidapi` | `2.6.7` | MIT | Roland Ruckerbauer &lt;mail@ruabmbua.dev&gt;, Osspial &lt;osspial@gmail.com&gt;, Artyom Pavlov &lt;newpavlov@gmail.com&gt;, mberndt123, niklasad1, Stefan Kerkmann | <https://github.com/ruabmbua/hidapi-rs> |
 | `hkdf` | `0.12.4` | MIT OR Apache-2.0 | RustCrypto Developers | <https://github.com/RustCrypto/KDFs/> |
 | `hmac` | `0.12.1` | MIT OR Apache-2.0 | RustCrypto Developers | <https://github.com/RustCrypto/MACs> |
 | `http` | `1.5.0` | MIT OR Apache-2.0 | Alex Crichton &lt;alex@alexcrichton.com&gt;, Carl Lerche &lt;me@carllerche.com&gt;, Sean McArthur &lt;sean@seanmonstar.com&gt; | <https://github.com/hyperium/http> |

@@ -386,7 +386,7 @@ use super::{
     slint_options::{OptionsModels, OptionsUiAction},
 };
 use crate::audio::SharedAudioRouter;
-use bfe_shell::screens::{PopupState, ScreenId};
+use bfe_shell::screens::{menu_places, MenuPart, PopupState, ScreenId};
 
 pub(super) enum UiAction {
     GateUnlocked,
@@ -435,7 +435,14 @@ pub struct SlintHost {
     profile_rows: Rc<slint::VecModel<MenuRowItem>>,
     replay_entries: Rc<slint::VecModel<ReplayEntryItem>>,
     steam_paragraphs: Rc<slint::VecModel<slint::SharedString>>,
+    popup_notes_new: Rc<slint::VecModel<slint::SharedString>>,
+    popup_notes_fixes: Rc<slint::VecModel<slint::SharedString>>,
+    was_popup_notes_key: Option<String>,
     cursor_position: slint::LogicalPosition,
+    /// Whether the menus' highlight follows the pointer or the keys (pointer_gate.rs).
+    gate: super::pointer_gate::PointerGate,
+    /// A pad is the input in use and hid the cursor (set by the app before each event).
+    pad_hides_cursor: bool,
     pressed: u8,
     pub frames: Cell<u64>,
     gl: Rc<glow::Context>,
@@ -451,6 +458,8 @@ struct SharedUiState {
     rows: Rc<slint::VecModel<MenuRowItem>>,
     profile_rows: Rc<slint::VecModel<MenuRowItem>>,
     steam_paragraphs: Rc<slint::VecModel<slint::SharedString>>,
+    popup_notes_new: Rc<slint::VecModel<slint::SharedString>>,
+    popup_notes_fixes: Rc<slint::VecModel<slint::SharedString>>,
     actions: Rc<RefCell<Vec<UiAction>>>,
     options_actions: Rc<RefCell<Vec<OptionsUiAction>>>,
     options_models: OptionsModels,
@@ -471,6 +480,10 @@ fn install_shared_ui_callbacks(root: &GameUi) -> SharedUiState {
     root.set_profile_rows(slint::ModelRc::from(profile_rows.clone()));
     let steam_paragraphs = Rc::new(slint::VecModel::<slint::SharedString>::default());
     root.set_steam_paragraphs(slint::ModelRc::from(steam_paragraphs.clone()));
+    let popup_notes_new = Rc::new(slint::VecModel::<slint::SharedString>::default());
+    root.set_popup_notes_new(slint::ModelRc::from(popup_notes_new.clone()));
+    let popup_notes_fixes = Rc::new(slint::VecModel::<slint::SharedString>::default());
+    root.set_popup_notes_fixes(slint::ModelRc::from(popup_notes_fixes.clone()));
     let actions: Rc<RefCell<Vec<UiAction>>> = Rc::new(RefCell::new(Vec::new()));
     let options_actions: Rc<RefCell<Vec<OptionsUiAction>>> = Rc::new(RefCell::new(Vec::new()));
     super::slint_options::register_callbacks(root, options_actions.clone());
@@ -572,6 +585,8 @@ fn install_shared_ui_callbacks(root: &GameUi) -> SharedUiState {
         rows,
         profile_rows,
         steam_paragraphs,
+        popup_notes_new,
+        popup_notes_fixes,
         actions,
         options_actions,
         options_models,
@@ -697,7 +712,12 @@ impl SlintHost {
             profile_rows: shared.profile_rows,
             replay_entries: shared.replay_entries,
             steam_paragraphs: shared.steam_paragraphs,
+            popup_notes_new: shared.popup_notes_new,
+            popup_notes_fixes: shared.popup_notes_fixes,
+            was_popup_notes_key: None,
             cursor_position: slint::LogicalPosition::default(),
+            gate: Default::default(),
+            pad_hides_cursor: false,
             pressed: 0,
             frames: Cell::new(0),
             gl,
@@ -855,7 +875,12 @@ impl SlintHost {
             profile_rows: shared.profile_rows,
             replay_entries: shared.replay_entries,
             steam_paragraphs: shared.steam_paragraphs,
+            popup_notes_new: shared.popup_notes_new,
+            popup_notes_fixes: shared.popup_notes_fixes,
+            was_popup_notes_key: None,
             cursor_position: slint::LogicalPosition::default(),
+            gate: Default::default(),
+            pad_hides_cursor: false,
             pressed: 0,
             frames: Cell::new(0),
             gl,
@@ -1060,18 +1085,28 @@ impl SlintHost {
             self.root
                 .set_version_text(shell.app.version_text.as_str().into());
         }
-        if self.root.get_update_text().as_str() != shell.update_line {
-            self.root.set_update_text(shell.update_line.as_str().into());
+        // The update line, else why there is no sound when the output device did not open.
+        let problem;
+        let update_text = if shell.update_line.is_empty() { problem = crate::audio::problem(); problem.as_str() } else { shell.update_line.as_str() };
+        if self.root.get_update_text().as_str() != update_text {
+            self.root.set_update_text(update_text.into());
         }
 
         if matches!(id, ScreenId::Main | ScreenId::Profile) {
             let rows = shell.app.active_rows();
             let model: Vec<MenuRowItem> = rows
                 .iter()
-                .map(|r| MenuRowItem {
+                .zip(menu_places(rows))
+                .map(|(r, (line, part))| MenuRowItem {
                     id: r.id.as_str().into(),
                     label: r.label.as_str().into(),
                     disabled: r.disabled,
+                    line: line as i32,
+                    place: match part {
+                        MenuPart::Whole => 0,
+                        MenuPart::Left => 1,
+                        MenuPart::Right => 2,
+                    },
                 })
                 .collect();
             // Each screen its own rows: the one being left keeps showing its own while it leaves.
@@ -1136,10 +1171,20 @@ impl SlintHost {
                 .set_steam_selected_button(shell.steam_offer.cursor as i32);
         }
 
+        let clear_popup_notes = |root: &GameUi,
+                                 new_m: &slint::VecModel<slint::SharedString>,
+                                 fix_m: &slint::VecModel<slint::SharedString>| {
+            root.set_popup_notes_title("".into());
+            sync_rows(new_m, &[]);
+            sync_rows(fix_m, &[]);
+            root.set_popup_notes_footer("".into());
+        };
         match &shell.app.popup {
             Some(PopupState::Notice { message }) => {
                 self.root.set_popup_open(true);
                 self.root.set_popup_message(message.as_str().into());
+                clear_popup_notes(&self.root, &self.popup_notes_new, &self.popup_notes_fixes);
+                self.was_popup_notes_key = None;
                 self.root.set_popup_accept_label("OK".into());
                 self.root.set_popup_middle_label("".into());
                 self.root.set_popup_cancel_label("".into());
@@ -1151,6 +1196,8 @@ impl SlintHost {
             }) => {
                 self.root.set_popup_open(true);
                 self.root.set_popup_message(message.as_str().into());
+                clear_popup_notes(&self.root, &self.popup_notes_new, &self.popup_notes_fixes);
+                self.was_popup_notes_key = None;
                 self.root.set_popup_accept_label("YES".into());
                 self.root.set_popup_middle_label("".into());
                 self.root.set_popup_cancel_label("NO".into());
@@ -1165,6 +1212,8 @@ impl SlintHost {
             }) => {
                 self.root.set_popup_open(true);
                 self.root.set_popup_message(message.as_str().into());
+                clear_popup_notes(&self.root, &self.popup_notes_new, &self.popup_notes_fixes);
+                self.was_popup_notes_key = None;
                 self.root.set_popup_accept_label(buttons[0].as_str().into());
                 self.root.set_popup_middle_label(buttons[1].as_str().into());
                 self.root
@@ -1175,6 +1224,7 @@ impl SlintHost {
             // there are three, then the last in the cancel place.
             Some(PopupState::Choice {
                 message,
+                notes,
                 buttons,
                 selected,
                 ..
@@ -1182,6 +1232,22 @@ impl SlintHost {
                 let label = |i: usize| buttons.get(i).map(String::as_str).unwrap_or("");
                 self.root.set_popup_open(true);
                 self.root.set_popup_message(message.as_str().into());
+                if let Some(notes) = notes {
+                    let new_rows: Vec<slint::SharedString> = notes.new_items.iter().map(|s| s.as_str().into()).collect();
+                    let fix_rows: Vec<slint::SharedString> = notes.fix_items.iter().map(|s| s.as_str().into()).collect();
+                    self.root.set_popup_notes_title(notes.title.as_str().into());
+                    sync_rows(&self.popup_notes_new, &new_rows);
+                    sync_rows(&self.popup_notes_fixes, &fix_rows);
+                    self.root.set_popup_notes_footer(notes.footer.as_str().into());
+                    if self.was_popup_notes_key.as_deref() != Some(notes.title.as_str()) {
+                        self.was_popup_notes_key = Some(notes.title.clone());
+                        self.root.set_popup_scroll_delta(0.0);
+                        self.root.set_popup_scroll_tick(self.root.get_popup_scroll_tick().wrapping_add(1));
+                    }
+                } else {
+                    clear_popup_notes(&self.root, &self.popup_notes_new, &self.popup_notes_fixes);
+                    self.was_popup_notes_key = None;
+                }
                 self.root.set_popup_accept_label(label(0).into());
                 self.root.set_popup_middle_label(if buttons.len() == 3 { label(1) } else { "" }.into());
                 self.root.set_popup_cancel_label(if buttons.len() >= 2 { label(buttons.len() - 1) } else { "" }.into());
@@ -1189,7 +1255,12 @@ impl SlintHost {
             }
             _ => {
                 self.root.set_popup_open(false);
+                self.was_popup_notes_key = None;
             }
+        }
+        if let Some(delta) = shell.popup_scroll_delta.take() {
+            self.root.set_popup_scroll_delta(delta);
+            self.root.set_popup_scroll_tick(self.root.get_popup_scroll_tick().wrapping_add(1));
         }
         self.sync_mp(shell);
         self.motion.sync_popup(&self.root, shell);
@@ -1210,7 +1281,8 @@ impl SlintHost {
         transition = transition.or(
             super::slint_ia::drain_ia(&self.ia_actions, shell, settings, audio_router));
         if let Some(mods) = shell.mods.as_mut() {
-            if super::slint_mods::drain(&self.mods_ui, mods) == super::mods_manager::Outcome::Leave {
+            let keys_pressed = self.gate.take_keys_pressed();
+            if super::slint_mods::drain(&self.mods_ui, mods, keys_pressed) == super::mods_manager::Outcome::Leave {
                 shell.leave_mods(settings);
                 transition = transition.or(shell.flush_events(settings, audio_router));
             }
@@ -1353,6 +1425,11 @@ impl SlintHost {
             super::slint_options::sync(&self.root, shell, &self.options_models);
         }
     }
+    /// The bug report sheet's message box holds the keys (typing goes to it, not to the menu).
+    pub(super) fn bug_text_focused(&self) -> bool {
+        let battle = self.root.global::<BattleModel>();
+        self.root.get_gameplay() && battle.get_pause_open() && battle.get_pause_subscreen() == "bugreport" && battle.get_bug_text_focused()
+    }
     /// Whether the interface draws anything over the battle this frame.
     pub fn battle_overlay_visible(&self) -> bool {
         !self.root.get_gameplay() || self.root.get_proof_controls() || super::slint_battle::battle_overlay_visible(&self.root)
@@ -1465,12 +1542,33 @@ impl SlintHost {
     /// travel through Slint's text-oriented key event representation.
     /// Tells the screen again where the pointer is, so a screen that comes up under a parked pointer lights the row
     /// there.
+    /// A key or a pad button was pressed (`true`): the highlight is the keys' until the pointer
+    /// really moves (pointer_gate.rs). `false` hands it to the pointer at once.
     pub fn set_keyboard_nav(&mut self, on: bool) {
+        if on {
+            self.gate.keys([self.cursor_position.x, self.cursor_position.y]);
+        } else {
+            self.gate = Default::default();
+        }
         self.root.global::<Theme>().set_keyboard_nav(on);
+    }
+
+    /// The pointer has the menus' highlight (no key or pad press since it last really moved).
+    pub(super) fn pointer_has_highlight(&self) -> bool {
+        self.gate.pointer_has_it()
+    }
+
+    /// A pad is the input in use and hid the cursor: pointer motion only shows it again.
+    pub(super) fn set_pad_hides_cursor(&mut self, hidden: bool) {
+        self.pad_hides_cursor = hidden;
     }
 
     pub(super) fn controller_confirm(&self, glyph: &str) {
         self.root.global::<Theme>().set_controller_confirm(glyph.into());
+    }
+
+    pub(super) fn controller_back(&self, glyph: &str) {
+        self.root.global::<Theme>().set_controller_back(glyph.into());
     }
 
     pub fn repeat_pointer(&mut self) {
@@ -1497,6 +1595,12 @@ impl SlintHost {
                 let s = self.adapter.effective_scale.get();
                 self.cursor_position =
                     slint::LogicalPosition::new((position.x / s) as f32, (position.y / s) as f32);
+                // Before the screen hears of the move, so a control entered by a real move takes
+                // the highlight in this same event, and a nudge takes nothing.
+                let at = [self.cursor_position.x, self.cursor_position.y];
+                if self.gate.moved(at, self.pad_hides_cursor) {
+                    self.root.global::<Theme>().set_keyboard_nav(false);
+                }
                 self.root.window().dispatch_event(UiEvent::PointerMoved {
                     position: self.cursor_position,
                 });
@@ -1568,7 +1672,7 @@ impl SlintHost {
                 return true;
             }
             WindowEvent::Ime(ime)
-                if (self.root.get_text_focused() || self.mp_text_focused()) && !locked =>
+                if (self.root.get_text_focused() || self.mp_text_focused() || self.bug_text_focused()) && !locked =>
             {
                 match ime {
                     Ime::Preedit(text, range) => {
@@ -1621,14 +1725,20 @@ impl SlintHost {
             } if !locked
                 && !((self.root.get_profile_editing() || self.mp_text_focused())
                     && matches!(event.logical_key, WinitKey::Named(NamedKey::Escape)))
+                // The bug report's message box: Escape leaves the sheet and Tab steps to SEND,
+                // both through the pause menu; every other key is the box's (Enter is a new line).
+                && !(self.bug_text_focused()
+                    && matches!(event.logical_key, WinitKey::Named(NamedKey::Escape | NamedKey::Tab)))
                 && (self.root.get_text_focused()
                     || self.root.get_profile_editing()
                     || self.mp_text_focused()
+                    || self.bug_text_focused()
                     || is_modifier(&event.logical_key)) =>
             {
                 let focused = self.root.get_text_focused()
                     || self.root.get_profile_editing()
-                    || self.mp_text_focused();
+                    || self.mp_text_focused()
+                    || self.bug_text_focused();
                 // Focus acquisition replays held keys. Only modifiers belong in
                 // the UI state; replayed character keys must not insert text.
                 if *is_synthetic && !is_modifier(&event.logical_key) {

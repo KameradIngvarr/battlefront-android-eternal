@@ -20,13 +20,19 @@ pub(super) enum Route {
 impl Overlays {
     pub fn route(self, input: &mut BattleInput, trigger: InputTrigger, down: bool, repeat: bool, modified: bool) -> Route {
         let gameplay = !self.chat && !self.pause && !self.spawn && !self.scoreboard;
+        // Over the board alone (the Tab board or the statistics), a keyboard key the board does not use and that is
+        // bound to a chat channel opens it, as on the 2004 board: the shared chat box is drawn over the board.
+        let board_chat = down && self.scoreboard && !self.chat && !self.pause && !self.spawn && board_free(trigger);
         // Menus receive the physical press. A release can still finish a roster hold begun in gameplay.
-        if down && !gameplay {
+        if down && !gameplay && !board_chat {
             return Route::Physical;
         }
         if let Some(key) = input.overlay_event(trigger, down, !repeat) {
             if !down {
                 return Route::ReleaseRoster;
+            }
+            if board_chat && !matches!(key, "KeyT" | "KeyY") {
+                return Route::Physical;
             }
             let modifier_key = matches!(trigger, InputTrigger::Key(
                 KeyCode::AltLeft | KeyCode::AltRight | KeyCode::ControlLeft | KeyCode::ControlRight
@@ -44,6 +50,14 @@ impl Overlays {
         }
         Route::Physical
     }
+}
+
+/// A keyboard key the board leaves alone: not one it turns pages, scrolls, confirms or closes with.
+fn board_free(trigger: InputTrigger) -> bool {
+    matches!(trigger, InputTrigger::Key(key) if !matches!(key,
+        KeyCode::Tab | KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape | KeyCode::Space
+            | KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight
+            | KeyCode::PageUp | KeyCode::PageDown))
 }
 
 #[cfg(test)]
@@ -90,6 +104,26 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_key_opens_its_channel_over_the_board_alone() {
+        let mut input = game(&Settings::new());
+        let board = Overlays { scoreboard: true, ..Default::default() };
+        let key = |k| InputTrigger::Key(k);
+        assert_eq!(board.route(&mut input, key(KeyCode::KeyT), true, false, false), Route::MenuKey("KeyT"));
+        assert_eq!(board.route(&mut input, key(KeyCode::KeyY), true, false, false), Route::MenuKey("KeyY"));
+        // The board keeps its own keys; over the spawn screen, the pause menu or an open chat nothing changes.
+        for k in [KeyCode::Tab, KeyCode::Enter, KeyCode::Escape, KeyCode::ArrowDown, KeyCode::KeyW] {
+            assert_eq!(board.route(&mut input, key(k), true, false, false), Route::Physical, "{k:?}");
+        }
+        for overlay in [
+            Overlays { spawn: true, ..Default::default() },
+            Overlays { scoreboard: true, pause: true, ..Default::default() },
+            Overlays { scoreboard: true, chat: true, ..Default::default() },
+        ] {
+            assert_eq!(overlay.route(&mut input, key(KeyCode::KeyT), true, false, false), Route::Physical);
+        }
+    }
+
+    #[test]
     fn the_modifier_bound_to_chat_can_open_its_channel() {
         let focus = Overlays::default();
         for code in ["ControlLeft", "ControlRight", "AltLeft", "AltRight", "ShiftLeft", "ShiftRight"] {
@@ -115,5 +149,28 @@ mod tests {
         let board = Overlays { scoreboard: true, ..Default::default() };
         assert_eq!(board.route(&mut input, key, false, false, false), Route::ReleaseRoster);
         assert_eq!(board.route(&mut input, key, false, false, false), Route::Physical);
+    }
+
+    #[test]
+    fn hidden_spawn_wait_leaves_chat_and_roster_shortcuts_working() {
+        let mut input = game(&Settings::new());
+        let hidden_wait = Overlays { spawn: false, ..Default::default() };
+        assert_eq!(
+            hidden_wait.route(&mut input, InputTrigger::Key(KeyCode::KeyT), true, false, false),
+            Route::MenuKey("KeyT")
+        );
+        assert_eq!(
+            hidden_wait.route(&mut input, InputTrigger::Key(KeyCode::KeyY), true, false, false),
+            Route::MenuKey("KeyY")
+        );
+        assert_eq!(
+            hidden_wait.route(&mut input, InputTrigger::Key(KeyCode::Tab), true, false, false),
+            Route::MenuKey("Tab")
+        );
+        let page_back = Overlays { spawn: true, ..Default::default() };
+        assert_eq!(
+            page_back.route(&mut input, InputTrigger::Key(KeyCode::KeyT), true, false, false),
+            Route::Physical
+        );
     }
 }

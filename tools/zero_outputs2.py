@@ -8,9 +8,10 @@ import ntpath
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
-import shutil
 import tempfile
 
+from zero_paths import is_link, same_bytes
+from zero_retry import replace, rmtree, unlink
 from zero_sound_health import old_manifest_directory, original_part
 
 MACHINERY = {".prepare.lock", ".locks", ".prepare-swbf2.json", ".prepare-swbf2.tmp", ".prepare.json",
@@ -23,6 +24,40 @@ RECORDS = {"map": "map.json", "side": "units.json", "common": "common.json"}
 INTERFACE_RECORDS = ("common/shell/load2.json", "common/hud/presentation.json")
 # What the 2005 loading screen writes in common/shell: anything else there is the 2004 shell.
 LOADING_SCREEN = {"load2.json", "load"}
+
+
+def _system_files():
+    names, prefixes = set(), []
+    text = Path(__file__).with_name("system-files.txt").read_text(encoding="utf-8")
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not line.isascii():
+            raise ValueError(f"system-files.txt names a file in other than ASCII: {line!r}")
+        if line.endswith("*"):
+            prefixes.append(line[:-1].lower())
+        else:
+            names.add(line.lower())
+    return frozenset(names), tuple(prefixes)
+
+
+SYSTEM_NAMES, SYSTEM_PREFIXES = _system_files()
+
+
+def system_file(name):
+    """Whether a file of this name is one an operating system or a file browser drops into a folder it shows
+    (Thumbs.db, desktop.ini, .DS_Store, ...): tools/system-files.txt, which the client's library check builds
+    in, so that both leave the same files out of a library. Never a product, never a reason to prepare again."""
+    if not name.isascii():
+        return False
+    low = name.lower()
+    return low in SYSTEM_NAMES or low.startswith(SYSTEM_PREFIXES)
+
+
+def _system_entry(path):
+    """A regular file of a system file's name (a folder of that name is not one)."""
+    return system_file(path.name) and stat.S_ISREG(path.lstat().st_mode)
 
 
 class PayloadReadError(OSError):
@@ -46,7 +81,7 @@ def destination_origin(root, *, initializing=False, client_handover=None):
     check_existing(root, directory=True)
     if not root.exists():
         return "empty"
-    names = {p.name for p in root.iterdir()}
+    names = {p.name for p in root.iterdir() if not _system_entry(p)}
     for name in (".prepare.lock", ".prepare-swbf2.json", ".prepare.json", ".bfe-family.json"):
         check_existing(root / name, directory=False)
     if not names or initializing and names == {".prepare.lock"}:
@@ -113,11 +148,12 @@ def destination_origin(root, *, initializing=False, client_handover=None):
                 # screen, which writes only its manifest and its pictures there.
                 shell = parent / "shell"
                 if "shell" in {p.name for p in parent.iterdir()} and (
-                        not shell.is_dir() or {p.name for p in shell.iterdir()} - LOADING_SCREEN):
+                        not shell.is_dir()
+                        or {p.name for p in shell.iterdir() if not _system_entry(p)} - LOADING_SCREEN):
                     refuse("the folder contains the 2004 shell")
                 rows = [parent]
             else:
-                rows = list(parent.iterdir())
+                rows = [p for p in parent.iterdir() if not _system_entry(p)]
             for directory in rows:
                 with check_payload():
                     check_existing(directory, directory=True)
@@ -133,12 +169,13 @@ def destination_origin(root, *, initializing=False, client_handover=None):
     return origin
 
 
-def _same_game(saved, game):
+def same_game(saved, game):
     """The recorded folder is this one: an absolute spelling of the same
     folder (the same spelling, or reached by another: a link, another case
     or separator on a folding disk, an 8.3 alias), as the client's own
     record check reads it. A relative or unreadable spelling names no copy
-    here, and a damaged one only loses the resume, never the run."""
+    here, and a damaged one only loses the resume, never the run. Both
+    games' records use it."""
     if not isinstance(saved, str) or not saved or not os.path.isabs(saved):
         return False
     if saved == str(game):
@@ -147,6 +184,27 @@ def _same_game(saved, game):
         return os.path.samefile(saved, game)
     except (OSError, ValueError):
         return False
+
+
+def moved_here(saved, game):
+    """The copy the record names moved: its folder is gone (the game reinstalled elsewhere, another drive
+    letter, a renamed user, the library taken to another computer, by either system's spelling) and `game`,
+    a copy of the same game, is here. Its record is this copy's: what was prepared stands (the preparation
+    still checks what it reads from the copy, such as the missions' inputs) and the record names the new
+    place from now on. A folder that is still there is another copy."""
+    if not isinstance(saved, str) or not saved:
+        return False
+    if not (PurePosixPath(saved).is_absolute() or PureWindowsPath(saved).is_absolute()):
+        return False
+    try:
+        return not os.path.exists(saved) and Path(game).is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def same_or_moved(saved, game):
+    """The record's copy is this one, by another spelling or moved here (same_game, moved_here)."""
+    return same_game(saved, game) or moved_here(saved, game)
 
 
 class Receipt:
@@ -159,7 +217,7 @@ class Receipt:
             saved = json.loads(path.read_bytes())
         except (FileNotFoundError, ValueError):
             saved = {}
-        if (not isinstance(saved, dict) or saved.get("family") != "swbf2" or not _same_game(saved.get("game"), game)
+        if (not isinstance(saved, dict) or saved.get("family") != "swbf2" or not same_or_moved(saved.get("game"), game)
                 or saved.get("version") != STATE_VERSION or not isinstance(saved.get("done"), list)
                 or not all(isinstance(k, str) for k in saved["done"])):
             saved = {}
@@ -169,13 +227,18 @@ class Receipt:
                                        ("commonVersion", COMMON_VERSION, "common")):
             if saved.get(field) != version:
                 done = [k for k in done if not k.startswith(prefix)]
-        recorded_game = saved.get("game") if saved else str(game)
+        # The same copy keeps the spelling it was recorded with; one that moved here is recorded where it is now.
+        recorded_game = saved.get("game") if saved and same_game(saved.get("game"), game) else str(game)
         self.data = dict(version=STATE_VERSION, game=recorded_game, family="swbf2", done=done,
                          mapImportVersion=MAP_IMPORT_VERSION, muzzleVersion=SIDE_EXPORT_VERSION,
                          commonVersion=COMMON_VERSION, swbf2Version=saved.get("swbf2Version"),
                          missionInputs=saved.get("missionInputs"), outputs=saved.get("outputs"),
                          previousOutputs=saved.get("previousOutputs"), sharedFiles=saved.get("sharedFiles"),
                          addOns=[], skippedAddOns=[], failed=[], skipped=[], failures=[])
+        # What the tree was prepared with (the Enhanced sound or not) stays in every rewrite of the record until
+        # the run's end writes it anew: an update stopped half way is resumed with the same choice.
+        if isinstance(saved.get("extras"), dict):
+            self.data["extras"] = saved["extras"]
 
     def done(self, key):
         return key in self.data["done"]
@@ -191,10 +254,10 @@ class Receipt:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.path.with_suffix(".tmp")
-        temp.unlink(missing_ok=True)
+        unlink(temp, missing_ok=True)
         with temp.open("xb") as target:
             target.write(data)
-        temp.replace(self.path)
+        replace(temp, self.path)
 
 
 def workspace(root):
@@ -217,12 +280,13 @@ def clear_workspaces(root):
     if locks.is_dir():
         for path in locks.iterdir():
             if re.fullmatch(r"products-[a-z0-9_]{8}", path.name) and path.is_dir():
-                shutil.rmtree(path)
+                rmtree(path)
 
 
 def check_kind(path, info):
-    if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))):
+    """A plain file or folder: not a link (a symbolic link, a junction), not a device or a pipe. A OneDrive,
+    deduplicated or compressed file is one (zero_paths.is_link)."""
+    if is_link(info) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
         raise ValueError(f"Expected a plain file or folder at {path}")
 
 
@@ -255,11 +319,57 @@ def relative_name(name):
     return name
 
 
+# Drawing-only extras the receipt does not list: the list of suns, which a preparation writes with the shared
+# step and the menu's content additions add to a library prepared before it existed (tools/zero_sun.py). A
+# library plays with or without them, so they never decide whether a step is done. The client's own check of a
+# library leaves the same folder out (UNLISTED in rust/bfe-desktop/src/swbf2_tree.rs): one rule on both sides.
+UNLISTED = ("common/sky",)
+
+
+def unlisted(rel):
+    return any(rel == top or rel.startswith(top + "/") for top in UNLISTED)
+
+
+# The optional drawing-only packs' folders, each written by optional steps of its own (step keys "<folder>:...") and
+# listed with the shared files once its step ends, never in the receipt's plan: the water of a world without a
+# terrain grid, the pieces units break into, the pulse values of the maps' energy materials (energy/<map>.json),
+# the props attached to placed objects, a map's haze, the list of the menu's movies and the aiming reticle's shapes.
+# A library plays without them, and a pack stopped before it was listed is built again by its own
+# step, so a file there never decides whether a core step is done. The client's check of a library walks past the
+# same folders (OPTIONAL_PACKS in rust/bfe-desktop/src/swbf2_tree.rs): one rule on both sides.
+OPTIONAL_PACKS = ("water", "pieces", "energy", "attached", "haze", "movies", "reticles")
+
+
+def listed(rows):
+    """A receipt's rows of one step without those of files the inventory leaves out (a receipt written
+    before the inventory left them out lists the suns with the shared step)."""
+    if not isinstance(rows, list):
+        return rows
+    return [row for row in rows if not (isinstance(row, list) and row and isinstance(row[0], str) and unlisted(row[0]))]
+
+
+def install_unlisted(root, work):
+    """Move the unlisted files a step wrote in its working folder into the library (the shared step's list
+    of suns), so a new preparation has them at once."""
+    for top in UNLISTED:
+        source = work / top
+        if not source.is_dir():
+            continue
+        for path in sorted(source.rglob("*")):
+            info = path.lstat()
+            check_kind(path, info)
+            if stat.S_ISREG(info.st_mode) and not path.name.startswith(".bfe-"):
+                target = root / path.relative_to(work)
+                check_existing(target, directory=False)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                replace(path, target)
+
+
 def group(rel):
     top, *parts = rel.split("/")
     low = top.lower()
     if (low in MACHINERY or low.startswith(".bfe-family.json.") and low.endswith(".tmp")
-            or (top == "audio" and parts[:1] == ["enhanced"])):
+            or (top == "audio" and parts[:1] == ["enhanced"]) or unlisted(rel)):
         return None
     if top == "maps" and len(parts) >= 3 and parts[1] == "effects":
         return "effects:" + parts[0]
@@ -268,8 +378,12 @@ def group(rel):
     return "common" if top in ("common", "firstperson") else "*"
 
 
+# What an addition of the suns stopped half way leaves beside the list (tools/zero_sun.py).
+SUNS_PART = re.compile(r"common/sky/\.bfe-suns-[0-9a-f]{32}\.part")
+
+
 def interrupted_file(rel):
-    return rel == ".prepare-swbf2.tmp" or original_part(rel)
+    return rel == ".prepare-swbf2.tmp" or original_part(rel) or SUNS_PART.fullmatch(rel) is not None
 
 
 def interrupted_directory(rel):
@@ -290,7 +404,10 @@ def inventory(root, *, verify_links=True, leftovers=None):
             for child in children:
                 path = Path(child.path)
                 rel = path.relative_to(root).as_posix()
-                check_kind(path, info := child.stat(follow_symlinks=False))
+                info = child.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and system_file(child.name):
+                    continue
+                check_kind(path, info)
                 if rel.lower() == "bfe-content-manifest.json":
                     raise ValueError(f"Reserved archive name in prepared content: {rel}")
                 if interrupted_file(rel) and stat.S_ISREG(info.st_mode):
@@ -436,8 +553,10 @@ def merge_sound_index(root, work):
     installed index, which keeps the other steps' entries. Returns the installed index's row."""
     target = root / SOUND_INDEX
     check_existing(target, directory=False)
+    installed = None
     try:
-        index = json.loads(target.read_bytes())
+        installed = target.read_bytes()
+        index = json.loads(installed)
     except (FileNotFoundError, ValueError, UnicodeError):
         index = {}
     added = json.loads((work / SOUND_INDEX).read_bytes())
@@ -451,16 +570,63 @@ def merge_sound_index(root, work):
         else:
             index[field] = entries
     data = json.dumps(index, indent=1, sort_keys=True).encode("utf-8")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_name("index.json.part")
-    temp.write_bytes(data)
-    temp.replace(target)
+    # An index that already reads so stays, with its time (publish_shared).
+    if data != installed:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_name("index.json.part")
+        temp.write_bytes(data)
+        replace(temp, target)
     return [SOUND_INDEX, len(data)]
 
 
-def publish_shared(root, work, rows):
+class MapFiles:
+    """Choose the greatest map ID that produced each shared file, including maps kept from the receipt."""
+
+    def __init__(self, directory, kept):
+        self.directory = Path(directory) / "map-files"
+        self.writers = {rel: key for key in sorted(kept) if key.startswith("map:") for rel in kept[key]}
+        self.pending = {}
+
+    def offer(self, key, row, source, target):
+        rel = row[0]
+        if key < self.writers.get(rel, ""):
+            unlink(source)
+        else:
+            self.writers[rel] = key
+            if not target.exists():
+                replace(source, target)
+            elif same_bytes(source, target):
+                unlink(source)
+                if self.pending.pop(rel, None) is not None:
+                    unlink(self.directory / rel)
+            else:
+                # Keep the installed bytes until all maps have had their turn. A lower map may differ
+                # even when the winning map will write exactly what the player already has.
+                candidate = self.directory / rel
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                replace(source, candidate)
+                self.pending[rel] = row
+        return [rel, target.stat().st_size, *row[2:]]
+
+    def waits_for(self, key):
+        return any(self.writers[rel] == key for rel in self.pending)
+
+    def publish(self, root):
+        for rel in sorted(self.pending):
+            target = root / rel
+            check_existing(target, directory=False)
+            replace(self.directory / rel, target)
+        return self.pending.values()
+
+
+def publish_shared(root, work, rows, *, map_key=None, writers=None):
     """Install the shared files one step wrote (its sound banks and streams, its script bodies) and merge its
-    sound index into the installed one, last. Returns the rows installed, the index's as installed."""
+    sound index into the installed one, last. Returns the rows installed, the index's as installed.
+
+    Sound that a step wrote again exactly as it is installed stays where it is, with its time. An update of the
+    maps prepares every map again and each writes its era's sound: the same bytes. Replaced, every one of those
+    files looked changed, and the Enhanced sound made from them (a hundred thousand files of a 2005 library) was
+    verified from nothing: five minutes on a player's computer for an update that had changed no sound."""
     for rel, *rest in rows:
         relative_name(rel)
         if len(rest) == 2 and rel != f"scripts/{rest[1]}.luac":
@@ -469,12 +635,18 @@ def publish_shared(root, work, rows):
     for row in sorted(rows, key=lambda row: row[0] == SOUND_INDEX):
         rel = row[0]
         if rel == SOUND_INDEX:
+            # The map and its missions have their own keys here. One sorted index lists them all.
             installed.append(merge_sound_index(root, work))
             continue
         target = root / rel
         check_existing(target, directory=False)
         target.parent.mkdir(parents=True, exist_ok=True)
-        (work / rel).replace(target)
+        if writers is not None:
+            row = writers.offer(map_key, row, work / rel, target)
+        elif rel.startswith("audio/") and same_bytes(work / rel, target):
+            unlink(work / rel)
+        else:
+            replace(work / rel, target)
         installed.append(row)
     return installed
 
@@ -510,7 +682,7 @@ def publish(root, work, key, rows, previous, recorded, *, record=None):
     for rel, *_ in ordered:
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        (work / rel).replace(target)
+        replace(work / rel, target)
     for rel in retired:
-        (root / rel).unlink()
+        unlink(root / rel)
     return sorted(by_name.values())

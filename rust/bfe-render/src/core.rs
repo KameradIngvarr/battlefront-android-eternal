@@ -9,7 +9,7 @@
 // three drew in between, and each pass changes only what differs from what
 // the last draw left (GlState), counting every call it makes.
 use crate::math::{self, Frustum, Mat4};
-use crate::shader::{self, Kind, Stage, FRAME_FLOATS, FRAME_LIGHT_COUNT, LAMP_TABLE_WIDTH, LIGHT2_FLOATS, MAX_LIGHTS, SHADOW_FLOATS, WORLD_LAMP_UNIFORMS};
+use crate::shader::{self, Kind, FRAME_FLOATS, FRAME_LIGHT_COUNT, LAMP_TABLE_WIDTH, LIGHT2_FLOATS, MAX_LIGHTS, SHADOW_FLOATS, WORLD_LAMP_UNIFORMS};
 use glow::HasContext;
 
 // Fixed texture units.
@@ -391,6 +391,15 @@ pub struct Core<C: HasContext, M: MultiDraw> {
     // such build to cost.
     pub(crate) builds: u32,
     pub(crate) longest_build: f64,
+    /// What the driver's compiler and linker say about programs it ACCEPTS (warnings), kept
+    /// when a check asks for it (`Some`): the renderer smoke records them for each program. A
+    /// refusal is the build's error as before. `None` in play: the logs are not read.
+    pub driver_notes: Option<Vec<String>>,
+    /// The textures one fragment shader may read while a developer's switch holds every
+    /// program to the number all drivers promise (driver.rs): a program that reads more is
+    /// refused as such a driver's linker would refuse it. `None` in play: the driver's own
+    /// linker keeps its own limit.
+    pub fragment_units: Option<i32>,
     pub(crate) geometries: Vec<Geometry<C>>,
     pub(crate) textures: Vec<C::Texture>,
     pub(crate) far_map: Option<C::Texture>,
@@ -501,7 +510,8 @@ impl<C: HasContext, M: MultiDraw> Core<C, M> {
         let lamp_texture = upload_texture(&gl, 1, 1);
         unsafe { gl.bind_texture(glow::TEXTURE_2D, None) };
         Core {
-            gl, multi, scene_stamp: 0, programs: vec![], owned_programs: vec![], instance_programs: vec![], builds: 0, longest_build: 0., geometries: vec![], textures: vec![], far_map: None, frame_ubos, framebuffers: vec![],
+            gl, multi, scene_stamp: 0, programs: vec![], owned_programs: vec![], instance_programs: vec![], builds: 0, longest_build: 0., driver_notes: None,
+            fragment_units: crate::driver::Without::from_environment().units.then_some(crate::driver::UNITS_PROMISED), geometries: vec![], textures: vec![], far_map: None, frame_ubos, framebuffers: vec![],
             shadow_input: vec![0.0; SHADOW_FLOATS], shadow: vec![0.0; SHADOW_FLOATS], shadow_ubo, shadow_maps: vec![], unit_maps: vec![],
             light2_input: vec![0.0; LIGHT2_FLOATS], light2: vec![0.0; LIGHT2_FLOATS], light2_ubo, light2_active: false, light2_dirty: false,
             lamp_texture, lamps: vec![], lamps_dirty: false, frame: vec![0.0; FRAME_FLOATS],
@@ -624,11 +634,9 @@ impl<C: HasContext, M: MultiDraw> Core<C, M> {
         let _hitch = crate::hitch::span("program build");
         let gl = &self.gl;
         let world_lamps = lamps && kind == Kind::World && shader::reads_lamps(fs);
-        let vs = shader::rewrite_lamps(vs, Stage::Vertex, kind, lamps)?;
-        let fs = shader::rewrite_lamps(fs, Stage::Fragment, kind, lamps)?;
         let desktop = shader::desktop_glsl(gl.version().is_embedded, gl.supported_extensions().contains("GL_ARB_ES3_compatibility"));
         let packing = gl.supported_extensions().contains("GL_ARB_shading_language_packing");
-        let (vs, fs) = if desktop { (shader::to_desktop_glsl(&vs, packing), shader::to_desktop_glsl(&fs, packing)) } else { (vs, fs) };
+        let (vs, fs) = shader::for_driver(vs, fs, kind, lamps, desktop, packing)?;
         unsafe {
             let program = gl.create_program()?;
             let mut shaders = vec![];
@@ -640,7 +648,13 @@ impl<C: HasContext, M: MultiDraw> Core<C, M> {
                     let log = gl.get_shader_info_log(s);
                     gl.delete_shader(s);
                     gl.delete_program(program);
-                    return Err(format!("{} shader: {}", if stage == glow::VERTEX_SHADER { "vertex" } else { "fragment" }, log));
+                    return Err(shader::refusal(stage == glow::VERTEX_SHADER, &log, src));
+                }
+                if let Some(notes) = self.driver_notes.as_mut() {
+                    let log = gl.get_shader_info_log(s);
+                    if !log.trim().is_empty() {
+                        notes.push(format!("{} shader: {}", if stage == glow::VERTEX_SHADER { "vertex" } else { "fragment" }, log.trim()));
+                    }
                 }
                 gl.attach_shader(program, s);
                 shaders.push(s);
@@ -657,6 +671,25 @@ impl<C: HasContext, M: MultiDraw> Core<C, M> {
                 let log = gl.get_program_info_log(program);
                 gl.delete_program(program);
                 return Err(format!("link: {log}"));
+            }
+            if let Some(notes) = self.driver_notes.as_mut() {
+                let log = gl.get_program_info_log(program);
+                if !log.trim().is_empty() {
+                    notes.push(format!("link: {}", log.trim()));
+                }
+            }
+            if let Some(most) = self.fragment_units {
+                // The samplers the linker kept that the fragment stage declares, an array
+                // counted for each of its elements.
+                let read: i32 = (0..gl.get_active_uniforms(program))
+                    .filter_map(|index| gl.get_active_uniform(program, index))
+                    .filter(|uniform| crate::driver::is_sampler(uniform.utype) && crate::driver::declares_sampler(&fs, uniform.name.trim_end_matches("[0]")))
+                    .map(|uniform| uniform.size.max(1))
+                    .sum();
+                if read > most {
+                    gl.delete_program(program);
+                    return Err(format!("link: the fragment shader reads {read} textures and this driver takes {most}"));
+                }
             }
             if let Some(block) = gl.get_uniform_block_index(program, "BfeFrame") {
                 gl.uniform_block_binding(program, block, 0);

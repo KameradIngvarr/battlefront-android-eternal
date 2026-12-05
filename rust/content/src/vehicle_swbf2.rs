@@ -77,6 +77,7 @@ const KNOWN: &[&str] = &[
     "FirePointName", "FireNodeName", "AimerPitchLimits", "AimerYawLimits", "AimerYawRate", "AimerPitchRate",
     "HierarchyLevel", "FireOutsideLimits", "BarrelNodeName", "BarrelRecoil", "BarrelLength", "PitchLimits",
     "YawLimits", "EyePointOffset", "TrackCenter", "TrackOffset", "TiltValue", "FirstPersonFOV", "ThirdPersonFOV",
+    "ForceMode", "AimTension", "MoveTension", "MoveTensionX", "MoveTensionY", "MoveTensionZ",
     "PitchTurnFactor", "YawTurnFactor", "TurretNodeName", "ChunkSection", "GeometryName", "AddSpringBody",
     "BodySpringLength", "BodyVelocitySpringFactor", "BodyVelocityDampFactor", "BodyOmegaXSpringFactor",
     "BodyOmegaXDampFactor", "BodyOmegaZSpringFactor", "BodyOmegaZDampFactor", "LegPairCount", "LegBoneLeft",
@@ -232,7 +233,11 @@ fn seats(properties: &[(String, String)]) -> Vec<SeatRec> {
                 body.settings.set(Rc::from("MaxHealth"), text(value));
             }
         }
-        if key == "ControlSection" && value == "BODY" && seats.last().is_some_and(|s| s.name == "BODY") {
+        let walker_section = key.eq_ignore_ascii_case("WalkerSection");
+        if (key == "ControlSection" || walker_section)
+            && value.eq_ignore_ascii_case("BODY")
+            && seats.last().is_some_and(|s| s.name.eq_ignore_ascii_case("BODY"))
+        {
             continue;
         }
         // A class with no control sections keeps each seat under a vehicle position of its own (the pilot's,
@@ -245,8 +250,8 @@ fn seats(properties: &[(String, String)]) -> Vec<SeatRec> {
         let new_position = seat_position.is_some_and(|p| {
             seats.last().is_some_and(|s| !s.weapons.is_empty() && s.position.as_deref().is_some_and(|held| held != p))
         });
-        if key == "ControlSection" || seats.is_empty() || new_position {
-            let name = if key == "ControlSection" {
+        if key == "ControlSection" || walker_section || seats.is_empty() || new_position {
+            let name = if key == "ControlSection" || walker_section {
                 value.clone()
             } else if new_position {
                 format!("SEAT{}", seats.len() + 1)
@@ -630,7 +635,7 @@ fn leg_pairs(properties: &[(String, String)], model: &Swbf2VehicleModel) -> Opti
         let left = sides.pop()?;
         out.push(obj(vec![("name", text(&pair.name)), ("left", left), ("right", right)]));
     }
-    Some(obj(vec![("rayLength", num(ray)), ("width", num(width)), ("orientRoll", Value::Bool(orient)), ("pairs", arr(out))]))
+    Some(obj(vec![("rayLength", num(ray)), ("width", num(width)), ("orientRoll", Value::Bool(orient)), ("pairs", arr(out)), ("swbf2", Value::Bool(true))]))
 }
 
 /// What a walker's blast and dying read: where the blast goes off, the effects played while its death clip runs,
@@ -760,6 +765,10 @@ fn walk_record(pairs: &[(String, String)]) -> Value {
     if let Some(speed) = number("MaxSpeed") {
         entries.push(("speed", num(speed)));
     }
+    // How fast the walker turns (radians a second): standing, pushed by its stick, boosting; the class reader's
+    // defaults where a class names none.
+    let turn = [("StoppedTurnSpeed", 0.1), ("ForwardTurnSpeed", 0.1), ("BoostTurnSpeed", 0.01)];
+    entries.push(("turn", arr(turn.iter().map(|(key, default)| num(number(key).unwrap_or(*default))).collect())));
     obj(entries)
 }
 
@@ -802,36 +811,6 @@ struct Built {
     animation: Option<Value>,
 }
 
-/// The 2005 AT-AT names the head before the weapon slots. Its lateral
-/// cannons name their moving bones as barrels, each with its own fire point.
-fn bind_at_at_head(seat: &mut SeatRec) {
-    if !seat.settings.has("TurretNodeName") {
-        if let Some(head) = seat.aimers.iter().filter_map(|a| a.node.as_deref())
-            .find(|node| node.eq_ignore_ascii_case("aimer_head"))
-        {
-            seat.settings.set(Rc::from("TurretNodeName"), text(head));
-        }
-    }
-    for weapon in &mut seat.weapons {
-        if weapon.class.as_deref() != Some("imp_weap_walk_atat_cannon_head") {
-            continue;
-        }
-        let mut aimers = Vec::new();
-        for aimer in weapon.aimers.drain(..) {
-            if aimer.node.is_some() || aimer.barrels.is_empty() {
-                aimers.push(aimer);
-                continue;
-            }
-            for barrel in aimer.barrels {
-                let node = barrel.iter().find(|(key, _)| key == "BarrelNodeName")
-                    .map(|(_, name)| name.clone());
-                aimers.push(AimerRec { node, keys: aimer.keys.clone(), barrels: vec![barrel], ..Default::default() });
-            }
-        }
-        weapon.aimers = aimers;
-    }
-}
-
 fn class_record(
     name: &str,
     unit: &Value,
@@ -847,17 +826,14 @@ fn class_record(
         return None;
     }
     let pairs = pairs_of(unit);
-    let mut seats = seats(&pairs);
-    let body = seats.first_mut()?;
+    let seats = seats(&pairs);
+    let body = seats.first()?;
     let model = class
         .model
         .clone()
         .or_else(|| body.settings.get("GeometryName").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| name.to_string())
         .to_ascii_lowercase();
-    if model == "imp_walk_atat" {
-        bind_at_at_head(body);
-    }
     let label = unit.get("displayName").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty()).unwrap_or(name);
     let explosion = unit
         .get("explosion")
@@ -908,6 +884,11 @@ fn class_record(
     }
     if let Some(blast) = final_explosion {
         entries.push(("finalExplosion", blast));
+    }
+    // The pieces a wrecked hull throws (VehicleEffects.blowApart). Kept beside `fx`,
+    // which the hull's simulated keys carry: presentation only.
+    if let Some(chunks) = crate::map::swbf2_chunks(&pairs) {
+        entries.push(("chunks", chunks));
     }
     Some(Built { record: obj(entries), model, animation })
 }
@@ -1075,39 +1056,6 @@ mod tests {
 
     fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
         list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
-    }
-
-    #[test]
-    fn at_at_driver_turns_the_head_and_both_lateral_guns_have_aimers() {
-        let mut seats = seats(&pairs(&[
-            ("ControlSection", "BODY"),
-            ("AimerNodeName", "aimer_head"),
-            ("WeaponSection", "1"),
-            ("WeaponName", "imp_weap_walk_atat_cannon_head"),
-            ("1e534b12", "aimer_Lgun"),
-            ("AimerYawLimits", "-60.0 60.0"),
-            ("FirePointName", "hp_fire_Lgun"),
-            ("NextBarrel", "-"),
-            ("1e534b12", "aimer_Rgun"),
-            ("FirePointName", "hp_fire_Rgun"),
-            ("WeaponSection", "2"),
-            ("WeaponName", "imp_weap_walk_atat_cannon_chin"),
-            ("AimerNodeName", "barrel_Lcannon"),
-        ]));
-        let seat = &mut seats[0];
-        bind_at_at_head(seat);
-        assert_eq!(seat.settings.get("TurretNodeName").and_then(Value::as_str), Some("aimer_head"));
-        let lateral = &seat.weapons[0].aimers;
-        assert_eq!(lateral.len(), 2);
-        for (aimer, (bone, point)) in lateral.iter().zip([
-            ("aimer_Lgun", "hp_fire_Lgun"), ("aimer_Rgun", "hp_fire_Rgun"),
-        ]) {
-            assert_eq!(aimer.node.as_deref(), Some(bone));
-            assert_eq!(aimer.barrels.len(), 1);
-            assert_eq!(property(&aimer.barrels[0], "FirePointName"), Some(point));
-            assert_eq!(property(&aimer.keys, "AimerYawLimits"), Some("-60.0 60.0"));
-        }
-        assert_eq!(seat.weapons[1].aimers[0].node.as_deref(), Some("barrel_Lcannon"));
     }
 
     #[test]
@@ -1390,6 +1338,15 @@ mod tests {
     }
 
     #[test]
+    fn a_walker_turns_at_its_class_turn_speeds_or_the_readers_defaults() {
+        let turn = |walk: &Value| walk.get("turn").and_then(Value::as_array).unwrap().iter().filter_map(Value::as_f64).collect::<Vec<f64>>();
+        let atrt = walk_record(&pairs(&[("StoppedTurnSpeed", "0.8"), ("ForwardTurnSpeed", "0.6"), ("BoostTurnSpeed", "0.4"), ("MaxTurnSpeed", "2.0")]));
+        assert_eq!(turn(&atrt), [0.8, 0.6, 0.4]);
+        let atte = walk_record(&pairs(&[("StoppedTurnSpeed", "0.13"), ("ForwardTurnSpeed", "0.13")]));
+        assert_eq!(turn(&atte), [0.13, 0.13, 0.01]);
+    }
+
+    #[test]
     fn a_ground_hulls_boost_comes_from_its_own_class_numbers() {
         let field = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64);
         let hover = boost_record("hover", &pairs(&[
@@ -1422,6 +1379,28 @@ mod tests {
         assert_eq!(seats[0].settings.get(PILOT_EXPOSED).and_then(Value::as_str), Some("0"));
         assert_eq!(seats[1].settings.get(PILOT_EXPOSED).and_then(Value::as_str), Some("1"));
         assert_eq!(fnv("IsPilotExposed"), PILOT_EXPOSED);
+    }
+
+    #[test]
+    fn walker_section_keeps_camera_keys_on_their_own_seat_without_losing_hull_health() {
+        let force_hash = fnv("ForceMode");
+        let seats = seats(&pairs(&[
+            ("WALKERSECTION", "BODY"),
+            ("VehiclePosition", "common.vehiclepositions.pilot"),
+            ("ThirdPersonFOV", "60"),
+            ("WeaponName", "zed_front"),
+            ("WALKERSECTION", "TURRET1"),
+            ("ThirdPersonFOV", "55"),
+            ("VehiclePosition", "common.vehiclepositions.gunner"),
+            (&force_hash, "1"),
+            ("WeaponName", "zed_rear"),
+            ("MaxHealth", "7500"),
+        ]));
+        assert_eq!(seats.len(), 2);
+        assert_eq!(seats[0].settings.get("ThirdPersonFOV").and_then(Value::as_str), Some("60"));
+        assert_eq!(seats[0].settings.get("MaxHealth").and_then(Value::as_str), Some("7500"));
+        assert_eq!(seats[1].settings.get("ThirdPersonFOV").and_then(Value::as_str), Some("55"));
+        assert_eq!(seats[1].settings.get("ForceMode").and_then(Value::as_str), Some("1"));
     }
 
     #[test]

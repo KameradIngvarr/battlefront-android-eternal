@@ -253,6 +253,8 @@ impl<'a> GoalCore<'a> {
     pub fn new(core: &'a mut Core) -> Self { Self { core } }
 
     pub fn characters(&self) -> usize { self.core.character_count }
+    /// A 2005 battle in Enhanced mode.
+    pub fn swbf2_enhanced(&self) -> bool { self.core.options.swbf2 && self.core.options.bind.enhanced }
     /// The controller's identity while it lives: goal bots that wrote orders
     /// through it retire through it, and through no other.
     pub fn identity(&self) -> usize { std::ptr::from_ref::<Core>(self.core) as usize }
@@ -308,6 +310,13 @@ impl<'a> GoalCore<'a> {
 
     pub fn set_base(&mut self, ci: usize, base: Base) -> Change { set_base(&mut self.core.controllers[ci].commands, base) }
 
+    /// Request a command-post objective for a bot that currently has none.
+    pub fn request_objective<W: AiWorld + ?Sized>(
+        &mut self, w: &mut W, d: &mut dyn Draws, ci: usize, exclude_previous: bool,
+    ) -> Option<usize> {
+        self.core.request_objective(w, d, ci, exclude_previous)
+    }
+
     /// Request a jet or force-jump on `ci` along `vector`.
     pub fn request_jet<W: AiWorld + ?Sized>(&mut self, w: &mut W, ci: usize, vector: Vec3) {
         self.core.request_jet(w, ci, vector);
@@ -335,7 +344,11 @@ impl<'a> GoalCore<'a> {
                 // A failed walk reads as arrived; the same destination is walked to again after a while.
                 let failed = self.core.controllers[ci].agent.as_ref().is_some_and(|a| a.helper_arrived() && a.helper_failed());
                 let again = walk_again(&mut state.failed_at, failed && !fresh && !far, self.core.now(w));
-                if fresh || far || again {
+                // The game turns a stuck walk into the random walk at once, whatever the goal: while the helper
+                // reports the bot stuck, the goal sends no new walk (one would clear the report before the
+                // recovery could start).
+                let stuck = self.core.controllers[ci].executor_status() != 0.0;
+                if (fresh || far || again) && !stuck {
                     self.core.helper_goto(w, ci, point, GotoMode::Route);
                     state.dest = Some(point);
                     state.failed_at = None;

@@ -182,8 +182,8 @@ pub(super) fn action_event(field: &Field) -> Option<Event> {
     let msg: Message = serde_json::from_slice(&field.bytes[..field.length]).ok()?;
     let action = match (msg.kind, msg.action) {
         ("weaponAction", Some("reload")) => Action::Reload,
-        // A thrown weapon's press is its throw (the held gun's shoot_secondary
-        // clip): the 2005 game starts it at the click and lets the round go
+        // A thrown weapon's press is its throw (the held gun's overhand
+        // shoot_secondary2 clip): the 2005 game starts it at the click and lets the round go
         // about half a second in, whatever bank the thrown weapon names.
         ("weaponAction", Some("shoot" | "shoot2" | "shoot3" | "shoot4" | "shoot5")) => {
             if msg.bank.is_empty() || msg.prepare {
@@ -247,6 +247,12 @@ impl Clocks {
         if self.shot_from.is_none_or(|from| from < tick) {
             self.shot_from = Some(tick);
         }
+    }
+    /// The world's count of this soldier's rounds, taken as already played:
+    /// a soldier whose shots this client draws from his own trigger fires
+    /// from those, and the world's word of each round is not a second shot.
+    pub fn fired_elsewhere(&mut self, counter: f64) {
+        self.fire = counter;
     }
     /// A thrown weapon pressed at `tick`: its throw plays from there.
     pub fn throw_pressed(&mut self, tick: u32) {

@@ -1,7 +1,7 @@
 //! Numeric movement, weapon and combo choices, resolved at character admission.
 use super::{array, field, Character};
 use bfe_content::{zero_hash, Value};
-use bfe_pose::character::stance::{layers, stance_chain, RollSlot};
+use bfe_pose::character::stance::{layers, legs_inherited, stance_chain, RollSlot};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -14,6 +14,12 @@ pub enum Direction {
     Left,
     Right,
 }
+/// Two body parts this close (a fraction of the larger) are the game's equal parts for a jump's clip: the float
+/// sums of air drag and steering keep a keyboard diagonal's two parts equal only to within rounding.
+const JUMP_TIE: f64 = 0.02;
+/// The 2005 soldier class defaults for MaxSpeed and MaxStrafeSpeed.
+const DEFAULT_MAX_SPEED: f64 = 9.0;
+const DEFAULT_MAX_STRAFE: f64 = 7.0;
 const DIRECTIONS: [Direction; 4] = [
     Direction::Forward,
     Direction::Backward,
@@ -37,11 +43,27 @@ impl Direction {
             Self::Right => "right",
         }
     }
-    pub fn from_velocity(velocity: [f64; 3], yaw: f64) -> Self {
+    /// A velocity's parts along the body: forward and to the right (the movement kernel faces +Z at yaw zero;
+    /// right is facing cross up).
+    pub fn body_parts(velocity: [f64; 3], yaw: f64) -> (f64, f64) {
         let (sin, cos) = yaw.sin_cos();
-        // The movement kernel faces +Z at yaw zero. Right is facing cross up.
-        let forward = velocity[0] * sin + velocity[2] * cos;
-        let right = velocity[2] * sin - velocity[0] * cos;
+        (velocity[0] * sin + velocity[2] * cos, velocity[2] * sin - velocity[0] * cos)
+    }
+    /// The game's choice of a directional jump clip from a forward and a sideways part: forward when the forward
+    /// part is the larger, backward when the backward part is, a side otherwise, so two equal parts (two direction
+    /// keys held) take the side flip. Parts within a fiftieth of each other count as equal.
+    pub fn for_jump(forward: f64, right: f64) -> Self {
+        let (along, across) = (forward.abs(), right.abs());
+        if across >= along || along - across <= JUMP_TIE * along {
+            if right < 0. { Self::Left } else { Self::Right }
+        } else if forward < 0. {
+            Self::Backward
+        } else {
+            Self::Forward
+        }
+    }
+    pub fn from_velocity(velocity: [f64; 3], yaw: f64) -> Self {
+        let (forward, right) = Self::body_parts(velocity, yaw);
         if right.abs() > forward.abs() {
             if right < 0. {
                 Self::Left
@@ -188,6 +210,16 @@ const MOTIONS: [Motion; 19] = [
 ];
 const PROVISIONAL_BLEND: f64 = 0.1;
 const PROVISIONAL_RUN_FRACTION: f64 = 0.6;
+/// The game's soldier animator: a standing soldier takes up a stride once his
+/// ground speed reaches 0.3 m/s, and a striding one stands again only once it
+/// falls under 0.2 m/s (squared speeds).
+pub const STRIDE_FROM_STAND_SQ: f64 = 0.09;
+pub const STRIDE_HELD_SQ: f64 = 0.04;
+/// Whether a soldier who was (or was not) striding strides at this ground velocity.
+pub fn strides(velocity: [f64; 3], was_striding: bool) -> bool {
+    let speed_sq = velocity[0] * velocity[0] + velocity[2] * velocity[2];
+    speed_sq >= if was_striding { STRIDE_HELD_SQ } else { STRIDE_FROM_STAND_SQ }
+}
 fn number(v: &Value, k: &str) -> Option<f64> {
     v.get(k)
         .and_then(|n| n.as_f64().or_else(|| n.as_str()?.parse().ok()))
@@ -258,17 +290,21 @@ fn names(m: Motion, d: Direction, crouch: bool, alert: bool) -> Vec<String> {
             "thrown_landfrontsoft".into(),
         ],
         Motion::Fire => vec![format!("{stance}_shoot")],
+        // A thrown or dropped offhand weapon (a grenade, a mine, a dispenser: FireAnim unset) plays the bank's
+        // shoot_secondary2, the overhand throw: the free hand goes back and down, then over the head and forward,
+        // letting go about half a second in. A weapon with FireAnim 1 (a buff, a wrist rocket) plays
+        // shoot_secondary, the free arm brought forward at chest height.
         Motion::FireSecondary => {
-            let mut forms = vec![format!("{stance}_shoot_secondary")];
+            let mut forms = vec![format!("{stance}_shoot_secondary2")];
             if crouch {
-                forms.push("stand_shoot_secondary".into());
+                forms.push("stand_shoot_secondary2".into());
             }
             forms
         }
         Motion::FireSecondary2 => {
-            let mut forms = vec![format!("{stance}_shoot_secondary2")];
+            let mut forms = vec![format!("{stance}_shoot_secondary")];
             if crouch {
-                forms.push("stand_shoot_secondary2".into());
+                forms.push("stand_shoot_secondary".into());
             }
             forms
         }
@@ -333,6 +369,8 @@ pub struct Row {
     pub attack: bool,
     pub full_body: bool,
     pub aims: bool,
+    /// The lower clip is a parent stance's legs under this stance's upper body (a gait without its own stride, or
+    /// an idle, alert or action clip without leg channels): the upper clip owns the upper body only.
     pub inherited_gait: bool,
     /// An action of the standing stance resolved for a crouched soldier:
     /// it is played over the upper body only.
@@ -387,6 +425,8 @@ struct Weapon {
     throw_anim: Row,
     transitions: HashMap<(usize, usize), f64>,
     saber: bool,
+    /// A lightsaber or another melee weapon.
+    melee: bool,
     has_alert: bool,
     shot_delay: f64,
     offhand_weapon: bool,
@@ -410,6 +450,10 @@ pub struct Tables {
     tumble: TumbleRows,
     run_speed: f64,
     directional_jumps: bool,
+    /// MaxSpeed and MaxStrafeSpeed (class defaults when not given), to read a double jump's keys back from the
+    /// speed the game set from them.
+    max_speed: f64,
+    max_strafe: f64,
     clip_names: Vec<String>,
 }
 #[derive(Clone, Copy)]
@@ -555,6 +599,7 @@ impl Tables {
             let chain = stance_chain(stance, parent);
             let saber =
                 !array(w, "saberHilts").is_empty() || stance.to_ascii_lowercase().contains("sabr");
+            let melee = saber || chain.iter().any(|s| s == "melee");
             // Combo, saber, tool and melee stances have no alert rows of their own and must
             // stay on their plain rows instead of inheriting a parent stance's alert pose.
             let has_alert = !saber
@@ -647,17 +692,20 @@ impl Tables {
                             if gait && !row.exists_stride() {
                                 continue;
                             }
-                            row.inherited_gait = gait
-                                && row.lower.is_some()
-                                && row.upper.is_some_and(|i| {
-                                    c.clips[i].speed <= 1e-4 || !c.clips[i].moves_legs(&c.rig)
-                                });
+                            row.inherited_gait = if gait {
+                                row.lower.is_some()
+                                    && row.upper.is_some_and(|i| {
+                                        c.clips[i].speed <= 1e-4 || !c.clips[i].moves_legs(&c.rig)
+                                    })
+                            } else {
+                                legs_inherited(c, layers)
+                            };
                             if row.exists() {
                                 for id in [row.base, row.lower, row.upper] {
                                     record_name(id, form);
                                 }
                                 // A crouched throw borrows the standing clip (the human
-                                // banks have no crouch_shoot_secondary): it owns the
+                                // banks have no crouch_shoot_secondary2): it owns the
                                 // upper body only and the legs stay crouched.
                                 row.stood = posture
                                     && form.starts_with("stand_")
@@ -843,6 +891,7 @@ impl Tables {
                 throw_anim,
                 transitions,
                 saber,
+                melee,
                 has_alert,
                 shot_delay,
                 offhand_weapon,
@@ -903,14 +952,31 @@ impl Tables {
         let directional_jumps = number(def, "UseDirectionalJumps")
             .or_else(|| prop(def, "UseDirectionalJumps")?.parse().ok())
             .is_none_or(|v| v != 0.);
+        let class_speed = |key: &str, default: f64| {
+            number(def, key).or_else(|| prop(def, key)?.parse().ok()).filter(|v: &f64| *v > 0.).unwrap_or(default)
+        };
         Ok(Self {
             preview_blades_off,
             weapons,
             tumble,
             run_speed: speed,
             directional_jumps,
+            max_speed: class_speed("MaxSpeed", DEFAULT_MAX_SPEED),
+            max_strafe: class_speed("MaxStrafeSpeed", DEFAULT_MAX_STRAFE),
             clip_names,
         })
+    }
+    /// A Force double jump's keys read back from the planar speed the game set from them (forward times MaxSpeed,
+    /// or MaxStrafeSpeed backward; sideways times MaxStrafeSpeed): forward and right, each within -1..1.
+    pub(super) fn double_jump_keys(&self, velocity: [f64; 3], yaw: f64) -> (f64, f64) {
+        let (along, across) = Direction::body_parts(velocity, yaw);
+        (along / if along > 0. { self.max_speed } else { self.max_strafe }, across / self.max_strafe)
+    }
+    /// The seconds of the reload a selection screen plays on a unit shown with
+    /// `weapon`. A lightsaber or another melee weapon plays none.
+    pub fn selection_reload(&self, c: &Character, weapon: usize) -> Option<f64> {
+        self.weapons.get(weapon).filter(|w| !w.melee)?;
+        Some(self.action_duration(c, weapon, false, Action::Reload)).filter(|&seconds| seconds > 0.)
     }
     pub fn clip_name(&self, id: usize) -> &str {
         self.clip_names.get(id).map_or("", String::as_str)
@@ -1010,14 +1076,16 @@ impl Tables {
             .is_some_and(|(row, _)| row.exists())
     }
     pub fn sample(&self, c: &Character, s: &State, gait_phase: f64) -> Sample {
-        self.sample_after(c, s, gait_phase, false, None, None)
+        self.sample_after(c, s, gait_phase, false, strides(s.velocity, false), None, None)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn sample_after(
         &self,
         c: &Character,
         s: &State,
         gait_phase: f64,
         was_backward: bool,
+        striding: bool,
         latched_jump: Option<Option<Direction>>,
         jump_elapsed: Option<f64>,
     ) -> Sample {
@@ -1219,7 +1287,7 @@ impl Tables {
             Motion::Sprint
         } else if speed >= self.run_speed * PROVISIONAL_RUN_FRACTION {
             Motion::Run
-        } else if speed > 1e-4 {
+        } else if striding {
             Motion::Walk
         } else {
             Motion::Idle
@@ -1239,7 +1307,10 @@ impl Tables {
         let mut jump_rollover_time = None;
         let special = if m == Motion::Jump {
             let jump_choice = latched_jump.unwrap_or_else(|| {
-                (self.directional_jumps && speed >= 2.0).then_some(dir)
+                (self.directional_jumps && speed >= 2.0).then(|| {
+                    let (along, across) = Direction::body_parts(s.velocity, s.yaw);
+                    Direction::for_jump(along, across)
+                })
             });
             let jump_row = match jump_choice {
                 Some(d) => directed(Motion::Jump, d),
@@ -1417,6 +1488,14 @@ impl Tables {
 pub(super) mod blend_tests {
     use super::*;
     #[test]
+    fn a_soldier_strides_from_three_tenths_of_a_metre_a_second_and_stands_again_under_two_tenths() {
+        assert!(!strides([0.29, 3.0, 0.0], false), "too slow to take up a stride from a stand");
+        assert!(strides([0.0, 0.0, 0.31], false), "strides from a stand");
+        assert!(strides([0.15, 0.0, 0.15], true), "keeps striding at 0.21 m/s");
+        assert!(!strides([0.19, 0.0, 0.0], true), "stands again under 0.2 m/s");
+    }
+
+    #[test]
     fn deployment_lights_the_held_emitters_and_leaves_named_stowed_ones_dark() {
         let rules = bfe_content::json::parse(r#"{"children":[
             {"key":"TurnOffLightsaber"},
@@ -1450,6 +1529,7 @@ pub(super) mod blend_tests {
                 throw_anim: Row::default(),
                 transitions,
                 saber: false,
+                melee: false,
                 has_alert: true,
                 shot_delay: 0.,
                 offhand_weapon: false,
@@ -1459,6 +1539,8 @@ pub(super) mod blend_tests {
             tumble: TumbleRows::default(),
             run_speed: 1.,
             directional_jumps: true,
+            max_speed: DEFAULT_MAX_SPEED,
+            max_strafe: DEFAULT_MAX_STRAFE,
             clip_names: vec![],
         };
         let old = Row {
@@ -1670,16 +1752,20 @@ pub(super) mod blend_tests {
         let fallback_sample = no_offhand_tables.sample(&character, &swinging, 0.);
         assert!(fallback_sample.combo_action);
         assert_eq!(fallback_sample.action.unwrap().base, character.named_clip("cedar_sabre_swing_full"));
-        // Gun hero secondary2 resolves along pistol -> tool with crouch fallback and upper tuning.
-        let gun_off = State { weapon: 1, crouch: true, action: Action::FireSecondary2, elapsed: 0.1, ..Default::default() };
+        // A gun hero's throw (an offhand weapon without FireAnim) is the bank's overhand shoot_secondary2, along
+        // pistol -> tool with crouch fallback and upper tuning.
+        let gun_off = State { weapon: 1, crouch: true, action: Action::FireSecondary, elapsed: 0.1, ..Default::default() };
         let gun_sample = tables.sample(&character, &gun_off, 0.);
-        let gun_row = gun_sample.action.expect("gun secondary2 row");
+        let gun_row = gun_sample.action.expect("gun throw row");
         assert_eq!(gun_row.base, character.named_clip("cedar_tool_stand_shoot_secondary2"));
         assert!(gun_row.aims && gun_row.blend_in == 0.15 && gun_row.blend_out == 0.15);
         // Borrowed from the standing stance while crouched: upper body only.
         assert!(gun_row.stood);
         let standing = tables.sample(&character, &State { crouch: false, ..gun_off }, 0.);
-        assert!(!standing.action.expect("standing secondary2 row").stood);
+        assert!(!standing.action.expect("standing throw row").stood);
+        // A FireAnim 1 weapon (a buff, a wrist rocket) brings the arm forward: shoot_secondary.
+        let cast = tables.sample(&character, &State { action: Action::FireSecondary2, ..gun_off }, 0.);
+        assert_eq!(cast.action.expect("gun cast row").base, character.named_clip("cedar_tool_stand_shoot_secondary"));
         assert!(tables.offhand_weapon(2) && tables.fire_anim(2) == 1 && tables.instant_anim(2));
         assert!(!tables.offhand_weapon(1));
         // Throw action resolves the combo machine's throwAnimations clip.
@@ -1709,6 +1795,7 @@ pub(super) mod blend_tests {
                 throw_anim: Row::default(),
                 transitions: HashMap::new(),
                 saber: false,
+                melee: false,
                 has_alert: true,
                 shot_delay: 0.,
                 offhand_weapon: false,
@@ -1717,6 +1804,8 @@ pub(super) mod blend_tests {
             }],
             run_speed: 1.,
             directional_jumps: true,
+            max_speed: DEFAULT_MAX_SPEED,
+            max_strafe: DEFAULT_MAX_STRAFE,
             tumble: Default::default(),
             clip_names: vec![],
         };
@@ -1896,6 +1985,7 @@ pub(super) mod blend_tests {
             ("alder_rifle_stand_idle", 0.0f32),
             ("alder_rifle_standalert_idle", 0.0),
             ("alder_rifle_stand_runforward", 0.4),
+            ("alder_rifle_stand_reload", 0.0),
             ("alder_pistol_stand_idle", 0.0),
             ("alder_pistol_standalert_idle", 0.0),
             ("alder_tool_stand_idle", 0.0),
@@ -1960,6 +2050,14 @@ pub(super) mod blend_tests {
         assert_eq!(tables.shot_delay(1), 0.5);
         assert_eq!(tables.shot_delay(2), 0.5);
         assert_eq!(tables.shot_delay(3), 0.2);
+
+        // A gun is shown reloading on the selection screen, its own stance falling
+        // back to the rifle clip; a saber, held or inherited, never is.
+        let reload = character.named_clip("alder_rifle_stand_reload").map(|i| character.clips[i].duration());
+        assert!(reload.is_some());
+        for (weapon, expected) in [(0, None), (1, reload), (2, reload), (3, reload), (4, None)] {
+            assert_eq!(tables.selection_reload(&character, weapon), expected, "weapon {weapon}");
+        }
 
         // Saber, tool and inherited offhand power never fall through to rifle standalert.
         for (weapon, expected) in [

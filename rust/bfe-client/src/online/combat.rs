@@ -39,6 +39,8 @@ const MERGE: f64 = 8.;
 struct Bolt {
     key: u32,
     active: bool,
+    // A round from the space fleet, including its turret and tracer fire.
+    space: bool,
     id: u32,
     generation: u32,
     tick: f64,
@@ -53,6 +55,8 @@ struct Bolt {
     flight: f64,
     execution: f64,
     started: bool,
+    // Drawn at least once: its first frame already shows it in flight.
+    seen: bool,
     terminal: bool,
     impact: Option<(Option<usize>, [f64; 3])>,
     // Who fired it and with which class of round (the wire's ids), for the
@@ -100,6 +104,62 @@ struct Barrel {
     fade: f64,
     elevate: f64,
 }
+// What a weapon's rocket or shell needs to be drawn ahead of the world: its
+// round's wire class and style, its speed at launch, acceleration and top
+// speed (a 2005 missile leaves at MinSpeed and speeds up to Velocity), its
+// fall (a shell's Gravity) and LifeSpan.
+#[derive(Clone, Copy)]
+struct Launcher {
+    definition: usize,
+    style: usize,
+    start: f64,
+    accel: f64,
+    top: f64,
+    fall: f64,
+    span: f64,
+}
+impl Launcher {
+    /// How far along its line, and how far fallen, it is `age` seconds out.
+    fn flight(&self, age: f64) -> (f64, f64, f64) {
+        let age = age.max(0.);
+        let (along, speed) = if self.accel > 0. && self.start < self.top {
+            let ramp = (self.top - self.start) / self.accel;
+            if age < ramp {
+                (self.start * age + 0.5 * self.accel * age * age, self.start + self.accel * age)
+            } else {
+                (self.start * ramp + 0.5 * self.accel * ramp * ramp + self.top * (age - ramp), self.top)
+            }
+        } else {
+            (self.start * age, self.start)
+        };
+        (along, 0.5 * self.fall * age * age, speed)
+    }
+}
+// The player's own rocket or shell, drawn from the tick his weapon fires in
+// the client's replay as a network projectile of its own (`key`, a slot) for its
+// whole flight. Once the world's copy (`world`) is heard, each of its samples
+// sets where the drawn one should be (`goal`, an offset from its own path), and
+// the drawn one eases there (`offset`); the world's copy itself is not drawn.
+#[derive(Clone, Copy)]
+struct Rocket {
+    key: (u32, u32),
+    slot: usize,
+    launcher: Launcher,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    quaternion: [f64; 4],
+    born: f64,
+    last: f64,
+    world: Option<(u32, u32)>,
+    offset: [f64; 3],
+    goal: [f64; 3],
+    eased: f64,
+    // How far along its line the nearest surface is.
+    reach: f64,
+}
+const ROCKETS: usize = 8;
+// How long a drawn rocket waits for the world's copy before it is let go.
+const ROCKET_WAIT: f64 = 1.;
 impl Cosmetic {
     // Its flight is over: nothing more to sweep.
     fn claimed_end(&self) -> bool {
@@ -162,6 +222,10 @@ pub struct Combat {
     effects: super::effects::Spawner,
     gpu_indices: Vec<Option<usize>>,
     definitions: Vec<Option<usize>>,
+    /// The combat registry's size: ids after it are deployed ones, used only
+    /// when the server names the same deployed paths (`deployed`).
+    combat_count: usize,
+    deployed: Vec<String>,
     styles: Vec<Style>,
     quads: Vec<usize>,
     bolts: Vec<Bolt>,
@@ -188,6 +252,12 @@ pub struct Combat {
     // By weapon (its place in the battle's weapon list), then by charge
     // level: a charge can fire another class of round (the bowcaster's).
     barrels: Vec<Vec<Option<Barrel>>>,
+    // The same for the weapons that fire a rocket or shell, and those drawn now.
+    launchers: Vec<Vec<Option<Launcher>>>,
+    rockets: Vec<Rocket>,
+    // Where and at which tick a round drawn ahead ended, and its lead: the blast
+    // record beside its end is shown as early.
+    own_ends: Vec<(f64, f64, [f64; 3])>,
     // BFE_HUD_TRACE: every round's records and the player's own bolts as
     // drawn, on stderr.
     trace: bool,
@@ -203,6 +273,9 @@ pub struct Combat {
     // and whether a sniper round's impact (which its drawn tracer delays).
     pending: Vec<(Option<usize>, [f64; 3], u32, f64, bool)>,
     /// The boltEffects and sniperEffects settings: Enhanced unless "classic".
+    // The water the battle's simulation does not know (water::shown_only): shots ending under it
+    // show on its surface.
+    shown_water: Option<bfe_sim::units::water::WaterState>,
     pub enhanced_bolts: bool,
     pub enhanced_sniper: bool,
     /// The rocketEffects setting (2005 battles only): rounds with an Enhanced trail fly with it
@@ -248,6 +321,10 @@ pub struct Combat {
     /// The droids' Enhanced deaths.
     pub destruction: super::destruction::Destructions,
     droid_explosions: Vec<usize>,
+    /// A 2005 battle's explosions drawn the Enhanced way too, by combat
+    /// definition: the blast's scale, its share of arcs, and whether it is a
+    /// hull's or building's own (then it smoulders as a wreck). Empty in 2004.
+    enhanced_deaths: Vec<Option<(f64, f64, bool)>>,
     /// The map's placed effects (torches, smoke, steam).
     pub map_effects: super::map_effects::MapEffects,
     /// The hulls' thrust, damage and death effects.
@@ -303,6 +380,99 @@ fn wall() -> f64 {
 fn number(v: &bfe_content::Value, key: &str) -> f64 {
     v.get(key).and_then(bfe_content::Value::as_f64).unwrap_or(0.)
 }
+/// The flight of a round the player's own launcher fires, drawn ahead of the
+/// world's copy from the tick his replay fires it (its class and style are the
+/// caller's): a missile or a shell in either game, and in 2004 a bullet with a
+/// model (the jet trooper's rocket). A 2005 missile leaves at MinSpeed when it
+/// has an Acceleration and speeds up to its Velocity, as the 2005 world flies
+/// it; a 2004 round flies at its Velocity from the start, the 2004 world
+/// reading neither key. None for any other round.
+fn launcher_flight(round: &bfe_content::Value, swbf2: bool) -> Option<Launcher> {
+    let base = round.get("base").and_then(bfe_content::Value::as_str)?;
+    let modelled_bullet = !swbf2 && base == "bullet" && round.get("GeometryName").is_some();
+    if !matches!(base, "missile" | "shell") && !modelled_bullet {
+        return None;
+    }
+    let top = number(round, "Velocity");
+    let (accel, min) = (number(round, "Acceleration"), number(round, "MinSpeed"));
+    let start = if swbf2 && base == "missile" && accel > 0. && min > 0. && min < top { min } else { top };
+    let gravity = round.get("Gravity").and_then(bfe_content::Value::as_f64).unwrap_or(1.);
+    Some(Launcher {
+        definition: 0,
+        style: 0,
+        start,
+        accel: if start < top { accel } else { 0. },
+        top,
+        fall: if base == "shell" { 9.8 * gravity } else { 0. },
+        span: number(round, "LifeSpan").max(0.1),
+    })
+    .filter(|l| l.top > 0. && l.top.is_finite())
+}
+/// Pending effects from here up are Enhanced destruction (this plus the
+/// explosion's combat definition), not effect groups.
+const ENHANCED_DEATH: usize = usize::MAX / 2;
+/// Pending effects from here up to ENHANCED_DEATH are a 2005 explosion's own
+/// pieces (this plus its combat definition).
+const CHUNK_BURST: usize = usize::MAX / 4;
+/// A wreck's half size: a hull's, then a building's (m).
+const WRECK_HALF: [[f64; 3]; 2] = [[1.8, 0.9, 1.8], [1.1, 1.2, 1.1]];
+/// A definition's text value: its own key, or, for a 2005 unit's death
+/// explosion (registered as its class record), the last value its class
+/// properties give that key.
+fn def_str<'a>(def: &'a bfe_content::Value, key: &str) -> Option<&'a str> {
+    def.get(key).and_then(bfe_content::Value::as_str).or_else(|| {
+        def.get("properties")?.as_array()?.iter().rev().find_map(|pair| {
+            let pair = pair.as_array()?;
+            if pair.first()?.as_str()?.eq_ignore_ascii_case(key) {
+                pair.get(1)?.as_str()
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// The Enhanced destruction of a 2005 battle's explosions, by combat
+/// definition. An explosion is a blast scaled by its reach (a thermal
+/// detonator's about 1.3, a mine's or a charge's more); a hull's own is a
+/// large wreck that smoulders (a building's wreck follows its destruction).
+/// A droid's is left to its own Enhanced death.
+fn enhanced_deaths(defs: &bfe_content::defs::Defs, droid_explosions: &[usize]) -> Vec<Option<(f64, f64, bool)>> {
+    use bfe_content::Value;
+    let mut table: Vec<Option<(f64, f64, bool)>> = vec![None; defs.registry.combat.len() + 1];
+    for (i, (_, def)) in defs.registry.combat.iter().enumerate() {
+        if def.get("base").and_then(Value::as_str) != Some("explosion") {
+            continue;
+        }
+        let reach = number(def, "DamageRadiusOuter").max(number(def, "DamageRadius"));
+        if reach > 0. {
+            table[i + 1] = Some(((0.3 * reach).clamp(0.6, 1.8), 0., false));
+        }
+    }
+    let hulls = defs.vehicles.iter().filter_map(|v| super::destruction::explosion_of(&v.record)).map(|name| (name, (2.2, 0.35, true)));
+    let buildings = defs.props.iter().filter_map(|p| {
+        let settings = p.record.get("settings")?;
+        settings.get("ExplosionName").or_else(|| settings.get("Explosion")).and_then(Value::as_str)
+    });
+    for (name, look) in hulls {
+        for id in super::destruction::explosion_ids(defs, name) {
+            table[id] = Some(look);
+        }
+    }
+    // A building's wreck follows its destruction itself (not every one names an
+    // explosion): its explosion is left to the game's look.
+    for name in buildings {
+        for id in super::destruction::explosion_ids(defs, name) {
+            table[id] = None;
+        }
+    }
+    for &id in droid_explosions {
+        if let Some(entry) = table.get_mut(id) {
+            *entry = None;
+        }
+    }
+    table
+}
 /// A definition's colour, 0 to 255 a channel. A 2004 definition holds a list; a Battlefront II
 /// one still holds its file's line of numbers.
 fn channels(v: &bfe_content::Value, key: &str) -> Option<Vec<f64>> {
@@ -311,6 +481,13 @@ fn channels(v: &bfe_content::Value, key: &str) -> Option<Vec<f64>> {
         bfe_content::Value::String(line) => line.split_whitespace().map(|n| n.parse().ok()).collect(),
         _ => None,
     }
+}
+/// Whether a round of this class lights its surroundings (out to its LightRadius). A 2005 bolt
+/// does only when its class names a LightColor (three numbers or more): the class's own colour is
+/// none, so a LightRadius alone lights nothing. The vehicles' lasers name a radius and no colour,
+/// and drew a white light here.
+fn carries_light(def: &bfe_content::Value, base: &str, swbf2: bool) -> bool {
+    !(swbf2 && matches!(base, "bolt" | "bullet")) || channels(def, "LightColor").is_some_and(|rgba| rgba.len() >= 3)
 }
 fn color(v: &bfe_content::Value, key: &str) -> [f64; 3] {
     let a = channels(v, key).unwrap_or_default();
@@ -384,7 +561,9 @@ impl Combat {
         if swbf2 {
             ordnance.set_swbf2_bolts(true);
         }
-        let mut definitions = vec![None; defs.registry.combat.len() + 1];
+        // The deployed registry's rounds (a 2005 auto turret's, a recon
+        // droid's) follow the combat ids, used when the server names them.
+        let mut definitions = vec![None; defs.registry.combat.len() + defs.registry.deployed.len() + 1];
         let mut styles = Vec::new();
         let mut quads = Vec::new();
         // Ordnance's bounded quad handles map to renderer batches. Effects may
@@ -407,7 +586,7 @@ impl Combat {
         // visual resources. Keep an explicit map so omitted unsupported or
         // model-less definitions cannot shift every later style association.
         let mut budget = crate::loading_work::Budget::new();
-        for (id, (_, def)) in defs.registry.combat.iter().enumerate() {
+        for (id, (_, def)) in defs.registry.definitions().enumerate() {
             if budget.tick().await {
                 bridge.r.core.state.reset();
             }
@@ -450,6 +629,9 @@ impl Combat {
                 }
             }));
             row[s::LIGHT_COLOR..s::LIGHT_COLOR + 3].copy_from_slice(&color(def, "LightColor"));
+            if !carries_light(def, base, swbf2) {
+                row[s::LIGHT_RADIUS] = 0.;
+            }
             row[s::GLOW_COLOR..s::GLOW_COLOR + 3].copy_from_slice(&color(def, "LaserGlowColor"));
             row[s::FLIGHT] = if base == "bullet" || base == "fatray" {
                 1.
@@ -504,10 +686,8 @@ impl Combat {
             ]
             .map(|name| name.and_then(effect));
             let explosion = [
-                def.get("Effect").and_then(bfe_content::Value::as_str),
-                def.get("WaterEffect")
-                    .and_then(bfe_content::Value::as_str)
-                    .or_else(|| def.get("Effect").and_then(bfe_content::Value::as_str)),
+                def_str(def, "Effect"),
+                def_str(def, "WaterEffect").or_else(|| def_str(def, "Effect")),
             ]
             .map(|name| name.and_then(effect));
             let name = def.get("GeometryName").and_then(bfe_content::Value::as_str).unwrap_or("");
@@ -565,12 +745,34 @@ impl Combat {
                     .collect()
             })
             .collect();
+        // The rockets and shells drawn ahead of the world (`launcher_flight`),
+        // those the battle draws with a model or a trail.
+        let launchers = defs
+            .weapons
+            .iter()
+            .map(|weapon| {
+                let charges = weapon.record.get("charges").and_then(bfe_content::Value::as_array).map(|list| list.iter()).into_iter().flatten();
+                std::iter::once(None)
+                    .chain(charges.map(Some))
+                    .map(|charge| {
+                        let field = |key: &str| charge.and_then(|charge| charge.get(key)).or_else(|| weapon.record.get(key));
+                        let round = field("ordnance")?;
+                        let flight = launcher_flight(round, swbf2)?;
+                        let definition = defs.combat_id(round)? as usize;
+                        let style = definitions.get(definition).copied().flatten()?;
+                        let look = &styles[style];
+                        if look.model.is_none() && look.trail.is_none() && look.enhanced_trail.is_none() {
+                            return None;
+                        }
+                        Some(Launcher { definition, style, ..flight })
+                    })
+                    .collect()
+            })
+            .collect::<Vec<Vec<Option<Launcher>>>>();
         crate::loading_work::frame().await;
         bridge.r.core.state.reset();
         let mut presented: bfe_presentation::Content = serde_json::from_value(library.descriptor.clone()).map_err(|e| e.to_string())?;
-        // A 2005 model particle stands as its effect is turned (a shield
-        // generator's glass tank upright round its beam).
-        presented.held_model_turn = content.content.battle.family == bfe_content::GameFamily::Swbf2;
+        presented.swbf2_particle_axes = swbf2;
         let effects = bfe_presentation::Presentation::new(
             presented,
             bfe_presentation::Limits { effects: 1024, emitters: 4096, particles: particle_limit, commands: 2048, events: 32768 },
@@ -606,6 +808,7 @@ impl Combat {
             .filter_map(|c| super::destruction::explosion_of(&c.record))
             .flat_map(|name| super::destruction::explosion_ids(&defs, name).collect::<Vec<_>>())
             .collect();
+        let enhanced_deaths = if swbf2 { enhanced_deaths(&defs, &droid_explosions) } else { Vec::new() };
         // warmup: each group's longest particle life,
         // at most 4 s.
         let lifetime = |d: &serde_json::Value| d["transformer"]["lifetime"].as_f64().unwrap_or(0.);
@@ -624,6 +827,7 @@ impl Combat {
         scratch.offset.reserve(3);
         Ok(Self {
             mission_effects: None,
+            shown_water: super::water::shown_only(content),
             drop_feet: Vec::with_capacity(256),
             drop_sun: [0., -1., 0.],
             ordnance,
@@ -649,8 +853,13 @@ impl Combat {
             orphans: Vec::with_capacity(64),
             cosmetics: Vec::with_capacity(COSMETICS),
             barrels,
+            launchers,
+            rockets: Vec::with_capacity(ROCKETS),
+            own_ends: Vec::with_capacity(ROCKETS),
             trace: std::env::var_os("BFE_HUD_TRACE").is_some(),
-            names: std::iter::once(String::new()).chain(defs.registry.combat.iter().map(|(name, _)| name.clone())).collect(),
+            names: std::iter::once(String::new()).chain(defs.registry.definitions().map(|(name, _)| name.clone())).collect(),
+            combat_count: defs.registry.combat.len(),
+            deployed: defs.registry.deployed.iter().map(|(path, _)| path.clone()).collect(),
             visible: 0,
             refused: 0,
             effect_names,
@@ -688,9 +897,37 @@ impl Combat {
             map_effects,
             destruction,
             droid_explosions,
+            enhanced_deaths,
             hull_fx: super::hull_effects::HullEffects::new(),
             space_models: Vec::new(),
         })
+    }
+    /// A 2005 building (a turret) was destroyed at `at`: with Enhanced
+    /// destruction a blast and a wreck that smoulders there.
+    pub fn building_wrecked(&mut self, at: [f64; 3]) {
+        if self.family == bfe_family::GameFamily::Swbf2 && self.destruction.enhanced {
+            self.destruction.wreck([at[0], at[1] + 1.0, at[2]], WRECK_HALF[1], 1.6, 0.5);
+        }
+    }
+    /// An explosion's Enhanced destruction falls due (2005 battles): a hull's
+    /// or building's wreck, or a blast over the game's own effect. A rocket's
+    /// explosion with Enhanced rockets already has its extras and gets none.
+    fn enhanced_death(&mut self, definition: usize, at: [f64; 3]) {
+        let Some(Some((scale, electric, wreck))) = self.enhanced_deaths.get(definition).copied() else {
+            return;
+        };
+        if !self.destruction.enhanced {
+            return;
+        }
+        if wreck {
+            let half = WRECK_HALF[usize::from(scale < 2.)];
+            self.destruction.wreck(at, half, scale, electric);
+            return;
+        }
+        let rocket = self.definitions.get(definition).copied().flatten().is_some_and(|style| self.styles[style].enhanced_blast.is_some());
+        if !(rocket && self.enhanced_rockets) {
+            self.destruction.blast_scaled(at, scale, electric);
+        }
     }
     // Effects.play for a one-shot: its handle is never used again. A missing
     // group plays nothing; a full batch or pool is counted and dropped.
@@ -735,6 +972,9 @@ impl Combat {
         cast: &mut dyn FnMut([f64; 3], [f64; 3], f64) -> Option<f64>,
     ) {
         let Some(barrel) = self.barrels.get(weapon).and_then(|levels| levels.get(level)).copied().flatten() else {
+            if let Some(launcher) = self.launchers.get(weapon).and_then(|levels| levels.get(level)).copied().flatten() {
+                self.launch_rocket(launcher, origin, aim, spread, cast);
+            }
             return;
         };
         if self.cosmetics.len() == COSMETICS {
@@ -761,8 +1001,9 @@ impl Combat {
         let reach = cast(origin, direction, barrel.speed * barrel.span).unwrap_or(f64::INFINITY);
         let life = barrel.span.min(reach / barrel.speed);
         self.serial = self.serial.wrapping_add(1).max(1);
-        // Drawn first later in this frame, about half a tick after it fired.
-        let born = self.clock - 1. / 120.;
+        // Drawn first later in this frame, one tick into its flight (all of
+        // a flight shorter than that), as the world's rounds first show.
+        let born = self.clock - (life * 60. - 1e-3).clamp(0., 1.) / 60.;
         self.cosmetics.push(Cosmetic {
             key: self.serial,
             style: barrel.style,
@@ -791,6 +1032,168 @@ impl Combat {
             );
         }
     }
+    /// The player's own rocket or shell, fired this frame in his replay: drawn
+    /// from now as a network projectile of its own, along the aim turned by the
+    /// press's spread, until the world's copy takes over its slot.
+    fn launch_rocket(
+        &mut self,
+        launcher: Launcher,
+        origin: [f64; 3],
+        aim: [f64; 3],
+        spread: [f64; 2],
+        cast: &mut dyn FnMut([f64; 3], [f64; 3], f64) -> Option<f64>,
+    ) {
+        if self.rockets.len() == ROCKETS {
+            return;
+        }
+        let mut direction = Vector3::new(aim[0], aim[1], aim[2]);
+        let mut turn = Quaternion::default();
+        turn.set_from_axis_angle(&Vector3::new(0., 1., 0.), spread[0]);
+        direction.apply_quaternion(&turn);
+        let mut side = Vector3::new(direction.z, 0., -direction.x);
+        side.normalize();
+        turn.set_from_axis_angle(&side, -spread[1]);
+        direction.apply_quaternion(&turn);
+        direction.normalize();
+        if ![direction.x, direction.y, direction.z].iter().chain(&origin).all(|n| n.is_finite()) {
+            return;
+        }
+        // A rocket stops at the nearest surface on its line, as the world's does,
+        // and waits there for the world's word of its impact; a falling shell's
+        // line is not straight, it flies on until that word.
+        let reach = if launcher.fall > 0. {
+            f64::INFINITY
+        } else {
+            cast(origin, [direction.x, direction.y, direction.z], launcher.top * launcher.span).unwrap_or(f64::INFINITY)
+        };
+        let mut right = Vector3::new(0., 1., 0.);
+        right.cross(&direction);
+        if right.length_sq() < 1e-8 {
+            right.set(1., 0., 0.);
+        }
+        right.normalize();
+        let mut up = direction;
+        up.cross(&right);
+        let mut basis = three::Matrix4::default();
+        basis.make_basis(&right, &up, &direction);
+        let mut nose = Quaternion::default();
+        nose.set_from_rotation_matrix(&basis);
+        let Some(slot) = self.net_free.pop() else {
+            return;
+        };
+        self.serial = self.serial.wrapping_add(1).max(1);
+        let key = (u32::MAX - self.serial, u32::MAX);
+        self.net_bound.insert(key, slot);
+        self.net[slot] = Net { active: true, id: key.0, generation: key.1, style: launcher.style, ..Default::default() };
+        self.rockets.push(Rocket {
+            key,
+            slot,
+            launcher,
+            origin,
+            direction: [direction.x, direction.y, direction.z],
+            quaternion: [nose.x, nose.y, nose.z, nose.w],
+            born: self.clock,
+            last: self.tick,
+            world: None,
+            offset: [0.; 3],
+            goal: [0.; 3],
+            eased: self.clock,
+            reach,
+        });
+        if self.trace {
+            eprintln!("ord: rocket key={} def={} wall={:.1} at={origin:.3?} dir={:.4?}", key.0, self.names[launcher.definition], wall(), [direction.x, direction.y, direction.z]);
+        }
+        self.net_count = self.rocket_sample(self.rockets.len() - 1, self.net_count, true);
+    }
+    /// One sample of a drawn rocket at the shown tick: where its own flight has
+    /// it now, on the frame clock.
+    fn rocket_sample(&mut self, at: usize, mut net_count: usize, first: bool) -> usize {
+        let tick = self.tick;
+        // Eased toward the world's word at 8 a second (a 0.1 s step covers most of it).
+        let ease = ((self.clock - self.rockets[at].eased) * 8.).clamp(0., 1.);
+        let rocket = &mut self.rockets[at];
+        for i in 0..3 {
+            rocket.offset[i] += (rocket.goal[i] - rocket.offset[i]) * ease;
+        }
+        rocket.eased = self.clock;
+        let r = *rocket;
+        let age = (self.clock - r.born).max(0.);
+        let (along, fall, speed) = r.launcher.flight(age);
+        let (along, speed) = if along >= r.reach { (r.reach, 0.) } else { (along, speed) };
+        let position: [f64; 3] = std::array::from_fn(|i| r.origin[i] + r.direction[i] * along - if i == 1 { fall } else { 0. } + r.offset[i]);
+        let velocity: [f64; 3] = std::array::from_fn(|i| r.direction[i] * speed - if i == 1 { r.launcher.fall * age } else { 0. });
+        if net_count == limits::NET_COMMANDS {
+            self.ordnance.net_flush(net_count);
+            net_count = 0;
+        }
+        let x = &mut self.ordnance.net_input[net_count * n::STRIDE..][..n::STRIDE];
+        x.fill(0.);
+        x[n::KIND] = nk::SAMPLE as f64;
+        x[n::SLOT] = r.slot as f64;
+        x[n::GENERATION] = r.key.1 as f64;
+        x[n::SCHEMA] = 6.;
+        x[n::TICK] = tick;
+        x[n::EXPIRY_TICK] = tick + ROCKET_WAIT * 60.;
+        x[n::STYLE] = r.launcher.style as f64;
+        x[n::TYPE] = nt::ROUND as f64;
+        x[n::POSITION..n::POSITION + 3].copy_from_slice(&position);
+        x[n::VELOCITY..n::VELOCITY + 3].copy_from_slice(&velocity);
+        x[n::QUATERNION..n::QUATERNION + 4].copy_from_slice(&r.quaternion);
+        x[n::LIFE] = (r.launcher.span - age).max(0.);
+        if first {
+            let look = &self.styles[r.launcher.style];
+            let trail = if self.enhanced_rockets { look.enhanced_trail.or(look.trail) } else { look.trail };
+            if let Some(group) = trail {
+                self.net[r.slot].trail = self.effects.start_turned(group, position, velocity, r.quaternion, r.key.0);
+            }
+        }
+        let mut flags = 0;
+        if self.styles[r.launcher.style].model.is_some() {
+            flags |= 1 << nf::MESH;
+        }
+        if self.net[r.slot].trail.is_some() {
+            flags |= 1 << nf::TRAIL;
+        }
+        let x = &mut self.ordnance.net_input[net_count * n::STRIDE..][..n::STRIDE];
+        x[n::FLAGS] = flags as f64;
+        self.net[r.slot].expiry = tick + ROCKET_WAIT * 60.;
+        self.rockets[at].last = tick;
+        net_count + 1
+    }
+    /// Each drawn rocket's sample for this frame. One the world never sent a
+    /// copy of in ROCKET_WAIT, or past its life, is let go where it is.
+    fn step_rockets(&mut self, mut net_count: usize) -> usize {
+        let mut at = 0;
+        while at < self.rockets.len() {
+            let r = self.rockets[at];
+            let age = self.clock - r.born;
+            if (r.world.is_none() && age > ROCKET_WAIT.min(r.launcher.span)) || age > r.launcher.span + ROCKET_WAIT {
+                self.rockets.swap_remove(at);
+                net_count = self.end_rocket(r, net_count);
+                continue;
+            }
+            net_count = self.rocket_sample(at, net_count, false);
+            at += 1;
+        }
+        net_count
+    }
+    /// A drawn rocket's end at the shown tick, where it is drawn.
+    fn end_rocket(&mut self, r: Rocket, mut net_count: usize) -> usize {
+        if net_count == limits::NET_COMMANDS {
+            self.ordnance.net_flush(net_count);
+            net_count = 0;
+        }
+        let x = &mut self.ordnance.net_input[net_count * n::STRIDE..][..n::STRIDE];
+        x.fill(0.);
+        x[n::KIND] = nk::END as f64;
+        x[n::SLOT] = r.slot as f64;
+        x[n::GENERATION] = r.key.1 as f64;
+        x[n::SCHEMA] = 7.;
+        x[n::TICK] = self.tick;
+        self.net_bound.remove(&r.key);
+        self.net[r.slot].expiry = self.tick;
+        net_count + 1
+    }
     /// PlayerCombat.presentCharge's glow: a weapon's ChargeUpEffect at its
     /// fire point, turned as the gun is, its colour and alpha scaled by the
     /// charge. `handle` is the one this gave last frame for the same gun
@@ -816,6 +1219,11 @@ impl Combat {
     }
     pub fn find_effect_group(&self, name: &str) -> Option<usize> {
         lookup_effect_swbf2(&self.effect_names, name)
+    }
+    /// The first weapon of the battle's list whose first charge level fires a
+    /// bolt (the fixed battle's effects check fires one through `predict`).
+    pub fn bolt_weapon(&self) -> Option<usize> {
+        self.barrels.iter().position(|levels| levels.first().copied().flatten().is_some())
     }
     /// Resolve a named effect group case-insensitively and log once per distinct
     /// missing name so absent effects in a loaded pack never disappear silently.
@@ -964,6 +1372,8 @@ impl Combat {
             self.pending.clear();
             self.orphans.clear();
             self.cosmetics.clear();
+            self.rockets.clear();
+            self.own_ends.clear();
             self.flames.clear();
             for timed in self.timed_effects.drain(..) {
                 self.effects.stop(timed.handle);
@@ -988,6 +1398,11 @@ impl Combat {
             self.ordnance.net_input[n::KIND] = nk::RESET as f64;
             net_count = 1;
         }
+        // Deployed ids (past the combat registry) only when the server names
+        // what this client does; a disagreeing server's are left undrawn.
+        let deployed = receiver.deployed_agrees(&self.deployed);
+        let combat_count = self.combat_count;
+        let known = |definition: usize| definition <= combat_count || deployed;
         for field in receiver.publications.iter() {
             let row = &field.row;
             if row[wire::KIND] != wk::COMBAT as f64 {
@@ -1010,7 +1425,13 @@ impl Combat {
                     self.refused += 1;
                     continue;
                 }
+                if schema == 2 {
+                    super::water::shot_end(self.shown_water.as_ref(), &mut self.scratch);
+                }
                 let source = &self.scratch;
+                if !known(source.definition as usize) {
+                    continue;
+                }
                 // Reject unavailable styles before claiming a retained slot.
                 let Some(style) = self.definitions.get(source.definition as usize).copied().flatten() else {
                     continue;
@@ -1029,7 +1450,10 @@ impl Combat {
                         // clock reaches this record's tick, its last stretch
                         // flown into the point it names. Without this it
                         // flew on past what it hit for the life it had left.
-                        let flying = self.net_bound.get(&key).copied();
+                        // The player's own rocket drawn ahead ends at this
+                        // point now, and the blast beside this record shows now.
+                        let drawn = self.rockets.iter().position(|r| r.world == Some(key));
+                        let flying = self.net_bound.get(&key).copied().or_else(|| drawn.map(|at| self.rockets[at].slot));
                         if let Some(net) = flying {
                             if net_count == limits::NET_COMMANDS {
                                 self.ordnance.net_flush(net_count);
@@ -1039,11 +1463,19 @@ impl Combat {
                             x.fill(0.);
                             x[n::KIND] = nk::END as f64;
                             x[n::SLOT] = net as f64;
-                            x[n::GENERATION] = generation as f64;
+                            x[n::GENERATION] = if drawn.is_some() { u32::MAX } else { generation } as f64;
                             x[n::SCHEMA] = 2.;
-                            x[n::TICK] = stamp;
+                            x[n::TICK] = if drawn.is_some() { tick } else { stamp };
                             x[n::POSITION..n::POSITION + 3].copy_from_slice(&position);
                             net_count += 1;
+                        }
+                        if let Some(at) = drawn {
+                            let r = self.rockets.swap_remove(at);
+                            self.net_bound.remove(&r.key);
+                            self.net[r.slot].expiry = tick;
+                            if self.own_ends.len() < ROCKETS {
+                                self.own_ends.push((stamp, stamp - tick, position));
+                            }
                         }
                         if flying.is_none() {
                             if self.orphans.len() == self.orphans.capacity() {
@@ -1184,6 +1616,9 @@ impl Combat {
                 }
             } else if schema == 5 && bytes.len() == 33 {
                 let definition = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+                if !known(definition) {
+                    continue;
+                }
                 let group = self
                     .definitions
                     .get(definition)
@@ -1198,12 +1633,25 @@ impl Combat {
                         bytes[32]
                     );
                 }
+                // The blast of the player's own round drawn ahead: beside its end
+                // record (same tick, within a few metres), shown as early.
+                let near = |at: &[f64; 3]| at[0].is_nan() || (0..3).map(|i| (at[i] - position[i]) * (at[i] - position[i])).sum::<f64>() < 9.;
+                let stamp = self.own_ends.iter().find(|(end, _, at)| *end == stamp && near(at)).map_or(stamp, |(_, lead, _)| stamp - lead);
                 let quiet = self.destruction.enhanced && self.droid_explosions.contains(&definition);
                 self.defer(if quiet { None } else { group }, position, id, stamp, false);
                 // Enhanced rockets: the explosion's extras over its own (flash, sparks, smoke).
                 let extra = self.definitions.get(definition).copied().flatten().and_then(|style| self.styles[style].enhanced_blast);
                 if self.enhanced_rockets && !quiet {
                     self.defer(extra, position, id, stamp, false);
+                }
+                // A 2005 explosion's own pieces (NumChunks), Classic and Enhanced alike.
+                if self.debris.bursts(definition) {
+                    self.defer(Some(CHUNK_BURST + definition), position, id, stamp, false);
+                }
+                // Enhanced destruction (2005): a blast, or a hull's wreck, at
+                // the explosion's own tick.
+                if self.destruction.enhanced && self.enhanced_deaths.get(definition).is_some_and(Option::is_some) {
+                    self.defer(Some(ENHANCED_DEATH + definition), position, id, stamp, false);
                 }
             } else if schema == 6 || schema == 7 {
                 let valid = if schema == 6 { bytes.len() == 82 } else { bytes.len() == 4 };
@@ -1213,6 +1661,9 @@ impl Combat {
                 }
                 let style = if schema == 6 {
                     let definition = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+                    if !known(definition) {
+                        continue;
+                    }
                     let Some(style) = self.definitions.get(definition).copied().flatten() else {
                         continue;
                     };
@@ -1225,17 +1676,62 @@ impl Combat {
                 let slot = if let Some(&slot) = self.net_bound.get(&key) {
                     slot
                 } else {
+                    let tracked = self.rockets.iter().position(|r| r.world == Some(key));
                     if schema == 7 {
+                        // Gone without an impact record: the drawn rocket goes now.
+                        if let Some(at) = tracked {
+                            let r = self.rockets.swap_remove(at);
+                            net_count = self.end_rocket(r, net_count);
+                        }
                         continue;
                     }
-                    let Some(slot) = self.net_free.pop() else {
-                        self.refused += 1;
+                    // The world's copy of the player's own rocket drawn ahead:
+                    // the drawn one flies on as the client has it, each of the
+                    // world's samples moving it toward where the world's says it
+                    // is now (carried forward by the time the drawn one is
+                    // ahead); nothing of the world's copy is drawn beside it.
+                    let owner = u32::from_le_bytes(bytes[9..13].try_into().unwrap());
+                    let mine = tracked.or_else(|| {
+                        (owner == own.0).then(|| self.rockets.iter().position(|r| r.world.is_none() && Some(r.launcher.style) == style)).flatten()
+                    });
+                    if let Some(at) = mine {
+                        let scalar = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as f64;
+                        let position: [f64; 3] = std::array::from_fn(|i| scalar(25 + i * 4));
+                        let velocity: [f64; 3] = std::array::from_fn(|i| scalar(37 + i * 4));
+                        let r = &mut self.rockets[at];
+                        let age = r.launcher.span - scalar(77);
+                        let ahead = (self.clock - r.born - age).max(0.);
+                        let (along, fall, _) = r.launcher.flight(self.clock - r.born);
+                        // The world's sample carried forward by `ahead` along its own
+                        // heading, speeding up (a missile) or falling (a shell) as the
+                        // class does.
+                        let speed = (0..3).map(|i| velocity[i] * velocity[i]).sum::<f64>().sqrt();
+                        let (then, later) = (r.launcher.flight(age), r.launcher.flight(age + ahead));
+                        for i in 0..3 {
+                            let heading = if speed > 1e-6 { velocity[i] / speed } else { r.direction[i] };
+                            let carried = if r.launcher.fall > 0. {
+                                velocity[i] * ahead - if i == 1 { 0.5 * r.launcher.fall * ahead * ahead } else { 0. }
+                            } else {
+                                heading * (later.0 - then.0)
+                            };
+                            let drawn = r.origin[i] + r.direction[i] * along - if i == 1 { fall } else { 0. };
+                            r.goal[i] = position[i] + carried - drawn;
+                        }
+                        if r.world.is_none() && self.trace {
+                            eprintln!("ord: rocket key={} follows id={id} tick={stamp} shown={tick:.3} ahead={ahead:.3} off={:.3?} wall={:.1}", r.key.0, r.goal, wall());
+                        }
+                        r.world = Some(key);
                         continue;
-                    };
-                    self.net_bound.insert(key, slot);
-                    self.net[slot] = Net { active: true, id, generation, ..Default::default() };
-                    fresh = true;
-                    slot
+                    } else {
+                        let Some(slot) = self.net_free.pop() else {
+                            self.refused += 1;
+                            continue;
+                        };
+                        self.net_bound.insert(key, slot);
+                        self.net[slot] = Net { active: true, id, generation, ..Default::default() };
+                        fresh = true;
+                        slot
+                    }
                 };
                 if net_count == limits::NET_COMMANDS {
                     self.ordnance.net_flush(net_count);
@@ -1245,6 +1741,7 @@ impl Combat {
                 x.fill(0.);
                 x[n::KIND] = if schema == 7 { nk::END } else { nk::SAMPLE } as f64;
                 x[n::SLOT] = slot as f64;
+                // A slot made by a rocket drawn ahead keeps that rocket's life.
                 x[n::GENERATION] = generation as f64;
                 x[n::SCHEMA] = schema as f64;
                 x[n::TICK] = stamp;
@@ -1419,7 +1916,7 @@ impl Combat {
                     let due = bolt.flight + bolt.life * 60.;
                     let id = bolt.id;
                     let rail = self.styles[bolt.style].rail.is_some();
-                    if tick - due <= 18. {
+                    if pending_within_window(tick, due) {
                         self.defer(group, position, id, due, rail);
                     }
                 }
@@ -1430,14 +1927,18 @@ impl Combat {
             let (group, position, id, due, rail) = self.pending[pending];
             if tick >= due {
                 self.pending.remove(pending);
-                if tick - due <= 18. {
+                if pending_within_window(tick, due) {
                     if self.trace && group.is_some() {
                         eprintln!("ord: effect id={id} due={due:.3} shown={tick:.3} wall={:.1} at={position:.3?}", wall());
                     }
                     // NetworkCombatViews.impact: an Enhanced sniper round's
                     // impact waits for its drawn tracer to arrive
                     // (Ordnance.deferSniperImpact); the trace plays it.
-                    if rail && self.enhanced_sniper && self.rail_impacts.len() < self.rail_impacts.capacity() {
+                    if let Some(definition) = group.and_then(|g| g.checked_sub(ENHANCED_DEATH)) {
+                        self.enhanced_death(definition, position);
+                    } else if let Some(definition) = group.and_then(|g| g.checked_sub(CHUNK_BURST)) {
+                        self.debris.burst(definition, position, id);
+                    } else if rail && self.enhanced_sniper && self.rail_impacts.len() < self.rail_impacts.capacity() {
                         self.rail_impacts.push((group, position, id));
                     } else {
                         self.play(group, position, None, id);
@@ -1447,7 +1948,8 @@ impl Combat {
                 pending += 1;
             }
         }
-        self.net_count = net_count;
+        self.net_count = self.step_rockets(net_count);
+        self.own_ends.retain(|(stamp, _, _)| *stamp + 30. > tick);
     }
     /// The frame's rounds as drawn, once its bodies are posed. `muzzle`
     /// says where the gun of a unit (id, generation) that fires a class of
@@ -1474,7 +1976,7 @@ impl Combat {
         };
         // These observed bolts occupy unused draw slots only while the view is submitted.
         let top = self.top;
-        self.top += mission.rounds.display(self.tick, &mut self.bolts[top..]);
+        self.top += mission.rounds.display(self.tick, self.enhanced_bolts, &mut self.bolts[top..]);
         let beams = mission.rounds.take_beams(self.tick);
         swbf2::fade::apply(&mission.fades, self.tick, self.clock, &mut self.bolts[..self.top], &mut self.cosmetics);
         if self.trace {
@@ -1530,6 +2032,10 @@ impl Combat {
         for (slot, bolt) in self.bolts[..self.top].iter_mut().enumerate() {
             if !bolt.active || bolt.predicted.is_some() {
                 continue;
+            }
+            if !bolt.seen && tick >= bolt.flight {
+                bolt.seen = true;
+                bolt.flight = first_drawn_flight(bolt.flight, bolt.life, tick);
             }
             if !bolt.aimed {
                 // Resolved at its first draw, against the shooter's body as
@@ -2036,6 +2542,22 @@ pub(super) fn census_rail_color(def: &bfe_content::Value) -> [f64; 3] {
     rail_color(def)
 }
 
+/// The flight tick a round is drawn from once it first shows, at the shown
+/// `tick`: by then it has flown one tick of its flight (all of a flight
+/// shorter than a tick), so its first frame shows the bolt out of the gun
+/// beside its muzzle flash, never a streak of no length that draws nothing.
+/// A round already further along keeps its own tick.
+fn first_drawn_flight(flight: f64, life: f64, tick: f64) -> f64 {
+    let lead = (life * 60. - 1e-3).clamp(0., 1.);
+    flight.min(tick - lead)
+}
+
+const PENDING_LATE_WINDOW: f64 = 42.;
+
+fn pending_within_window(tick: f64, due: f64) -> bool {
+    tick - due <= PENDING_LATE_WINDOW
+}
+
 fn lookup_effect_released(effect_names: &[(String, usize)], name: &str) -> Option<usize> {
     effect_names.iter().find(|(n, _)| n == name).map(|(_, g)| *g)
 }
@@ -2047,6 +2569,44 @@ fn lookup_effect_swbf2(effect_names: &[(String, usize)], name: &str) -> Option<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_round_first_shows_one_tick_into_its_flight() {
+        // The player's own shot, judged three ticks before the shown tick and
+        // started there: drawn as having flown one tick (5 m at 300 m/s).
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(close(first_drawn_flight(313.151, 0.0709, 313.151), 312.151));
+        // A bot's bolt first shown a quarter of a tick after its launch.
+        assert!(close(first_drawn_flight(357., 0.1, 357.25), 356.25));
+        // A round further along keeps its own flight.
+        assert!(close(first_drawn_flight(355., 0.1, 357.5), 355.));
+        // A 2000 m/s round that strikes 21 m out (0.0106 s, under a tick):
+        // drawn once at its end, still inside its flight.
+        let flight = first_drawn_flight(334.933, 0.0106, 334.933);
+        let elapsed = (334.933 - flight) / 60.;
+        assert!(elapsed > 0.0105 && elapsed < 0.0106, "{elapsed}");
+    }
+
+    // Every launcher's rocket of both games leaves the launcher on the player's screen at the tick
+    // his replay fires it, flying as its own world flies it; a rifle's bolt or a 2005 bullet does not
+    // take this path (bolts have their own).
+    #[test]
+    fn every_launchers_own_rocket_is_drawn_ahead_in_both_games() {
+        let parse = |text: &str| bfe_content::json::parse(text).unwrap();
+        let flight = |text: &str, swbf2: bool| launcher_flight(&parse(text), swbf2).map(|l| (l.start, l.accel, l.top, l.fall, l.span));
+        // The 2004 torpedo launchers' missile, the mortar's shell and the jet trooper's rocket.
+        assert_eq!(flight(r#"{"base":"missile","Velocity":55,"LifeSpan":8}"#, false), Some((55., 0., 55., 0., 8.)));
+        assert_eq!(flight(r#"{"base":"shell","Velocity":40,"Gravity":1.75,"LifeSpan":3}"#, false), Some((40., 0., 40., 9.8 * 1.75, 3.)));
+        assert_eq!(flight(r#"{"base":"bullet","Velocity":40,"LifeSpan":8,"GeometryName":"com_weap_missile"}"#, false), Some((40., 0., 40., 0., 8.)));
+        // The 2004 world reads no MinSpeed or Acceleration: such keys change nothing there.
+        assert_eq!(flight(r#"{"base":"missile","Velocity":55,"MinSpeed":20,"Acceleration":80,"LifeSpan":8}"#, false), Some((55., 0., 55., 0., 8.)));
+        // The 2005 rocket launcher's missile: MinSpeed, then Acceleration up to Velocity.
+        assert_eq!(flight(r#"{"base":"missile","Velocity":100,"MinSpeed":20,"Acceleration":80,"LifeSpan":5}"#, true), Some((20., 80., 100., 0., 5.)));
+        // Not drawn ahead here: bolts, a bullet without a model, any 2005 bullet.
+        assert_eq!(flight(r#"{"base":"bolt","Velocity":150}"#, false), None);
+        assert_eq!(flight(r#"{"base":"bullet","Velocity":40}"#, false), None);
+        assert_eq!(flight(r#"{"base":"bullet","Velocity":400,"GeometryName":"x"}"#, true), None);
+    }
 
     #[test]
     fn effect_lookup_stays_exact_in_2004_and_case_insensitive_in_2005() {
@@ -2079,6 +2639,21 @@ mod tests {
     }
 
     #[test]
+    fn a_2005_bolt_without_a_light_colour_lights_nothing() {
+        // The vehicles' laser: a radius, no colour. The droids' rifle: both. A 2005 beam and
+        // every 2004 round keep the rule they had (white when the class names no colour).
+        let vehicle = bfe_content::json::parse(r#"{"LightRadius":5,"LaserGlowColor":"249 42 42 100"}"#).unwrap();
+        let rifle = bfe_content::json::parse(r#"{"LightRadius":4,"LightColor":"253 43 43 150"}"#).unwrap();
+        let unreadable = bfe_content::json::parse(r#"{"LightRadius":4,"LightColor":"253 43"}"#).unwrap();
+        assert!(!carries_light(&vehicle, "bolt", true));
+        assert!(!carries_light(&vehicle, "bullet", true));
+        assert!(!carries_light(&unreadable, "bolt", true));
+        assert!(carries_light(&rifle, "bolt", true));
+        assert!(carries_light(&vehicle, "beam", true));
+        assert!(carries_light(&vehicle, "bolt", false));
+    }
+
+    #[test]
     fn missing_effect_lookup_logs_once_per_name_and_skips_headshot() {
         let mut tracker = MissingEffects::default();
         assert_eq!(tracker.note("effect event", ""), None);
@@ -2091,5 +2666,14 @@ mod tests {
         let second = tracker.note("mine trail", "fx_absent_blink").unwrap();
         assert!(second.contains("fx_absent_blink"), "{second}");
         assert!(second.contains("mine trail"), "{second}");
+    }
+
+    #[test]
+    fn resent_explosion_arriving_after_resend_delay_is_still_played() {
+        // Server RESEND is 30 ticks and explosion journal lifetime is 42 ticks:
+        // a resent explosion arriving 30..42 ticks after its due tick must still play.
+        assert!(pending_within_window(1030., 1000.), "resent explosion at +30 ticks must not be dropped");
+        assert!(pending_within_window(1042., 1000.), "explosion at +42 tick expiry edge must still play");
+        assert!(!pending_within_window(1043., 1000.), "stale explosion past expiry window must drop");
     }
 }

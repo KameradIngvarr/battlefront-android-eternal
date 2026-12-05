@@ -167,30 +167,20 @@ impl Hull {
         target: Option<&Vector3>,
         fallback: Option<&Vector3>,
     ) -> Vector3 {
-        let human = self.human_seat(seat);
-        let forward = self.seat_forward(seat);
-        let converge = || -> Option<Vector3> {
-            let target = target?;
-            let mut out = Vector3::default();
-            out.sub_vectors(target, from);
-            if out.length_sq() > 1e-6 && out.dot(&forward) > 0.0 {
-                out.normalize();
-                Some(out)
-            } else {
-                None
-            }
-        };
         let p = self.pose.as_ref().expect("a firing rig");
         if let Some(a) = aimer
             .map(|k| &p.seats[seat].weapons[weapon].aimers[k])
             .filter(|a| a.bone.is_some())
         {
-            // A gunner who owns the shared turret (the 2004 AT-AT's head)
-            // sets the real barrel direction, even while the pilot aims elsewhere.
-            if a.posed && (a.on_target || (human && a.in_limits != Some(false))) {
-                if let Some(out) = converge() {
+            if a.on_target {
+                if let Some(target) = target {
+                    let mut out = Vector3::default();
+                    out.sub_vectors(target, from).normalize();
                     return out;
                 }
+            }
+            if !a.posed {
+                return a.facing;
             }
             let node = keys.direction_nodes[aimer.unwrap()].or(a.bone).unwrap();
             let mut out = Vector3::new(0.0, 0.0, 1.0);
@@ -200,11 +190,10 @@ impl Hull {
         if let Some(fallback) = fallback {
             return *fallback;
         }
-        if let Some(out) = converge() {
+        if let Some(target) = target {
+            let mut out = Vector3::default();
+            out.sub_vectors(target, from).normalize();
             return out;
-        }
-        if target.is_some() {
-            return forward;
         }
         let view = &self.seats[self.seat_index];
         aim_vector(view.aim_yaw, view.pitch)
@@ -231,7 +220,7 @@ impl Hull {
             *beam_from
         };
         let target = self.pose.as_ref().unwrap().seats[seat].target;
-        let fallback = (!self.human_seat(seat) && self.crewed(seat)).then(|| self.bot_aim(seat));
+        let fallback = self.crewed(seat).then(|| self.bot_aim(seat));
         self.shot_direction(
             seat,
             weapon,

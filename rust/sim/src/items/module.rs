@@ -13,11 +13,12 @@ use crate::store::{word_u32, DefId, Ref, StrId};
 
 /// An item class's fields the Rust reads, in the order `items_def` takes
 /// them (ITEM_FIELDS).
-const ITEM_FIELDS: [&str; 12] = ["base", "Gravity", "Rebound", "Friction", "LifeSpan", "MaxHealth", "HealthType", "ExplosionDeath", "ExplosionTrigger", "ExplosionExpire", "TriggerRadius", "SuppressRadius"];
+pub(crate) const ITEM_FIELDS: [&str; 17] = ["base", "Gravity", "Rebound", "Friction", "LifeSpan", "MaxHealth", "HealthType", "ExplosionDeath", "ExplosionTrigger", "ExplosionExpire", "TriggerRadius", "SuppressRadius",
+    "SoldierEnergy", "BuffOffenseTimer", "BuffOffenseMult", "BuffDefenseTimer", "BuffDefenseMult"];
 
 pub(crate) fn items_def_in(w: &mut crate::world::owner::World, id: u32) {
     let s = &mut w.sim;
-    let fields: [Field; 12] = call_fields(&s.calls, &s.strings);
+    let fields: [Field; 17] = call_fields(&s.calls, &s.strings);
     let def = ItemDef::read(|name| fields[ITEM_FIELDS.iter().position(|f| *f == name).expect("an item field")].clone());
     let d = defs_in(&mut w.ordnance);
     let i = id as usize;
@@ -37,6 +38,18 @@ pub(crate) fn items_pools_in(w: &mut crate::world::owner::World, n: u32) {
         })
         .collect();
     defs_in(&mut w.ordnance).pools = pools;
+}
+
+/// A 2005 auto turret item class's gun (`items_turret`, after its items_def).
+pub(crate) fn items_turret_in(w: &mut crate::world::owner::World, id: u32) {
+    let (row, _) = w.sim.calls.args();
+    let turret = crate::ordnance::defs::TurretDef::from_row(&row[..crate::ordnance::defs::TurretDef::WORDS]);
+    let d = defs_in(&mut w.ordnance);
+    let i = id as usize;
+    if d.turrets.len() <= i {
+        d.turrets.resize(i + 1, None);
+    }
+    d.turrets[i] = Some(turret);
 }
 
 /// The words of a command's record in the call block: 0 SpawnArgs, 1
@@ -64,6 +77,15 @@ fn with_cx<T>(w: &mut crate::world::owner::World, f: impl FnOnce(&mut Cx<'_, JsW
     });
     boundary.finish(w,true);
     result
+}
+
+/// A player leaving the battle or changing sides takes his 2005 auto turrets
+/// with him (Cx::withdraw_turrets). A battle with no turret class does nothing.
+pub(crate) fn withdraw_turrets_in(w: &mut crate::world::owner::World, character: Ref<Character>) -> usize {
+    if defs_in(&mut w.ordnance).turrets.iter().all(Option::is_none) || w.ordnance.turrets.is_empty() {
+        return 0;
+    }
+    with_cx(w, |cx| cx.withdraw_turrets(character))
 }
 
 pub(crate) fn items_update_in(w: &mut crate::world::owner::World, dt: f64, targets: u32) -> u32 {

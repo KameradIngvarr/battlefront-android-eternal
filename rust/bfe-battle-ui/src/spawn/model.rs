@@ -302,6 +302,10 @@ pub trait SpawnPort {
     fn post_required(&self) -> bool {
         true
     }
+    /// Reason the world refused the last change of unit at a command post, while the screen stays open.
+    fn change_refused(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Default front-line post selection algorithm (`FakeSpawnPort.choosePost`):
@@ -456,19 +460,22 @@ impl SpawnModel {
     ///
     /// At the start of a battle (`!opened_once`), class index starts at `0`;
     /// after a death, it starts on the class last played (`human.class_index`).
+    /// A class no longer listed (a hero's row, gone with the hero) starts the
+    /// screen on class one, as the 2005 deployment screen does; and the
+    /// screen never opens on a class the player cannot take while one is open.
     pub fn open(&mut self, port: &dyn SpawnPort, reason: OpenReason) {
         let human = port.human_state();
         let first = !self.opened_once;
         self.opened_once = true;
         self.state = SpawnState::Choosing;
         self.team = if human.team == 2 { 2 } else { 1 };
-        let roster = port.roster(self.team);
-        let max_idx = roster.len().saturating_sub(1);
-        self.class_index = if first {
-            0
-        } else {
-            human.class_index.min(max_idx)
-        };
+        let rows = port.roster_len(self.team);
+        self.class_index = if first || human.class_index >= rows { 0 } else { human.class_index };
+        if !port.class_open(self.team, self.class_index) {
+            if let Some(open) = (0..rows).find(|&i| port.class_open(self.team, i)) {
+                self.class_index = open;
+            }
+        }
         self.class_index = self.open_class_from(port, self.class_index, 0);
         let t_slot = (self.team as usize).min(2);
         let remembered = self.last_post[t_slot].as_deref().or(human.post.as_deref());
@@ -652,6 +659,24 @@ impl SpawnModel {
         };
         let i = next % eligible.len();
         self.post_cycle[t_slot] = (i + 1) % eligible.len();
+        let name = eligible[i].name.clone();
+        self.set_post(Some(name), PostChangeReason::Cycle, true)
+    }
+
+    /// Steps back to the eligible command post before the chosen one (a pad's left
+    /// shoulder; the right shoulder is `cycle_post`). The next forward step follows on from it.
+    pub fn cycle_post_back(&mut self, port: &dyn SpawnPort) -> bool {
+        if self.state != SpawnState::Choosing {
+            return false;
+        }
+        let eligible = self.eligible_posts(port);
+        let n = eligible.len();
+        if n == 0 {
+            return false;
+        }
+        let at = eligible.iter().position(|p| Some(p.name.as_str()) == self.post.as_deref());
+        let i = at.map_or(n - 1, |i| (i + n - 1) % n);
+        self.post_cycle[(self.team as usize).min(2)] = (i + 1) % n;
         let name = eligible[i].name.clone();
         self.set_post(Some(name), PostChangeReason::Cycle, true)
     }

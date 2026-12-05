@@ -11,7 +11,7 @@
 //! write stops the operation where it is and is returned to the caller.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -73,6 +73,31 @@ pub const BOOKKEEPING: &[&str] = &[
 /// preparation run writes again: no step's product, so no inventory lists it, and an export
 /// carries it like the rest of the tree.
 const MENU_MISSIONS: &str = "missions.json";
+
+/// Files an operating system or a file browser drops into a folder it shows (`Thumbs.db`,
+/// `desktop.ini`, `.DS_Store`, ...): one name per line, a trailing `*` matching any name that
+/// begins with the rest. The preparation tools read the same file, so both sides of the library
+/// check leave the same files out.
+const SYSTEM_FILES: &str = include_str!("../../../tools/system-files.txt");
+
+/// Whether a regular file of this name is a system file ([`SYSTEM_FILES`]): never prepared
+/// content, never exported, and never a reason to take a library for an unfinished one.
+pub fn is_system_file(name: &str) -> bool {
+    name.is_ascii()
+        && SYSTEM_FILES
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .any(|entry| match entry.strip_suffix('*') {
+                Some(prefix) => name.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)),
+                None => name.eq_ignore_ascii_case(entry),
+            })
+}
+
+/// A listed entry that is a system file: a regular file of a [`is_system_file`] name.
+fn system_entry(name: &OsStr, kind: Kind) -> bool {
+    kind == Kind::File && name.to_str().is_some_and(is_system_file)
+}
 
 /// Temporary files left by an interrupted marker publication.
 fn is_marker_leftover(name: &str) -> bool {
@@ -284,12 +309,12 @@ impl<'a> Ops<'a> {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.check(Op::Rename, to)?;
-        fs::rename(from, to)
+        crate::busy::rename(from, to)
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.check(Op::Remove, path)?;
-        match fs::remove_file(path) {
+        match crate::busy::remove_file(path) {
             Err(error) if !absent(&error) => Err(error),
             _ => Ok(()),
         }
@@ -297,7 +322,7 @@ impl<'a> Ops<'a> {
 
     fn remove_dir(&self, path: &Path) -> io::Result<()> {
         self.check(Op::Remove, path)?;
-        match fs::remove_dir(path) {
+        match crate::busy::remove_dir(path) {
             Err(error) if !absent(&error) => Err(error),
             _ => Ok(()),
         }
@@ -316,7 +341,7 @@ impl<'a> Ops<'a> {
 /// do not accept. A drive or share path whose every name is an ordinary one means the same
 /// place without that prefix.
 #[cfg(windows)]
-fn simplify(path: PathBuf) -> PathBuf {
+pub(crate) fn simplify(path: PathBuf) -> PathBuf {
     use std::ffi::OsStr;
     use std::path::Prefix;
     let ordinary = |name: &OsStr| {
@@ -355,7 +380,7 @@ fn simplify(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn simplify(path: PathBuf) -> PathBuf {
+pub(crate) fn simplify(path: PathBuf) -> PathBuf {
     path
 }
 
@@ -669,7 +694,7 @@ fn identify_install_with(ops: &Ops, install_dir: &Path) -> Checked<Swbf2Install>
 }
 
 /// The recorded source can come from another desktop platform when a tree is imported.
-fn absolute_game(game: &str) -> bool {
+pub(crate) fn absolute_game(game: &str) -> bool {
     let bytes = game.as_bytes();
     game.starts_with('/')
         || (bytes.len() >= 3
@@ -682,16 +707,21 @@ fn absolute_game(game: &str) -> bool {
         })
 }
 
-/// Whether the folder a record names is this copy. A record naming a folder that is not
-/// there is from another copy; a failed lookup is an error.
+/// Whether the folder a record names is this copy. A record naming a folder that is not there
+/// (in another system's spelling either) is of a copy that moved here: the game reinstalled
+/// elsewhere, another drive letter, a renamed user, the library taken to another computer. The
+/// library stays this copy's, never cleared or prepared again because a path changed; the tools
+/// check what they read from the copy (the missions' inputs) and record its new place. A folder
+/// that is still there and is not this copy is another copy. A failed lookup is an error.
 fn names_install(ops: &Ops, game: &str, install: &Swbf2Install) -> Checked<bool> {
     let path = Path::new(game);
     if !path.is_absolute() {
-        return Ok(false);
+        // Absolute in another system's spelling (the record's own check): not on this computer.
+        return Ok(absolute_game(game));
     }
     Ok(match ops.identity(path).map_err(io_failure("look up", path))? {
         Some(handle) => handle == install.handle,
-        None => false,
+        None => true,
     })
 }
 
@@ -752,7 +782,9 @@ fn contradicts_2005_layout(ops: &Ops, dir: &Path, check: &mut PayloadCheck) -> C
         Some(Kind::Dir) => {
             let entries = check.read(ops.list(&shell).map_err(io_failure("list", &shell)))?;
             // A copy stopped part way may hold some of them, or none.
-            if entries.iter().any(|(name, _)| !name.to_str().is_some_and(|n| LOADING_SCREEN.contains(&n))) {
+            if entries.iter().any(|(name, kind)| {
+                !system_entry(name, *kind) && !name.to_str().is_some_and(|n| LOADING_SCREEN.contains(&n))
+            }) {
                 return Ok(true);
             }
         }
@@ -777,6 +809,9 @@ fn contradicts_2005_layout(ops: &Ops, dir: &Path, check: &mut PayloadCheck) -> C
         let base = dir.join(folder);
         if check.read(exists(ops, &base))? {
             for (name, kind) in check.read(ops.list(&base).map_err(io_failure("list", &base)))? {
+                if system_entry(&name, kind) {
+                    continue;
+                }
                 if kind != Kind::Dir || check.read(foreign(&base.join(name).join(record), &signature))? {
                     return Ok(true);
                 }
@@ -798,7 +833,8 @@ fn write_origin(
         _ => return Err(unconfirmed(dir)),
     }
     let entries = ops.list(dir).map_err(io_failure("list", dir))?;
-    if entries.is_empty() {
+    // A folder a file browser has shown may hold its settings or thumbnails and nothing else.
+    if entries.iter().all(|(name, kind)| system_entry(name, *kind)) {
         return Ok(Origin::Fresh);
     }
     // Older clients hand over a new interior with only their canonical marker and the
@@ -1040,11 +1076,47 @@ fn read_outputs(value: &Value) -> Option<Vec<(String, Vec<Listed>)>> {
             if parts.len() > 3 || !content_path_ok(&path) || !seen.insert(path.to_ascii_lowercase()) {
                 return None;
             }
+            // A record written before the inventory left them out lists the suns with the shared
+            // step: the row is read as well formed and then stands for nothing.
+            if unlisted(&path) {
+                continue;
+            }
             listed.push(Listed { path, size, sha256 });
         }
         out.push((step.clone(), listed));
     }
     Some(out)
+}
+
+/// Drawing-only extras outside the record: the list of suns, which a preparation writes with
+/// the shared step and the menu's content additions add to a tree prepared before it existed.
+/// A tree plays with or without them, so they never decide whether it is complete: a file
+/// there needs no row, and a row there (records written before this rule list the suns) needs
+/// no file. The tools' inventory leaves the same folders out (`UNLISTED` in
+/// tools/zero_outputs2.py): one rule on both sides, or the client opens a library the tools
+/// then take for unfinished.
+pub(crate) const UNLISTED: &[&str] = &["common/sky"];
+
+/// Whether `path` (relative, `/` separated) is one of [`UNLISTED`] or inside one.
+pub(crate) fn unlisted(path: &str) -> bool {
+    UNLISTED
+        .iter()
+        .any(|top| path.strip_prefix(top).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+}
+
+/// The optional drawing-only packs' folders at the top of a tree: the water of a world without a
+/// terrain grid, the pieces units break into, the pulse values of the maps' energy materials, the
+/// props attached to placed objects, a map's haze, the list of the menu's movies and the aiming
+/// reticle's shapes. Each is
+/// written by optional steps of its own after the core and listed with the shared files once its
+/// step ends, never in the receipt's plan. A tree plays without them, and a pack stopped before it was listed is built again by its own step, so a file
+/// there never decides whether the tree is complete. The tools' side is `OPTIONAL_PACKS` in
+/// tools/zero_outputs2.py (their step keys are `<folder>:...`): one rule on both sides.
+pub(crate) const OPTIONAL_PACKS: &[&str] = &["water", "pieces", "energy", "attached", "haze", "movies", "reticles"];
+
+/// Whether `path` (relative, `/` separated) lies in one of the [`OPTIONAL_PACKS`].
+pub(crate) fn optional_pack(path: &str) -> bool {
+    path.split_once('/').is_some_and(|(top, _)| OPTIONAL_PACKS.contains(&top))
 }
 
 /// A path inside the tree that can be prepared content: safe, and not the tree's machinery.
@@ -1166,6 +1238,12 @@ fn classify(
             return Ok(Swbf2Record::Resumable);
         }
         for file in listed.iter() {
+            // An optional pack's listed file need not be there as listed: a step building its
+            // pack again replaces and removes files before the record says so, and a pack that
+            // is gone or damaged is built again by the menu's background run, not a preparation.
+            if optional_pack(&file.path) {
+                continue;
+            }
             if !listed_file_present(ops, dir, file)? {
                 return Ok(Swbf2Record::Resumable);
             }
@@ -1272,6 +1350,10 @@ fn publication_file(path: &str) -> bool {
 fn all_products_listed(ops: &Ops, root: &Path, relative: &str, expected: &BTreeSet<&str>) -> Checked<bool> {
     let dir = root.join(relative);
     for (name, kind) in ops.list(&dir).map_err(io_failure("list", &dir))? {
+        // A player who looked inside the library with a file browser still has a prepared one.
+        if system_entry(&name, kind) {
+            continue;
+        }
         let Some(name) = name.to_str() else {
             return Ok(false);
         };
@@ -1287,7 +1369,15 @@ fn all_products_listed(ops: &Ops, root: &Path, relative: &str, expected: &BTreeS
         } else {
             format!("{relative}/{name}")
         };
-        if path == "audio/enhanced" {
+        // The Enhanced sound keeps its own records; the optional packs ([`OPTIONAL_PACKS`]) are
+        // listed with the shared files once their steps end, and one stopped before that is
+        // written again by its own step.
+        if path == "audio/enhanced" || OPTIONAL_PACKS.contains(&path.as_str()) {
+            continue;
+        }
+        // The list of suns: the menu's content additions write it into a tree prepared before it
+        // existed, outside the record (drawing only). A tree with it still plays.
+        if unlisted(&path) {
             continue;
         }
         let listed = match kind {
@@ -1493,7 +1583,7 @@ pub fn content_files(dir: &Path) -> Result<Vec<ContentFileRecord>, String> {
             return Err("Content directory contains non-UTF-8 filename.".to_string());
         };
         let path = dir.join(&name);
-        if is_marker_leftover(&text.to_ascii_lowercase()) {
+        if is_marker_leftover(&text.to_ascii_lowercase()) || system_entry(&name, kind) {
             continue;
         }
         let handle = identity(&path)?;
@@ -1536,6 +1626,9 @@ fn collect(
                 .list(path)
                 .map_err(|e| format!("Failed to read directory {}: {e}", path.display()))?
             {
+                if system_entry(&name, kind) {
+                    continue;
+                }
                 let Some(text) = name.to_str() else {
                     return Err("Content directory contains non-UTF-8 filename.".to_string());
                 };
@@ -2091,8 +2184,11 @@ pub fn replace_record(session: &Swbf2Session, bytes: &[u8]) -> Result<(), String
     Ops::REAL
         .write_new(&temp, bytes)
         .map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
-    fs::rename(&temp, &path).map_err(|e| {
+    crate::busy::rename(&temp, &path).map_err(|e| {
         let _ = fs::remove_file(&temp);
         format!("Could not publish {}: {e}", path.display())
     })
 }
+
+mod restore;
+pub use restore::restore_shared_step;

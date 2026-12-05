@@ -24,6 +24,14 @@ pub struct Record {
     pub scales: Vec<f64>,
     pub layers: Vec<String>,
     pub low_res_scale: Option<f64>,
+    /// Terrain: the battlefield's centre (x, z) and radius, and the far end
+    /// of the map's own near scene. Outside the battlefield the near ground
+    /// ends at that range even when the view distance is set longer, and
+    /// the far ground starts where it always did.
+    pub ground_reach: Option<[f64; 4]>,
+    /// A 2005 far ground: the mean colour (0 to 1) of the near ground's layers,
+    /// by their weights over the map. Enhanced terrain brings the far picture to it.
+    pub ground_mean: Option<[f64; 3]>,
 }
 
 /// Extended material overrides used only on the 2005 static-world admission path.
@@ -318,6 +326,8 @@ impl Material {
                 values.insert("bakedLit",lit.map(|v|v as f32).to_vec());
             }
             values.insert("layerScale0",(0..4).map(scales).collect()); values.insert("layerScale1",(4..8).map(scales).collect());
+            // No reach: zero, which the shaders read as no rule.
+            values.insert("groundReach",record.ground_reach.map_or(vec![0.;4],|r|r.map(|v|v as f32).to_vec()));
         }
         Ok(Self { key: selector.key.clone(), flags: side | if f&2!=0 { 4 } else { 0 } | 8 | if f&1!=0 && kind!="unlit" && !record.far && !record.terrain { 16 } else { 0 } | if record.terrain { 32 } else { 0 },
             receive_shadow: kind!="baked" && kind!="unlit", blend, values, samplers: textures })
@@ -458,7 +468,8 @@ impl Material {
                 let repeat = record.low_res_scale.filter(|v| *v > 0.).unwrap_or(1.);
                 values.insert("farOrigin", vec![geometry.bounds[4] as f32, geometry.bounds[6] as f32]);
                 values.insert("layerScales", vec![((geometry.bounds[7] - geometry.bounds[4]) / repeat) as f32, ((geometry.bounds[9] - geometry.bounds[6]) / repeat) as f32]);
-                values.insert("bakedLit", vec![(145. / 255.) as f32, (120. / 255.) as f32, (90. / 255.) as f32]);
+                // The 2005 far ground reads bakedLit as the near layers' mean colour (zero: none known).
+                values.insert("bakedLit", record.ground_mean.unwrap_or([0.; 3]).map(|v| v as f32).to_vec());
             } else {
                 values.insert("farOrigin", vec![0., 0.]);
                 values.insert("layerScales", vec![scales(0), scales(1)]);
@@ -466,6 +477,8 @@ impl Material {
             }
             values.insert("layerScale0", (0..4).map(scales).collect());
             values.insert("layerScale1", (4..8).map(scales).collect());
+            // No reach: zero, which the shaders read as no rule.
+            values.insert("groundReach", record.ground_reach.map_or(vec![0.; 4], |r| r.map(|v| v as f32).to_vec()));
         }
         Ok(Self {
             key: selector.key.clone(),

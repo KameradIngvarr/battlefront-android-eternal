@@ -6,7 +6,7 @@
 //! their rates, its barrels' kick, and one pass over the rig for the
 //! muzzles, eyes and riders the rest of the tick reads.
 
-use super::hull::{angle, approach, Hull, DOWN, UP};
+use super::hull::{angle, approach, Hull, UP};
 use super::VehicleWorld;
 use crate::pose::{Clip, Pose};
 use crate::rig::hull::HullRig;
@@ -66,9 +66,6 @@ pub struct SeatPose {
     pub yaw_rate: f64,
     pub target: Option<Vector3>,
     pub eye: Vector3,
-    pub track_center: Vector3,
-    pub track_offset: Vector3,
-    pub tilt: f64,
     pub pivot: Vector3,
     pub up: Vector3,
     pub yaw_factor: f64,
@@ -425,56 +422,9 @@ impl Hull {
             if !player && !self.crewed(i) {
                 continue;
             }
-            let human = self.human_seat(i);
+            let origin = self.seat_eye(i);
             let sp = &self.pose.as_ref().unwrap().seats[i];
-            let (origin, direction, min_far) = if human
-                && (!self.flying || i != 0)
-                && (sp.track_offset.length_sq() > 1e-6 || sp.tilt.abs() > 1e-6)
-            {
-                let frame = self.seat_frame(i);
-                let track_frame = if i == 0 && !self.walking {
-                    let mut m = Matrix4::default();
-                    m.compose(&self.position, &self.quaternion, &UNIT_SCALE);
-                    m
-                } else {
-                    frame
-                };
-                let frame_up = Vector3::new(frame.elements[4], frame.elements[5], frame.elements[6]);
-                let mut neg_fwd = self.seat_forward(i);
-                neg_fwd.multiply_scalar(-1.0);
-                let mut cam_q = look_basis(&neg_fwd, &frame_up);
-                let mut tilt_q = Quaternion::default();
-                tilt_q.set_from_axis_angle(&RIGHT, -sp.tilt);
-                cam_q.multiply(&tilt_q);
-                let mut direction = Vector3::new(0.0, 0.0, -1.0);
-                direction.apply_quaternion(&cam_q);
-                direction.normalize();
-                let mut pivot = sp.track_center;
-                pivot.apply_matrix4(&track_frame);
-                let mut boom = sp.track_offset;
-                boom.apply_quaternion(&cam_q);
-                let mut origin = pivot;
-                origin.add(&boom);
-                let mut pull_from = Vector3::new(0.0, 1.5, 0.0);
-                pull_from.apply_matrix4(&track_frame);
-                let dist = origin.distance_to(&pull_from);
-                if dist > 1e-4 {
-                    let mut boom_dir = origin;
-                    boom_dir.sub(&pull_from).divide_scalar(dist);
-                    if let Some(h) = w.cast(&pull_from, &boom_dir, dist, Some(self.body)) {
-                        if h.distance < dist {
-                            origin = pull_from;
-                            origin.add_scaled_vector(&boom_dir, (h.distance - 0.3).max(0.0));
-                        }
-                    }
-                }
-                let min_far = origin.distance_to(&pivot) + 2.0;
-                (origin, direction, min_far)
-            } else {
-                let origin = self.seat_eye(i);
-                let direction = if sp.aiming { sp.aim } else { self.seat_forward(i) };
-                (origin, direction, 0.0)
-            };
+            let direction = if sp.aiming { sp.aim } else { self.seat_forward(i) };
             let hit = w.cast(&origin, &direction, AIM_REACH, Some(self.body));
             let mut far = match hit {
                 Some(h) => h.distance,
@@ -482,9 +432,6 @@ impl Hull {
             };
             if let Some(distance) = w.raycast_units(&origin, &direction, far) {
                 far = distance;
-            }
-            if min_far > 0.0 {
-                far = far.max(min_far);
             }
             let mut target = origin;
             target.add_scaled_vector(&direction, far);
@@ -712,6 +659,7 @@ impl Hull {
     /// feelLegs: each leg pair's ground under its feet as drawn
     /// (legSide, from the placed root), the hull's own body out of the casts.
     fn feel_legs<W: VehicleWorld>(&mut self, w: &mut W, dt: f64) {
+        let swbf2 = self.legs.as_ref().is_some_and(|l| l.swbf2);
         let p = self.pose.as_mut().unwrap();
         let Some(legs) = p.leg_pairs.as_ref() else { return };
         if self.creature || !(dt > 0.0) {
@@ -736,8 +684,8 @@ impl Hull {
                 let mut from = Vector3::new(at[0], at[1], at[2]);
                 from.apply_quaternion(&q).add(&root_position);
                 from.y += l;
-                h[j] = match w.cast(&from, &DOWN, 2.0 * l, None) {
-                    Some(hit) => l - hit.distance,
+                h[j] = match super::walker::leg_ray(w, &from, 2.0 * l, swbf2) {
+                    Some(distance) => l - distance,
                     None => -l,
                 };
             }

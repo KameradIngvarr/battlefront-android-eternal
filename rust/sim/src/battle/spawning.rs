@@ -650,7 +650,12 @@ pub fn choose_post_with_scratch<W: SpawningWorld + ?Sized>(s: &mut Store, r: Ref
     listed(s, world, scratch);
     let list = &*scratch;
     let c = ch(s, r);
-    if let Some(goal) = goal {
+    if let Some(mut goal) = goal {
+        // Enhanced in a 2005 battle (a scripted one): one bot in two (by its slot) spawns where an empty vehicle
+        // waits for a crew.
+        if world.avoids_hulls() && r.slot.is_multiple_of(2) {
+            if let Some(at) = idle_vehicle_by_spawn(s, list, c.team) { goal = at; }
+        }
         let mut best = None;
         let mut best_distance = f64::INFINITY;
         for (i, p) in list.views.iter().enumerate() {
@@ -666,6 +671,26 @@ pub fn choose_post_with_scratch<W: SpawningWorld + ?Sized>(s: &mut Store, r: Ref
     } else {
         retain_spawn_post(&s.spawning, old, list, c.team, &mut BoundDraws(random, world))
     }
+}
+
+/// Enhanced 2005: where a living vehicle with nobody aboard stands within 40 m of a post `team` can spawn at and no
+/// living soldier of `team` is within 15 m of it (nobody on the way to it): the one nearest its post, or None.
+fn idle_vehicle_by_spawn(s: &Store, list: &Scratch, team: f64) -> Option<[f64; 3]> {
+    let mut best: Option<([f64; 3], f64)> = None;
+    for (_, v) in s.vehicle.iter() {
+        if !v.alive || v.driver.is_some() || v.seats.iter().any(|seat| seat.lease.is_some()) { continue; }
+        let at = [v.matrix[12], v.matrix[13], v.matrix[14]];
+        let near_spawn = list.views.iter().filter(|p| friendly_spawn(&s.spawning, p, team))
+            .map(|p| v8math::hypot(p.position[0] - at[0], p.position[2] - at[2]))
+            .fold(f64::INFINITY, v8math::min);
+        if near_spawn > 40.0 || best.is_some_and(|(_, d)| d <= near_spawn) { continue; }
+        let claimed = s.unit.iter().any(|(_, u)| u.alive && u.team == team && match &u.soldier {
+            crate::gen::UnitBody::Soldier(b) => v8math::hypot(b.position[0] - at[0], b.position[2] - at[2]) < 15.0,
+            crate::gen::UnitBody::Droideka(b) => v8math::hypot(b.position[0] - at[0], b.position[2] - at[2]) < 15.0,
+        });
+        if !claimed { best = Some((at, near_spawn)); }
+    }
+    best.map(|(at, _)| at)
 }
 
 /// The owner of a post, as the queues' categories ask it.
@@ -871,6 +896,18 @@ pub fn awaiting_human(c: &Character) -> bool {
     c.human && c.unit.is_none() && !sp(c).ready && sp(c).timer <= 0.0
 }
 
+/// A human who has made his choice and waits for the wave to take him: he may
+/// still replace it, or take it back, until he has a body.
+pub fn chosen_human(c: &Character) -> bool {
+    c.human && c.unit.is_none() && c.spawn.as_ref().is_some_and(|spawn| spawn.ready && spawn.timer <= 0.0)
+}
+
+/// Whether `team` may come out of `post` now, as the wave judges the post it
+/// was given: standing, and the team's own or a friend's that lets allies out.
+pub fn may_spawn_at(s: &Store, post: SpawnPost, team: f64) -> bool {
+    friendly_spawn(&s.spawning, &posts::standing_facts(s, post), team)
+}
+
 /// clock(dt): the manager's two clocks, one step each, and
 /// the locals' living cap.
 pub fn clock<W: SpawningWorld + ?Sized>(s: &mut Store, dt: f64, world: &mut W) {
@@ -1002,7 +1039,11 @@ fn spawn_point<W: SpawningWorld + ?Sized>(s: &Store, post: SpawnPost, allied: bo
         let path = ai.and_then(|a| if allied { a.ally_path.as_ref() } else { a.spawn_path.as_ref() });
         if let Some(path) = path.filter(|p| p.present && !p.points.is_empty()) {
             let first = (random.next_in(world) % path.points.len() as f64) as usize;
-            return if avoid { first_clear_of_hulls(s, &path.points, first) } else { path.points[first] };
+            return if avoid {
+                first_clear_of_hulls(s, &path.points, first, |at| world.settle_spawn(at))
+            } else {
+                path.points[first]
+            };
         }
     }
     if !allied && view.class_spawn_points > 0.0 {
@@ -1019,11 +1060,42 @@ fn spawn_point<W: SpawningWorld + ?Sized>(s: &Store, post: SpawnPost, allied: bo
         if !points.is_empty() {
             let i = random.next_in(world) % view.class_spawn_points;
             let first = i as usize;
-            return if avoid && first < points.len() { first_clear_of_hulls(s, points, first) } else { points.get(first).copied().unwrap_or(points[0]) };
+            return if avoid {
+                let start = if first < points.len() { first } else { 0 };
+                first_clear_of_hulls(s, points, start, |at| world.settle_spawn(at))
+            } else {
+                points.get(first).copied().unwrap_or(points[0])
+            };
         }
     }
     let yaw = if view.yaw != 0.0 && !view.yaw.is_nan() { view.yaw } else { 0.0 };
-    [view.position[0], view.position[1], view.position[2], yaw]
+    let at = if avoid { world.settle_spawn(view.position) } else { view.position };
+    [at[0], at[1], at[2], yaw]
+}
+
+/// Where the 2005 game puts a soldier who changes unit at his own team's post `post` (Classic): at one of the
+/// post's own spawn points, as a spawn there is (its spawn path, else its class spawn points, else the post
+/// itself), never where he stood. No draw is spent: of the points no living hull stands over, the one nearest
+/// `near` (where he stood); of two as near, the earlier in the table's order.
+pub(crate) fn change_point(s: &Store, post: Ref<crate::gen::Post>, near: [f64; 3]) -> [f64; 3] {
+    let p = s.post.get(post).expect("a post");
+    let ai = p.ai.as_ref();
+    let path = ai.and_then(|a| a.spawn_path.as_ref()).filter(|path| path.present && !path.points.is_empty()).map(|path| path.points.as_slice());
+    let points = path.or_else(|| ai.map(|a| a.class_spawn_world.as_slice()).filter(|points| !points.is_empty()));
+    let Some(points) = points else { return p.position };
+    let distance = |at: &[f64; 4]| v8math::hypot3(at[0] - near[0], at[1] - near[1], at[2] - near[2]);
+    let mut best: Option<(&[f64; 4], f64)> = None;
+    for at in points {
+        if s.vehicle.iter().any(|(_, v)| v.alive && hull_covers(v, [at[0], at[1], at[2]])) {
+            continue;
+        }
+        let d = distance(at);
+        if best.is_none_or(|(_, least)| d < least) {
+            best = Some((at, d));
+        }
+    }
+    let at = best.map_or(&points[0], |(at, _)| at);
+    [at[0], at[1], at[2]]
 }
 
 /// Whether a living hull stands over a point: the point in the hull's own frame lies inside its footprint, a
@@ -1035,13 +1107,21 @@ fn hull_covers(v: &Vehicle, at: [f64; 3]) -> bool {
     (0..3).all(|i| (local[i] - v.center[i]).abs() <= v.size[i] * 0.5 + reach[i])
 }
 
-/// The point of a spawn path a soldier is set down at when the draw chose `first`: that point, or the next one
-/// of the path that no living hull covers (a vehicle pad lies on some spawn paths, and a soldier set down inside
-/// a hull's body cannot walk out of it). Every point covered: the drawn one.
-fn first_clear_of_hulls(s: &Store, points: &[[f64; 4]], first: usize) -> [f64; 4] {
-    (0..points.len()).map(|k| points[(first + k) % points.len()])
-        .find(|p| !s.vehicle.iter().any(|(_, v)| v.alive && hull_covers(v, [p[0], p[1], p[2]])))
-        .unwrap_or(points[first])
+/// The point of a spawn path a soldier is set down at when the draw chose `first`: each candidate is settled
+/// onto the floor first, then tested against living hulls so a settled point never lands inside a parked hull.
+/// Every point covered: the settled drawn point.
+fn first_clear_of_hulls(s: &Store, points: &[[f64; 4]], first: usize, mut settle: impl FnMut([f64; 3]) -> [f64; 3]) -> [f64; 4] {
+    let mut drawn = None;
+    for k in 0..points.len() {
+        let raw = points[(first + k) % points.len()];
+        let at = settle([raw[0], raw[1], raw[2]]);
+        let settled = [at[0], at[1], at[2], raw[3]];
+        if k == 0 { drawn = Some(settled); }
+        if !s.vehicle.iter().any(|(_, v)| v.alive && hull_covers(v, at)) {
+            return settled;
+        }
+    }
+    drawn.unwrap_or(points[first])
 }
 
 /// spawn(character): into the world; if the class can't be
@@ -1089,6 +1169,10 @@ fn finish_spawn<W:SpawningWorld + ?Sized>(s:&mut Store,r:Ref<Character>,t:f64,po
         let (human, own) = (c.human, own(s, c, post));
         release(&mut s.spawning, post, human, own);
         sp_mut(ch_mut(s, r)).ordinal = Some(-1.0);
+    }
+    // A player's wave is spent once he is in: his next one is set when he is prepared again.
+    if ch(s, r).human {
+        sp_mut(ch_mut(s, r)).wave = Some(0.0);
     }
     unit
 }
@@ -1231,18 +1315,18 @@ mod hull_tests {
         let mut store = Store::default();
         store.vehicle.insert(hull_at(0.0, true));
         // A point clear of the hull is the one drawn; a covered one gives way to the next that is clear, round the path's end.
-        assert_eq!(first_clear_of_hulls(&store, &points, 0), points[0]);
-        assert_eq!(first_clear_of_hulls(&store, &points, 1), points[2]);
-        assert_eq!(first_clear_of_hulls(&store, &points, 2), points[2]);
+        assert_eq!(first_clear_of_hulls(&store, &points, 0, |p| p), points[0]);
+        assert_eq!(first_clear_of_hulls(&store, &points, 1, |p| p), points[2]);
+        assert_eq!(first_clear_of_hulls(&store, &points, 2, |p| p), points[2]);
         // The hull's body reaches a soldier's width beyond its footprint, and no further.
         assert!(hull_covers(&hull_at(0.0, true), [4.5, 0.0, 0.0]));
         assert!(!hull_covers(&hull_at(0.0, true), [4.7, 0.0, 0.0]));
         // A hull that is gone covers nothing; every point covered: the drawn one.
         let mut gone = Store::default();
         gone.vehicle.insert(hull_at(0.0, false));
-        assert_eq!(first_clear_of_hulls(&gone, &points, 1), points[1]);
+        assert_eq!(first_clear_of_hulls(&gone, &points, 1, |p| p), points[1]);
         let mut walled = Store::default();
         for x in [10.0, 1.0, 40.0] { walled.vehicle.insert(hull_at(x, true)); }
-        assert_eq!(first_clear_of_hulls(&walled, &points, 1), points[1]);
+        assert_eq!(first_clear_of_hulls(&walled, &points, 1, |p| p), points[1]);
     }
 }

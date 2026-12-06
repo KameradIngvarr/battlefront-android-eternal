@@ -100,7 +100,7 @@ use screens::HeroRow;
 mod admission_controls;
 mod change_screen;
 mod shortcuts;
-mod spawn_answer;
+pub(crate) mod spawn_answer;
 #[cfg(feature = "host-stills")]
 mod stills_aim;
 use bfe_interface::hotkeys::ControlContext;
@@ -207,6 +207,8 @@ pub struct InstantAdmission {
     pub(super) mode: String,
     pub(super) world: WorldThread,
     pub(super) admitted: crate::local::thread::AdmittedWorldInfo,
+    /// The AI the battle fields, as a bug report names it ([`ai_words`]).
+    pub(super) ai: String,
 }
 pub struct OnlineAdmission {
     launch: MultiplayerLaunch,
@@ -1430,6 +1432,9 @@ pub enum BattleAuthority {
         camera: Box<MapCamera>,
         /// Monotonic elapsed simulation time in milliseconds.
         now_ms: f64,
+        /// The AI the battle fields ([`ai_words`]): Instant Action's Global page may choose
+        /// another than the Options screen's, so a bug report names this one.
+        ai: String,
     },
     /// Online multiplayer battle connected to a remote or LAN `bfeserver`.
     Online {
@@ -1572,9 +1577,9 @@ pub struct BattleController {
     screens: change_screen::Screens,
     /// The spawn page put away while its player waits for a server battle's spawn wave (only the count shows).
     spawn_wait: SpawnWait,
-    /// The last pick sent to a server (team, class and post registry ids): sent again when the player takes it
-    /// back to choose and leaves the page without choosing.
-    held_pick: Option<(u8, u16, u16)>,
+    /// The last pick sent to a server: sent again when the player takes it back to choose and leaves the page
+    /// without choosing (a hero no longer his gives way to his last ordinary class).
+    held_pick: Option<PendingSpawnChoice>,
     /// The SPAWN that waits for the battle's answer: said on the page and sent again when none comes.
     spawn_answer: spawn_answer::SpawnAnswer,
     /// Fractional frame time accumulator for 60 Hz input stepping.
@@ -1703,6 +1708,7 @@ impl BattleController {
         // The AI chosen on Instant Action's Global page, else the Options screen's.
         let chosen_bots = battle_bots(bots, request.ai.as_ref());
         let bots = &chosen_bots;
+        let ai = ai_words(bots);
         let planned = request.battle_at(playlist_index);
         super::instant::check(planned).map_err(|e| e.to_string())?;
         let (family, mode) = (planned.family, planned.mode.to_string());
@@ -1811,7 +1817,7 @@ impl BattleController {
             }
             let fingerprint = bfe_content_native::fingerprint::hash_for_family(&DirFiles::from_resolved_root(content_dir, family), family, &admitted.query)?;
             eprintln!("Instant Action {family:?}/{map_id}:{era}:{mode} {fingerprint}; world {}", admitted.query);
-            return Ok(InstantAdmission { setup:Some(setup), playback: None, request, playlist_index, family, map_id, era, mode, world, admitted });
+            return Ok(InstantAdmission { setup:Some(setup), playback: None, request, playlist_index, family, map_id, era, mode, world, admitted, ai });
         }
         let files = DirFiles::new(content_dir, bfe_family::GameFamily::Swbf1);
         let bytes = files
@@ -1879,6 +1885,7 @@ impl BattleController {
             mode,
             world,
             admitted,
+            ai,
         })
     }
 
@@ -1913,6 +1920,7 @@ impl BattleController {
             mode,
             mut world,
             admitted,
+            ai,
         } = world.await?;
         // Route the live battle sound mixer into `SharedAudioRouter`.
         let replicas = scene.online.as_mut().ok_or("missing online replicas")?;
@@ -2012,6 +2020,7 @@ impl BattleController {
                 replay,
                 camera: Box::new(camera),
                 now_ms: 0.0,
+                ai,
             },
             scene,
             spawn_port,
@@ -2542,12 +2551,13 @@ impl BattleController {
         };
         let hero = screen.feed_launcher(&mut self.spawn_port, observed, &replicas.hud, (receiver.own.team, receiver.own.alive), receiver.declined_offer.as_ref());
         // The awarded hero is the picked class when its row appears (the game's deployment
-        // screen shows it picked); when the offer ends the picked class falls back.
+        // screen shows it picked); when the offer ends the picked class falls back to his last ordinary one.
         match hero {
             HeroRow::Offered(index) => {
                 self.spawn_ctrl.model.select_class(&self.spawn_port, index);
             }
-            HeroRow::Gone(fallback) if self.spawn_ctrl.model.class_index >= self.spawn_port.roster_len(self.spawn_ctrl.model.team) => {
+            HeroRow::Gone if self.spawn_ctrl.model.class_index >= self.spawn_port.roster_len(self.spawn_ctrl.model.team) => {
+                let fallback = self.ordinary_index(self.spawn_ctrl.model.team);
                 self.spawn_ctrl.model.select_class(&self.spawn_port, fallback);
             }
             _ => {}
@@ -2713,16 +2723,71 @@ impl BattleController {
     /// Back again on the brought-back page without choosing: his earlier pick is sent again and he is ready
     /// with it, as before; the page puts itself away for its wave. False when there is no pick to keep.
     fn keep_spawn_pick(&mut self) -> bool {
-        let Some((team, class_id, post_id)) = self.held_pick.filter(|_| self.spawn_wait.browsing) else {
+        let Some(mut pick) = self.held_pick.clone().filter(|_| self.spawn_wait.browsing) else {
             return false;
         };
         self.spawn_wait.keep();
-        if let BattleAuthority::Online { client, .. } = &mut self.authority {
-            dispatch_online_spawn(&mut client.sender, &client.receiver, self.mission_screen.is_some(), team,
-                usize::from(class_id), usize::from(post_id));
-            eprintln!("spawn pick kept: team={team} class={class_id} post={post_id}");
+        // A hero pick whose hero is no longer his (its row went): his last ordinary class instead, never the hero
+        // again over the class the page now shows.
+        let side = usize::from(pick.team == 2);
+        if !self.spawn_port.class_registry_ids[side].contains(&usize::from(pick.class_reg_id)) {
+            let index = self.ordinary_index(pick.team);
+            if let Some(ordinary) = self.pick_of_class(pick.team, index, &pick) {
+                let _ = self.spawn_ctrl.model.select_class(&self.spawn_port, index);
+                eprintln!("spawn pick kept: the hero {} is no longer his; {} instead", pick.class_name, ordinary.class_name);
+                pick = ordinary;
+            }
         }
+        eprintln!("spawn pick kept: team={} class={} post={}", pick.team, pick.class_reg_id, pick.post_reg_id);
+        self.spawn_port.pending_spawn = Some(pick);
+        self.flush_spawn_requests();
         true
+    }
+
+    /// The hero offered to this player, as the battle's record shows it: its class, its name, whether he has
+    /// taken it (and not yet come back as it), and the seconds left on an open offer.
+    fn own_hero_offer(&self) -> Option<(String, String, bool, f64)> {
+        let o = self.authority.receiver().mission_view.as_deref()?;
+        let (place, _) = o.local_character?;
+        o.hero_offers.iter().find(|s| s.place == place).map(|s| (s.class.clone(), s.hero.clone(), s.taken, s.seconds))
+    }
+
+    /// The pick of the class at row `index` of `team`'s roster, at the post of `like`.
+    fn pick_of_class(&self, team: u8, index: usize, like: &PendingSpawnChoice) -> Option<PendingSpawnChoice> {
+        let side = usize::from(team == 2);
+        let entry = self.spawn_port.rosters[side].get(index)?;
+        let id = u16::try_from(*self.spawn_port.class_registry_ids[side].get(index)?).ok()?;
+        Some(PendingSpawnChoice { team, class_idx: index, class_reg_id: id, class_name: entry.class_name.clone(), ..like.clone() })
+    }
+
+    /// The row of the class a hero pick goes back to on `team`: his last ordinary pick, else the ordinary class the
+    /// battle last named for him, else the team's first class (as the battle itself puts a hero pick back).
+    fn ordinary_index(&self, team: u8) -> usize {
+        let side = usize::from(team == 2);
+        let rows = &self.spawn_port.rosters[side];
+        let ordinary = |i: &usize| rows.get(*i).is_some_and(|row| self.spawn_answer.hero_named(&row.class_name).is_none());
+        let by_name = self.spawn_answer.last_ordinary(team)
+            .and_then(|pick| rows.iter().position(|row| row.class_name == pick.class_name))
+            .filter(ordinary);
+        let o = self.authority.receiver().mission_view.as_deref();
+        let by_record = o.and_then(|o| o.roster.get(o.local_character?.0).copied().flatten()?.class)
+            .and_then(|id| self.spawn_port.class_registry_ids[side].iter().position(|&r| r == usize::from(id)))
+            .filter(ordinary);
+        by_name.or(by_record).unwrap_or(0)
+    }
+
+    /// Whether `team` may deploy at post row `index`, as the page lists the posts (the authority's eligible list
+    /// when it names the team, else the team's own posts).
+    fn post_open(&self, team: u8, index: usize) -> bool {
+        let port = &self.spawn_port;
+        let Some(post) = port.posts.get(index) else { return false };
+        let eligibility = &port.spawn_eligibility;
+        post.eligible && if eligibility.valid && eligibility.team == team {
+            let listed = &eligibility.posts[..eligibility.post_count.min(eligibility.posts.len())];
+            port.post_ids.get(index).is_some_and(|&id| listed.contains(&(id as u16)))
+        } else {
+            post.owner == team
+        }
     }
 
     /// Returns true when the window should lock/grab the mouse cursor for 3D camera look.
@@ -2844,8 +2909,11 @@ impl BattleController {
                 // Confirming on a brought-back spawn page (via Enter, pad A, Space, click or button)
                 // puts the page away again while the wave continues underneath.
                 self.spawn_wait.picked();
-                self.held_pick = Some((choice.team, choice.class_reg_id, choice.post_reg_id));
-                self.spawn_answer.asked(choice.clone());
+                self.held_pick = Some(choice.clone());
+                // A pick of the hero offered to him (or taken by him): its answer is watched as a hero's.
+                let hero = self.own_hero_offer().filter(|(class, ..)| *class == choice.class_name).map(|(_, hero, ..)| hero)
+                    .or_else(|| self.spawn_answer.hero_named(&choice.class_name));
+                self.spawn_answer.asked(choice.clone(), hero);
             }
             match &mut self.authority {
                 BattleAuthority::InstantAction { world, .. } if changing => {
@@ -3049,7 +3117,7 @@ impl BattleController {
         let receiver = self.authority.receiver();
         let own = &receiver.own;
         let (map, era, link) = match &self.authority {
-            BattleAuthority::InstantAction { map_id, era, .. } => (map_id.as_str(), era.as_str(), "offline (Instant Action)".to_string()),
+            BattleAuthority::InstantAction { map_id, era, ai, .. } => (map_id.as_str(), era.as_str(), format!("offline (Instant Action), {ai}")),
             BattleAuthority::Online { map_id, era, launch, client, .. } => (
                 map_id.as_str(),
                 era.as_str(),
@@ -3368,41 +3436,132 @@ impl BattleController {
         self.screens.change.reason()
     }
 
-    /// The page's line about a SPAWN the battle has not answered, while it waits (see `spawn_answer`).
-    pub(crate) fn spawn_note(&self) -> Option<&'static str> {
+    /// The page's line about a SPAWN the battle has not answered, or answered otherwise than picked (see
+    /// `spawn_answer`).
+    pub(crate) fn spawn_note(&self) -> Option<&str> {
         self.spawn_answer.note()
     }
 
-    /// One frame of the wait for the battle's answer to SPAWN: when none comes, the page says why and the
-    /// pick is sent again.
+    /// One frame of the wait for the battle's answer to SPAWN, read from the battle's records: a pick it did not
+    /// take is said with its reason (a hero no longer his goes back to his last ordinary class, a lost post to his
+    /// team's nearest), a pick it changed is shown as it holds it, and when no answer comes the pick is sent again.
     fn step_spawn_answer(&mut self, alive: bool, dt: f64) {
         let team = self.spawn_port.human.team;
+        // The hero offered to him, kept by name after the offer ends.
+        let own = self.own_hero_offer();
+        self.spawn_answer.offered(own.as_ref().map(|(class, hero, taken, seconds)| (class.as_str(), hero.as_str(), (!*taken).then_some(*seconds))));
+        let o = self.authority.receiver().mission_view.as_deref();
         // His team's tickets are no more than its soldiers alive (a 2005 battle's tickets; none in a mode
         // without them).
-        let no_reinforcements = self.authority.receiver().mission_view.as_deref().is_some_and(|o| {
+        let no_reinforcements = o.is_some_and(|o| {
             o.reinforcements.get(usize::from(team == 2)).copied().flatten().is_some_and(|tickets| {
                 let living = o.bodies.iter().filter(|b| b.team == team && b.alive).count();
                 i32::try_from(living).unwrap_or(i32::MAX) >= tickets
             })
         });
-        let facts = spawn_answer::Facts {
+        let mut facts = spawn_answer::Facts {
             alive,
             open: self.spawn_ctrl.is_open() && self.scene.spectator.is_none(),
             browsing: self.spawn_wait.browsing,
             due: self.spawn_port.mission.deploy_due,
             no_reinforcements,
+            ..Default::default()
         };
-        if let spawn_answer::Act::Resend(pick) = self.spawn_answer.frame(facts, dt) {
-            eprintln!(
-                "spawn unanswered: {}; the pick is sent again (team={} class={} post={} times={})",
-                self.spawn_answer.note().unwrap_or_default(),
-                pick.team,
-                pick.class_name,
-                pick.post_name,
-                self.spawn_answer.resent,
-            );
-            self.spawn_port.pending_spawn = Some(pick);
-            self.flush_spawn_requests();
+        if let (Some(o), Some(pick)) = (o, self.spawn_answer.pick()) {
+            // The battle's record of him: chosen as which class.
+            let me = o.local_character;
+            facts.over = o.score.outcome.is_some();
+            facts.chosen = o.deploying;
+            facts.class = me.and_then(|(slot, _)| o.roster.get(slot).copied().flatten()).and_then(|p| p.class);
+            if self.spawn_answer.hero_pick() {
+                if let Some((place, _)) = me {
+                    (facts.hero, facts.hero_seconds) =
+                        spawn_answer::hero_now(&o.hero_offers, &o.roster, place, &pick.class_name, pick.class_reg_id);
+                }
+            } else {
+                let side = usize::from(pick.team == 2);
+                facts.class_open = self.spawn_port.rosters[side]
+                    .get(pick.class_idx)
+                    .is_none_or(|row| row.class_name != pick.class_name || row.eligible);
+                let mission = &self.spawn_port.mission;
+                facts.class_points = mission.specialists[side].get(pick.class_idx).copied().flatten()
+                    .is_none_or(|row| mission.personal_points >= row.points);
+            }
+            // The team he picked is the one the battle has him on (none yet before his first correction).
+            let own = self.authority.receiver().own.team;
+            facts.team_ours = own == 0 || own == pick.team;
+            // A battle that hides its posts (Capture the Flag) places him itself.
+            if !o.posts_hidden && !self.spawn_port.posts.is_empty() {
+                facts.post_ours = self.post_open(pick.team, pick.post_idx);
+                facts.any_post = (0..self.spawn_port.posts.len()).any(|i| self.post_open(pick.team, i));
+            }
+        }
+        let held = self.spawn_answer.pick().cloned();
+        match self.spawn_answer.frame(facts, dt) {
+            spawn_answer::Act::Nothing => {}
+            spawn_answer::Act::Resend(pick) => {
+                eprintln!(
+                    "spawn unanswered: {}; the pick is sent again (team={} class={} post={} times={})",
+                    self.spawn_answer.note().unwrap_or_default(),
+                    pick.team,
+                    pick.class_name,
+                    pick.post_name,
+                    self.spawn_answer.resent,
+                );
+                self.spawn_port.pending_spawn = Some(pick);
+                self.flush_spawn_requests();
+            }
+            spawn_answer::Act::FallBack(hero) => {
+                // The hero pick is over: his last ordinary class, picked on the page and sent at the same post.
+                let index = self.ordinary_index(hero.team);
+                let Some(pick) = self.pick_of_class(hero.team, index, &hero) else { return };
+                let _ = self.spawn_ctrl.model.select_class(&self.spawn_port, index);
+                let name = self.spawn_port.rosters[usize::from(hero.team == 2)].get(index).map(|row| row.display_name.clone());
+                self.spawn_answer.instead(name);
+                eprintln!("spawn hero answer: {}; {} sent instead of {}", self.spawn_answer.note().unwrap_or_default(),
+                    pick.class_name, hero.class_name);
+                self.spawn_port.pending_spawn = Some(pick);
+                self.flush_spawn_requests();
+            }
+            spawn_answer::Act::Follow(class) => {
+                // The battle holds him as another class now: the page shows that one picked.
+                let Some(held) = held else { return };
+                let side = usize::from(held.team == 2);
+                let Some(index) = self.spawn_port.class_registry_ids[side].iter().position(|&id| id == usize::from(class)) else { return };
+                let Some(pick) = self.pick_of_class(held.team, index, &held) else { return };
+                let _ = self.spawn_ctrl.model.select_class(&self.spawn_port, index);
+                let name = self.spawn_port.rosters[side].get(index).map(|row| row.display_name.clone());
+                self.spawn_answer.instead(name);
+                eprintln!("spawn answer: {}; the battle holds {} for {}", self.spawn_answer.note().unwrap_or_default(),
+                    pick.class_name, held.class_name);
+                self.held_pick = Some(pick.clone());
+                self.spawn_answer.adopt(pick);
+            }
+            spawn_answer::Act::Repost(lost) => {
+                // The post he picked was lost: his team's nearest post to it.
+                let from = self.spawn_port.posts.get(lost.post_idx).map_or([0.0; 3], |p| p.position);
+                let distance = |p: [f64; 3]| (p[0] - from[0]).powi(2) + (p[2] - from[2]).powi(2);
+                let Some(index) = (0..self.spawn_port.posts.len())
+                    .filter(|&i| self.post_open(lost.team, i))
+                    .min_by(|&a, &b| distance(self.spawn_port.posts[a].position).total_cmp(&distance(self.spawn_port.posts[b].position)))
+                else {
+                    return;
+                };
+                let post = &self.spawn_port.posts[index];
+                let name = post.name.clone();
+                let shown = Some(post.display_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "the nearest command post".into());
+                let pick = PendingSpawnChoice {
+                    post_idx: index,
+                    post_reg_id: self.spawn_port.post_ids.get(index).and_then(|&id| u16::try_from(id).ok()).unwrap_or(lost.post_reg_id),
+                    post_name: name.clone(),
+                    ..lost
+                };
+                let _ = self.spawn_ctrl.model.select_post(&self.spawn_port, &name);
+                self.spawn_answer.instead(Some(shown));
+                eprintln!("spawn answer: {}; sent again at {}", self.spawn_answer.note().unwrap_or_default(), pick.post_name);
+                self.spawn_port.pending_spawn = Some(pick);
+                self.flush_spawn_requests();
+            }
         }
     }
 
@@ -3924,12 +4083,15 @@ impl BattleController {
                 sender.ease_walker_turn(receiver, dt);
                 if receiver.infantry_view.is_some() {
                     replay.present_local(receiver, sender);
+                    sender.note_replayed_zoom(replay.predicted_zoom());
                 } else {
                     replay.frame(receiver, sender);
                     sender.note_replayed_state(replay.body.as_ref().and_then(|_| replay.swbf2_state()));
                     sender.note_replayed_melee(replay.body.as_ref().and_then(|_| replay.swbf2_melee()).map(|m| m.turn_factor));
+                    sender.note_replayed_zoom(replay.predicted_zoom());
                     replay.present(alpha_interp, dt, &sender.history.loose, &receiver.own);
                 }
+                own.zoom = replay.display_zoom(&receiver.own);
                 crate::app::trace_own_aim(receiver, sender, replay);
                 if let Some(hull) = &replay.fleet.state {
                     let offset = replay.fleet.offset();
@@ -5932,6 +6094,31 @@ impl BotSettings {
     }
 }
 
+/// The AI a battle fields, in a bug report's words: its type and difficulty as the battle reads
+/// them ([`bfe_sim::world::admit::Bots::read`]: easy, hard, else medium), or off.
+fn ai_words(bots: &BotSettings) -> String {
+    if bots.mode == "off" {
+        return "AI off".to_string();
+    }
+    let kind = if bots.mode == "enhanced" { "Enhanced" } else { "Classic" };
+    let level = match bots.difficulty.to_ascii_lowercase().as_str() {
+        "easy" => "easy",
+        "hard" => "hard",
+        _ => "medium",
+    };
+    format!("{kind} AI, {level}")
+}
+
+/// [`ai_words`] for a battle known by its world options (a replay of an Instant Action battle).
+pub(super) fn ai_words_of(options: &bfe_sim::world::admit::Options) -> String {
+    if !options.bots.fielded {
+        return "AI off".to_string();
+    }
+    let kind = if options.enhanced { "Enhanced" } else { "Classic" };
+    let level = match options.bots.tier { 1 => "easy", 3 => "hard", _ => "medium" };
+    format!("{kind} AI, {level}")
+}
+
 /// A 2004 battle's bots with Instant Action's AI units per team: a share of the
 /// map's own count (the game's 16 is all of it; a 2004 map fields no more than
 /// its own), else the Options screen's battle size.
@@ -5983,6 +6170,18 @@ mod ai_units_tests {
         let bots = super::battle_bots(&options, Some(&chosen));
         assert_eq!((bots.mode.as_str(), bots.difficulty.as_str(), bots.heroes, bots.size.as_str()), ("off", "hard", true, "full"));
         assert_eq!(super::battle_bots(&options, None).mode, "enhanced");
+    }
+
+    // A bug report names the AI the battle fields: the Global page's choice over the Options
+    // screen's aiMode (a report of an Enhanced battle said aiMode=classic).
+    #[test]
+    fn a_bug_report_names_the_ai_the_battle_fields() {
+        let options = super::BotSettings { mode: "classic".into(), difficulty: "medium".into(), heroes: false, size: "full".into(), friendly_fire: true };
+        let chosen = bfe_shell::launch::BattleAi { mode: "enhanced".into(), difficulty: "hard".into(), units_per_team: None, rules: Default::default() };
+        assert_eq!(super::ai_words(&super::battle_bots(&options, Some(&chosen))), "Enhanced AI, hard");
+        assert_eq!(super::ai_words(&super::battle_bots(&options, None)), "Classic AI, medium");
+        let off = super::BotSettings { mode: "off".into(), ..options };
+        assert_eq!(super::ai_words(&off), "AI off");
     }
 
     #[test]

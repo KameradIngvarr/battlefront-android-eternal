@@ -51,6 +51,7 @@ impl<'a> Body<'a> {
             yaw: sample(old.yaw, now.yaw),
             slots,
             reticle,
+            exhausted: false,
             blocking: false,
         }
     }
@@ -95,6 +96,7 @@ impl<'a> BattleView<'a> {
             enter_prompt: None,
             capture: None,
             tooltip: None,
+            jet: None,
         }
     }
 }

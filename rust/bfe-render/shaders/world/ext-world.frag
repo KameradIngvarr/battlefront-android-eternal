@@ -169,9 +169,9 @@ vec4 paintedGround(vec2 ground, float soften) {
 // darkened by a screen quad) fall on its world surfaces at the map's
 // shadow intensity (0.5 without one). A static surface's own shade from
 // buildings is already in its vertex colours, so world surfaces read only
-// the moving casters' own maps (unitMaps, the two nearest cascades) for
-// their sun shadow, drawn while bfeLightMeta.w is set. (Baked surfaces
-// have always read them this way; lit and terrain surfaces do now too.)
+// the moving casters' own maps (the three nearest cascades, each a cell of
+// unitAtlas) for their sun shadow, drawn while bfeLightMeta.w is set. (Baked
+// surfaces have always read them this way; lit and terrain surfaces do now too.)
 #define BFE_UNIT_SHADOW
 #if !(defined(USE_SHADOWMAP) && NUM_DIR_LIGHT_SHADOWS > 0)
 struct BfeUnitShadowValues {
@@ -188,37 +188,62 @@ layout(std140) uniform BfeShadow {
   vec2 cascades[4];
 };
 #endif
-uniform highp sampler2DShadow unitMaps[2];
-float bfeUnitMap(highp sampler2DShadow depthMap, int cascade) {
+// One texture unit for all three cascades' casters: an atlas of square cells,
+// two a row (shadow.rs unit_cell_origin). A tap stays inside its cell, as a
+// map of its own clamps at its edge.
+uniform highp sampler2DShadow unitAtlas;
+float bfeUnitMap(int cascade) {
   vec4 projected = directionalShadowMatrix[cascade] * vec4(vWorld, 1.0);
   vec3 coord = projected.xyz / projected.w;
   if (coord.z < 0.0 || coord.z > 1.0 || any(lessThan(coord.xy, vec2(0.0))) || any(greaterThan(coord.xy, vec2(1.0)))) return 1.0;
-  vec2 size = vec2(textureSize(depthMap, 0));
+  vec2 atlas = vec2(textureSize(unitAtlas, 0));
+  float size = atlas.x * 0.5;
+  vec2 cell = vec2(float(cascade - 2 * (cascade / 2)), float(cascade / 2)) * size;
   vec2 pixel = coord.xy * size - 0.5;
   vec2 base = floor(pixel);
   vec2 f = fract(pixel);
   vec2 wa = 2.0 - f;
   vec2 wb = 1.0 + f;
-  vec2 a = (base - 0.5 + 1.0 / wa) / size;
-  vec2 b = (base + 1.5 + f / wb) / size;
+  vec2 a = (cell + clamp(base - 0.5 + 1.0 / wa, vec2(0.5), vec2(size - 0.5))) / atlas;
+  vec2 b = (cell + clamp(base + 1.5 + f / wb, vec2(0.5), vec2(size - 0.5))) / atlas;
   float reference = coord.z + directionalLightShadows[cascade].shadowBias;
-  float result = wa.x * wa.y * texture(depthMap, vec3(a, reference));
-  result += wb.x * wa.y * texture(depthMap, vec3(b.x, a.y, reference));
-  result += wa.x * wb.y * texture(depthMap, vec3(a.x, b.y, reference));
-  result += wb.x * wb.y * texture(depthMap, vec3(b, reference));
+  float result = wa.x * wa.y * texture(unitAtlas, vec3(a, reference));
+  result += wb.x * wa.y * texture(unitAtlas, vec3(b.x, a.y, reference));
+  result += wa.x * wb.y * texture(unitAtlas, vec3(a.x, b.y, reference));
+  result += wb.x * wb.y * texture(unitAtlas, vec3(b, reference));
   return result / 9.0;
+}
+// The third cascade's shadows lie past 33 m: their cell is half the others'
+// size, in a row of its own below them, and one comparison tap reads it (the
+// hardware's own two by two filter) in place of the nine-texel filter.
+float bfeUnitFar() {
+  vec4 projected = directionalShadowMatrix[2] * vec4(vWorld, 1.0);
+  vec3 coord = projected.xyz / projected.w;
+  if (coord.z < 0.0 || coord.z > 1.0 || any(lessThan(coord.xy, vec2(0.0))) || any(greaterThan(coord.xy, vec2(1.0)))) return 1.0;
+  vec2 atlas = vec2(textureSize(unitAtlas, 0));
+  float size = atlas.x * 0.25;
+  vec2 at = (vec2(0.0, atlas.x * 0.5) + clamp(coord.xy * size, vec2(0.5), vec2(size - 0.5))) / atlas;
+  return texture(unitAtlas, vec3(at, coord.z + directionalLightShadows[2].shadowBias));
 }
 float bfeUnitRaw() {
   if (bfeLightMeta.w < 0.5) return 1.0;
   float linearDepth = vDepth / cascadeFar;
   if (linearDepth >= 1.0) return 1.0;
+  // Each map hands over to the next over the last tenth of its cascade; the
+  // third fades out at its own end (past the moving casters' 70 m). With two
+  // cascades the second is the last (its end is the shadows' end) and the
+  // third is never read.
   vec2 near = cascades[0];
-  vec2 far = cascades[1];
+  vec2 middle = cascades[1];
+  vec2 far = cascades[2];
   float second = smoothstep(mix(near.x, near.y, 0.9), near.y, linearDepth);
-  float fade = 1.0 - smoothstep(mix(far.x, far.y, 0.9), far.y, linearDepth);
+  float third = middle.y < 1.0 ? smoothstep(mix(middle.x, middle.y, 0.9), middle.y, linearDepth) : 0.0;
+  float fade = middle.y < 1.0 ? 1.0 - smoothstep(mix(far.x, far.y, 0.9), far.y, linearDepth)
+    : 1.0 - smoothstep(mix(middle.x, middle.y, 0.9), middle.y, linearDepth);
   float shadow = 1.0;
-  if (second < 1.0) shadow -= (1.0 - bfeUnitMap(unitMaps[0], 0)) * (1.0 - second);
-  if (second > 0.0 && fade > 0.0) shadow -= (1.0 - bfeUnitMap(unitMaps[1], 1)) * second * fade;
+  if (second < 1.0) shadow -= (1.0 - bfeUnitMap(0)) * (1.0 - second);
+  if (second > 0.0 && third < 1.0) shadow -= (1.0 - bfeUnitMap(1)) * second * (1.0 - third) * (middle.y < 1.0 ? 1.0 : fade);
+  if (third > 0.0 && fade > 0.0) shadow -= (1.0 - bfeUnitFar()) * third * fade;
   return shadow;
 }
 float bfeUnitShade() {
@@ -343,8 +368,13 @@ float sunShadow() { return 1.0; }
 // How far this pixel lies inside one of the map's authored shade regions
 // (set by bfeExtRegions). The game lights only moving objects by those
 // regions; a static world surface keeps the world ambient and light, its
-// shade being in its vertex colours.
+// shade being in its vertex colours. A pixel tries only the regions (and
+// below, the lights) its square of the ground lists (bfeRegionGrid and
+// bfeLocalGrid, shader.rs pack_light_grids), in slot order; with no grid, all.
 float bfeShadeW = 0.0;
+float bfeLocalPick(vec4 v, int k) {
+  return dot(v, vec4(equal(ivec4(k), ivec4(0, 1, 2, 3))));
+}
 vec3 bfeExtRegions(vec3 n, vec3 baseAmb, float shadow, int shadowReg, out float dir0Scale, out float dir1Scale, out vec3 regDirect, out vec3 regSpecDir, out vec3 regSpecCol) {
   dir0Scale = 1.0;
   dir1Scale = 1.0;
@@ -353,8 +383,26 @@ vec3 bfeExtRegions(vec3 n, vec3 baseAmb, float shadow, int shadowReg, out float 
   regSpecCol = vec3(0.0);
   vec3 amb = baseAmb;
   int rCount = int(bfeLightMeta.x + 0.5);
-  for (int r = 0; r < 32; r++) {
-    if (r >= rCount) break;
+  int rFirst = 0;
+  int rSide = int(bfeRegionGrid.w + 0.5);
+  if (rSide > 0) {
+    vec2 at = (vWorld.xz - bfeRegionGrid.xy) * bfeRegionGrid.z;
+    if (any(lessThan(at, vec2(0.0))) || any(greaterThanEqual(at, vec2(float(rSide))))) {
+      rCount = 0;
+    } else {
+      int cell = int(at.y) * rSide + int(at.x);
+      int run = int(bfeLocalPick(bfeRegionCells[cell / 4], cell - 4 * (cell / 4)) + 0.5);
+      rFirst = run / 128;
+      rCount = run - 128 * rFirst;
+    }
+  }
+  for (int k = 0; k < 32; k++) {
+    if (k >= rCount) break;
+    int r = k;
+    if (rSide > 0) {
+      int entry = rFirst + k;
+      r = int(bfeLocalPick(bfeLocalIndex[entry / 4], entry - 4 * (entry / 4)) + 0.5);
+    }
     vec3 toSphere = vWorld - bfeRegionSphere[r].xyz;
     if (dot(toSphere, toSphere) > bfeRegionSphere[r].w * bfeRegionSphere[r].w) continue;
     vec3 local = (bfeRegionInv[r] * vec4(vWorld, 1.0)).xyz;
@@ -389,14 +437,31 @@ vec3 bfeExtRegions(vec3 n, vec3 baseAmb, float shadow, int shadowReg, out float 
 // max(dot(N, L), 0) times (1 - d^2 / range^2) times its colour, a spot also
 // faded between its outer and inner cone cosines. (The game picks its pair
 // a draw; here the strongest a pixel is the same pair on the lit surface.)
+// A pixel tries only the lights its square of the ground lists (bfeLocalGrid,
+// shader.rs pack_light_grids), in slot order as before; with no grid, all.
 vec3 bfeLocalLights(vec3 n) {
   vec3 bestPoint = vec3(0.0);
   vec3 bestSpot = vec3(0.0);
   float bestPointLum = -1.0;
   float bestSpotLum = -1.0;
   int count = int(bfeLocalMeta.x + 0.5);
-  for (int i = 0; i < 64; i++) {
-    if (i >= count) break;
+  int first = 0;
+  int side = int(bfeLocalGrid.w + 0.5);
+  if (side > 0) {
+    vec2 at = (vWorld.xz - bfeLocalGrid.xy) * bfeLocalGrid.z;
+    if (any(lessThan(at, vec2(0.0))) || any(greaterThanEqual(at, vec2(float(side))))) return vec3(0.0);
+    int cell = int(at.y) * side + int(at.x);
+    int run = int(bfeLocalPick(bfeLocalCells[cell / 4], cell - 4 * (cell / 4)) + 0.5);
+    first = run / 128;
+    count = run - 128 * first;
+  }
+  for (int k = 0; k < 64; k++) {
+    if (k >= count) break;
+    int i = k;
+    if (side > 0) {
+      int entry = first + k;
+      i = int(bfeLocalPick(bfeLocalIndex[entry / 4], entry - 4 * (entry / 4)) + 0.5);
+    }
     vec4 sphere = bfeLocalSphere[i];
     float range = sphere.w;
     if (range <= 0.0) continue;

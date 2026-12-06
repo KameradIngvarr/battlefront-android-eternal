@@ -29,6 +29,7 @@ fn radar() -> (Screens, OwnedUiSurface, BattleView<'static>) {
         role: Role::Trooper,
         health: Gauge::default(),
         stamina: Gauge::default(),
+        exhausted: false,
         blocking: false,
         map: [Sample::steady(0.5); 2],
         yaw: Sample::default(),
@@ -282,6 +283,7 @@ fn projected_reticle_moves_with_aim_colors_by_relation_and_shows_hit_and_scope()
         role: Role::Trooper,
         health: Gauge::default(),
         stamina: Gauge::default(),
+        exhausted: false,
         blocking: false,
         map: [Sample::steady(0.5); 2],
         yaw: Sample::default(),
@@ -433,6 +435,7 @@ fn the_enhanced_reticle_draws_sharp_pictures_at_their_screen_size_and_moves_on_a
         role: Role::Trooper,
         health: Gauge::default(),
         stamina: Gauge::default(),
+        exhausted: false,
         blocking: false,
         map: [Sample::steady(0.5); 2],
         yaw: Sample::default(),
@@ -550,6 +553,7 @@ fn groups_keep_their_size_and_follow_their_screen_edge_at_any_aspect() {
         role: Role::Trooper,
         health: full,
         stamina: full,
+        exhausted: false,
         blocking: false,
         map: [Sample::steady(0.5); 2],
         yaw: Sample::default(),
@@ -781,6 +785,144 @@ fn hud_text_uses_its_own_font_at_the_games_size_and_counters_read_points_over_ta
     assert!((tint[0] - 20. / 255.).abs() < 1e-4 && (tint[2] - 60. / 255.).abs() < 1e-4);
 }
 
+/// The 2005 definition's jetpack bar: a group turned 270 degrees at the left edge, a grey fill
+/// whose colour follows the warning, and a red strip as long as the class's least fuel, pulsing.
+fn jetpack_screens() -> Screens {
+    let mut catalog = Catalog::default();
+    catalog.layout = Layout::read(
+        br#"{"file":"1playerhud","entries":[{"name":"group","values":["player1jetpackbar"],"children":[
+            {"name":"position","values":[-0.0092,0.4755,0,"Viewport"]},{"name":"rotation","values":[359.99,359.97,270.005]},
+            {"name":"Scale","values":[0.146,0.146,0.146]},{"name":"FadeInTime","values":[0.1]},{"name":"FadeHoldTime","values":[2]},
+            {"name":"fadeouttime","values":[1]},{"name":"EventEnable","values":["player1.jetFuelFraction"]},
+            {"name":"Model3D","values":["player1jetpack_interiorfield"],"children":[{"name":"Mesh","values":["fieldmesh"]},
+                {"name":"alpha","values":[0.75]},{"name":"color","values":[49,66,53]}]},
+            {"name":"Model3D","values":["player1jetpack_whiteoutsideborder"],"children":[{"name":"Mesh","values":["platemesh"]},
+                {"name":"alpha","values":[0.5]},{"name":"color","values":[205,236,234]}]},
+            {"name":"BarBitmap","values":["player1jetpack_fill"],"children":[{"name":"EventValue","values":["player1.jetFuelFraction"]},
+                {"name":"Bitmap","values":["fillpic"]},{"name":"BitmapRect","values":[1.189,0.182,"Left","Top","Viewport"]},
+                {"name":"position","values":[-0.657,0.117,0,"Viewport"]},{"name":"Scale","values":[1.0477,0.7404,1]},{"name":"ZOrder","values":[38]},
+                {"name":"color","values":[200,200,200]},{"name":"EventColor","values":["player1.jetFuelColor"]}]},
+            {"name":"BarBitmap","values":["player1jetpack_threshold"],"children":[{"name":"EventValue","values":["player1.jetFuelThreshold"]},
+                {"name":"Bitmap","values":["strippic"]},{"name":"BitmapRect","values":[1.189,0.182,"Left","Top","Viewport"]},
+                {"name":"position","values":[-0.657,0.117,0,"Viewport"]},{"name":"Scale","values":[1.0477,0.7404,1]},{"name":"ZOrder","values":[252]},
+                {"name":"color","values":[132,0,0]},{"name":"ColorPulseRate","values":[0]},{"name":"EventPulseRate","values":["player1.jetFuelWarning"]}]}
+        ]}]}"#
+        .as_slice(),
+        br#"{"file":"hudtransforms","entries":[{"name":"TransformNumberColor","values":["player1jetfuelcolor"],"children":[
+            {"name":"NumberColor","values":[0,200,200,200]},{"name":"NumberColor","values":[1,2,0,0]},
+            {"name":"EventInput","values":["player1.jetFuelWarning"]},{"name":"EventOutput","values":["player1.jetFuelColor"]}]}]}"#
+            .as_slice(),
+    )
+    .unwrap();
+    // The field is the smaller model, the plate behind it the larger.
+    catalog.meshes.extend([("fieldmesh".into(), "mesh.field".into()), ("platemesh".into(), "mesh.plate".into())]);
+    catalog.bounds.insert("mesh.field".into(), [-0.5, -0.05, 0.5, 0.05]);
+    catalog.bounds.insert("mesh.plate".into(), [-0.55, -0.07, 0.55, 0.07]);
+    Screens::new(catalog)
+}
+
+/// The jetpack bar's pictures (fill 941, strip 942, field 943, plate 944) in the order drawn.
+fn jet_draw_order(screens: &mut Screens, tick: u32) -> Vec<u32> {
+    let mut view = soldier_view();
+    view.tick = tick;
+    view.jet = Some(JetFuel { fuel: 0.5, threshold: 0.25 });
+    let mut surface = OwnedUiSurface::default();
+    surface.textures.extend([("fillpic".into(), 941), ("strippic".into(), 942), ("mesh.field".into(), 943), ("mesh.plate".into(), 944)]);
+    screens.draw(&mut surface, &view, [1024., 768.], 0.);
+    surface.batch.draws.iter().map(|d| d.texture).filter(|t| (941..=944).contains(t)).collect()
+}
+
+/// The test view with the player on foot.
+fn soldier_view() -> BattleView<'static> {
+    let mut view = super::screens_tests::view();
+    view.aim.visible = false;
+    view.body = Some(Body {
+        subject: Subject::default(),
+        role: Role::Trooper,
+        health: Gauge::default(),
+        stamina: Gauge::default(),
+        exhausted: false,
+        blocking: false,
+        map: [Sample::steady(0.5); 2],
+        yaw: Sample::default(),
+        slots: [None; 2],
+        reticle: "",
+    });
+    view
+}
+
+/// Each quad drawn with `texture` at `tick` and the jetpack's `fuel`: its corners' x and y
+/// extents and its tint.
+fn jet_quads(screens: &mut Screens, fuel: f32, tick: u32, texture: u32) -> Vec<([f32; 4], [f32; 4])> {
+    let mut view = soldier_view();
+    view.tick = tick;
+    view.jet = Some(JetFuel { fuel, threshold: 0.25 });
+    let mut surface = OwnedUiSurface::default();
+    surface.textures.extend([("fillpic".into(), 941), ("strippic".into(), 942)]);
+    screens.draw(&mut surface, &view, [1024., 768.], 0.);
+    let b = &surface.batch;
+    b.draws
+        .iter()
+        .filter(|d| d.texture == texture)
+        .flat_map(|d| d.first / 6..(d.first + d.count) / 6)
+        .map(|q| {
+            let xs = (0..4).map(|k| b.position[q * 12 + k * 3]);
+            let ys = (0..4).map(|k| b.position[q * 12 + k * 3 + 1]);
+            let span = |v: Vec<f32>| [v.iter().copied().fold(f32::MAX, f32::min), v.iter().copied().fold(f32::MIN, f32::max), 0., 0.];
+            let (x, y) = (span(xs.collect()), span(ys.collect()));
+            ([x[0], x[1], y[0], y[1]], <[f32; 4]>::try_from(&b.tint[q * 16..q * 16 + 4]).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn the_jetpack_bar_stands_at_the_left_edge_fills_upward_and_warns_below_its_border() {
+    // The group's turn turns where its elements sit and how they draw.
+    let screens = jetpack_screens();
+    let fill = screens.catalog.layout.named("player1jetpack_fill").unwrap();
+    assert!((fill.turn.rem_euclid(std::f64::consts::TAU) - 1.5 * std::f64::consts::PI).abs() < 1e-3, "{}", fill.turn);
+    let mut screens = screens;
+    // The fuel's first value brings the bar up over 0.1 s: a sixth of the way on its first frame.
+    let first = jet_quads(&mut screens, 1., 100, 941);
+    assert_eq!(first.len(), 1);
+    assert!((first[0].1[3] - 1. / 6.).abs() < 1e-3, "{:?}", first[0].1);
+    // Full and up: an upright bar about 186 units tall and 15 wide at the left edge; the strip
+    // behind it pulses every frame (0 s) and so is white.
+    // (The drawn batch runs y up the screen.)
+    let full = jet_quads(&mut screens, 1., 106, 941);
+    let ([left, right, foot, head], tint) = full[0];
+    assert!((right - left - 15.1).abs() < 0.3 && (head - foot - 186.2).abs() < 1., "{left} {right} {foot} {head}");
+    assert!((tint[0] - 200. / 255.).abs() < 1e-3 && tint[3] == 1., "{tint:?}");
+    let strip = jet_quads(&mut screens, 1., 106, 942);
+    assert!(strip[0].1.iter().all(|c| (c - 1.).abs() < 1e-6), "{:?}", strip[0].1);
+    // Half the fuel: the same foot, half as tall (it fills upward).
+    let ([half_left, _, half_foot, half_head], _) = jet_quads(&mut screens, 0.5, 107, 941)[0];
+    assert!((half_foot - foot).abs() < 1e-3 && (half_head - half_foot - 93.1).abs() < 1., "{half_foot} {half_head}");
+    assert!((half_left - left).abs() < 1e-3);
+    // Under the border (0.1 of 0.25): the warning 0.6 greys the fill toward black; the strip's
+    // count starts again at 0.6 s, after the pulse of that frame.
+    let low = jet_quads(&mut screens, 0.1, 108, 941)[0].1;
+    let grey = (200. + (2. - 200.) * 0.6) / 255.;
+    assert!((low[0] - grey).abs() < 2e-3, "{low:?}");
+    // Still at 0.1 (no new value): 18 frames after that pulse (17/18)^18 of the white is left.
+    let red = jet_quads(&mut screens, 0.1, 126, 942)[0].1;
+    let left_over = (17f32 / 18.).powi(18);
+    assert!((red[1] - left_over).abs() < 1e-3 && (red[0] - (132. / 255. + (1. - 132. / 255.) * left_over)).abs() < 1e-3, "{red:?}");
+    // 2 s after the fuel last changed the bar fades over 1 s, then it is gone.
+    let fading = jet_quads(&mut screens, 0.1, 108 + 120 + 30, 941)[0].1;
+    assert!((fading[3] - 0.5).abs() < 1e-3, "{fading:?}");
+    assert!(jet_quads(&mut screens, 0.1, 108 + 180, 941).is_empty());
+    // Back to front: the strip, the border plate, the field inside it, the fill.
+    let mut screens = jetpack_screens();
+    assert_eq!(jet_draw_order(&mut screens, 400), [942, 944, 943, 941]);
+    // No jetpack: nothing.
+    let view = soldier_view();
+    let mut surface = OwnedUiSurface::default();
+    surface.textures.extend([("fillpic".into(), 941), ("strippic".into(), 942)]);
+    screens.draw(&mut surface, &view, [1024., 768.], 0.);
+    assert!(!surface.batch.draws.iter().any(|d| d.texture == 941 || d.texture == 942));
+}
+
 /// The tint of the first `7` drawn on a team counter at `tick`.
 fn counter_tint(screens: &mut Screens, view: &mut BattleView<'static>, tick: u32) -> [f32; 3] {
     view.tick = tick;
@@ -916,6 +1058,7 @@ fn a_bar_takes_the_ramp_its_own_value_feeds() {
         role: Role::Trooper,
         health: full,
         stamina: full,
+        exhausted: false,
         blocking: false,
         map: [Sample::steady(0.5); 2],
         yaw: Sample::default(),
@@ -925,6 +1068,55 @@ fn a_bar_takes_the_ramp_its_own_value_feeds() {
     screens.draw(&mut surface, &view, [1024., 768.], 0.);
     assert_eq!(surface.batch.count, 1);
     assert_eq!(&surface.batch.tint[..3], &[0., 1., 0.]);
+}
+
+#[test]
+fn an_overdrawn_energy_bar_takes_the_overburn_ramp_and_shows_the_debt_at_its_length() {
+    let mut catalog = Catalog::default();
+    catalog.layout = Layout::read(
+        br#"{"file":"1playerhud","entries":[{"name":"group","values":["vigour"],"children":[
+            {"name":"BarBitmap","values":["fill"],"children":[{"name":"BitmapRect","values":[50,4]},
+                {"name":"EventValue","values":["player1.energyFraction"]},{"name":"EventColor","values":["player1.energyColor"]}]}]}]}"#
+            .as_slice(),
+        br#"{"file":"hudtransforms","entries":[
+            {"name":"TransformNumberColor","values":["fraction"],"children":[{"name":"EventInput","values":["player1.energyFraction"]},
+                {"name":"EventOutput","values":["player1.energyColor"]},{"name":"NumberColor","values":[0,0,0,255]},{"name":"NumberColor","values":[1,0,0,255]}]},
+            {"name":"TransformNumberColor","values":["overburn"],"children":[{"name":"EventInput","values":["player1.energyOverburn"]},
+                {"name":"EventOutput","values":["player1.energyColor"]},{"name":"NumberColor","values":[0,255,0,0]},
+                {"name":"NumberColor","values":[0.99,128,128,128]},{"name":"NumberColor","values":[1,128,128,128]}]}]}"#
+            .as_slice(),
+    )
+    .unwrap();
+    let mut screens = Screens::new(catalog);
+    let mut view = super::screens_tests::view();
+    view.aim.visible = false;
+    let mut draw = |energy: f32, exhausted: bool| {
+        let mut surface = OwnedUiSurface::default();
+        let full = Gauge { value: Sample::steady(1.), maximum: 1. };
+        view.body = Some(Body {
+            subject: Subject::default(),
+            role: Role::Trooper,
+            health: full,
+            stamina: Gauge { value: Sample::steady(energy), maximum: 100. },
+            exhausted,
+            blocking: false,
+            map: [Sample::steady(0.5); 2],
+            yaw: Sample::default(),
+            slots: [None; 2],
+            reticle: "",
+        });
+        screens.draw(&mut surface, &view, [1024., 768.], 0.);
+        assert_eq!(surface.batch.count, 1);
+        let [x0, _, x1, _] = window_quads(&surface, [1024., 768.])[0];
+        ([surface.batch.tint[0], surface.batch.tint[1], surface.batch.tint[2]], x1 - x0)
+    };
+    let (fraction, whole) = draw(100., false);
+    assert_eq!(fraction, [0., 0., 1.]);
+    // Latched: red from nought until the latch clears, and a debt below nought grey at its own length.
+    assert_eq!(draw(10., true).0, [1., 0., 0.]);
+    let (grey, debt) = draw(-25., true);
+    assert!(grey.iter().all(|c| (f64::from(*c) - 128. / 255.).abs() < 1e-6), "{grey:?}");
+    assert!((debt - whole / 4.).abs() < 1e-3, "{debt} of {whole}");
 }
 
 #[test]
@@ -1255,6 +1447,7 @@ fn leaving_the_battlefield_shows_the_red_warning_at_the_centre_and_pulses_while_
         role: Role::Trooper,
         health: Gauge::default(),
         stamina: Gauge::default(),
+        exhausted: false,
         blocking: false,
         map: [Sample::steady(0.5); 2],
         yaw: Sample::default(),
@@ -1451,6 +1644,7 @@ fn the_flag_marks_show_each_flag_state_for_the_players_team() {
             role: Role::Trooper,
             health: Gauge::default(),
             stamina: Gauge::default(),
+            exhausted: false,
             blocking: false,
             map: [Sample::steady(0.5); 2],
             yaw: Sample::default(),
@@ -1501,6 +1695,7 @@ fn on_screen_flag_marker_draws_over_other_carrier_and_countdown_over_dropped_fla
         role: Role::Trooper,
         health: Gauge::default(),
         stamina: Gauge::default(),
+        exhausted: false,
         blocking: false,
         map: [Sample::steady(0.5); 2],
         yaw: Sample::default(),
@@ -1574,6 +1769,7 @@ fn the_hero_offer_shows_the_games_two_lines_and_its_seconds() {
             role: Role::Trooper,
             health: Gauge::default(),
             stamina: Gauge::default(),
+            exhausted: false,
             blocking: false,
             map: [Sample::steady(0.5); 2],
             yaw: Sample::default(),
@@ -2140,6 +2336,7 @@ fn every_seat_kind_and_on_foot_board_prompt_renders_across_all_three_themes() {
             role: Role::Trooper,
             health: Gauge::default(),
             stamina: Gauge::default(),
+            exhausted: false,
             blocking: false,
             map: [Sample::steady(0.5); 2],
             yaw: Sample::default(),
@@ -2216,6 +2413,7 @@ fn the_scripts_markers_draw_on_the_small_map_in_their_colour() {
             role: Role::Trooper,
             health: Gauge::default(),
             stamina: Gauge::default(),
+            exhausted: false,
             blocking: false,
             map: [Sample::steady(0.5); 2],
             yaw: Sample::default(),
@@ -2244,6 +2442,7 @@ fn the_capture_icon_drains_the_owner_and_flashes_a_contesting_team_at_the_right_
         role: Role::Trooper,
         health: Gauge::default(),
         stamina: Gauge::default(),
+        exhausted: false,
         blocking: false,
         map: [Sample::steady(0.5); 2],
         yaw: Sample::default(),

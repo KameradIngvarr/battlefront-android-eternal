@@ -19,7 +19,7 @@ world. Its readiness state carries the validated contract to the LAN listener,
 master listing, transport hello and game session. Health checks (`/healthz`)
 inspect the advertised contract as well as process liveness.
 
-The current engine requires `bfe-sim-40`, adapter ABI 4, and own-player
+The current engine requires `bfe-sim-43`, adapter ABI 4, and own-player
 correction schema 11. The server sends the verified entity registry followed by
 a `snapshot-delta-v1` welcome and starts the shared snapshot publisher directly.
 Local and remote worlds use the same records and the same snapshot codec
@@ -221,15 +221,58 @@ line and go looking for the players in Conquest, a 2005 walker backs off a wall
 it cannot pass, sub-diameter floor seams
 are bridged, a destroyed 2005 turret plays its own destruction, and a killed
 soldier drops his class's power-ups (the armies' power-ups join the combat
-registry), so a `bfe-sim-38` peer gets the update message. This release keeps
-protocol 5 and uses `bfe-sim-40`: a 2005 hover's wall probes start from the
+registry), so a `bfe-sim-38` peer gets the update message. The release after it
+kept protocol 5 and used `bfe-sim-40`: a 2005 hover's wall probes start from the
 floor it hovers over (on the server and in the client's replay of hulls), and
 an Enhanced 2005 hover backs off only onto ground that carries it and frees
 itself when it is held without progress; a 2005 hero offer made to a player
-between lives is not ended by a spawn already under way. A `bfe-sim-39` peer
-gets the update message. No record kind is added.
-Update clients and dedicated servers together. A 2004 battle simulates, publishes and exchanges
-exactly what it did under `bfe-sim-29` and protocol 3: the same input tables,
+between lives is not ended by a spawn already under way, so a `bfe-sim-39` peer
+gets the update message. The release after it (Preview 451; Preview 453 is the
+newest with it) kept protocol 5 and used `bfe-sim-41`: a
+2005 thermal detonator bounces off the map's floors and walls and holds only to
+vehicles and buildings, a 2005 soldier's own blasts hurt him unless their
+explosion class says otherwise, a 2005 blast measures a soldier to his model's
+own sphere, a straight round of either game that meets a wall or the ground
+bursts once (a 2004 rocket burst twice, so 2004 battles with rockets now play
+out differently from earlier releases), a 2005 soldier's own shots in a jump
+or a fall are predicted, a held 2005 trigger is answered when the gun can
+fire, a 2005 reload put away goes on when the weapon is taken out again, a 2005
+weapon whose soldier may not fire stops (a charge ends with nothing thrown, a
+shot in its wind-up is not fired) and a charge spends no press, a 2005
+soldier's fire press ends his sprint and fires on that tick, and a weapon's zoom
+ends when its soldier may not fire, reloads, rolls up as a droideka, takes a
+remote droid, changes his gun in hand on a rearm or boards in Space. The 2005
+soldier's own body (record kind 2, still revision 1) now sets bits 3 and 4 of
+its `moves` byte for a press of the primary and of the secondary trigger still
+waiting, so his prediction takes them back with each correction; earlier
+builds kept those bits zero, and the combat checkpoint that was to use them
+needs another home. A `bfe-sim-40` peer got the update message: the hello's
+simulation revision is compared before any snapshot is sent, so no earlier
+build reads these bits. The release after it (Preview 455; Preview 457 is the
+newest with it) kept protocol 5 and used `bfe-sim-42`:
+2005 soldiers no longer walk off a ledge on their way out of a post or in a
+fight's slide, a 2004 spawn point buried more than half a metre under open
+ground lifts its soldier onto the ground (six points of the 17 maps: the Dune
+Sea Bluff and a Tusken post on the Dune Sea, two on Naboo Plains, two on Rhen
+Var Harbor), and 2005 Space bot pilots leave a hangar straight out at the height
+they rose to and turn at their slowest speed, look ahead from their hull's
+bottom and set down on the deck, not on struts or beams, however full the
+hangar. The battle and the player's own prediction now ask one
+function each for when guns are held, when fire ends a sprint, when a zoom
+ends, when a press waits and what a weapon switch selects (no behaviour
+change). A `bfe-sim-41` peer got the update message. This release keeps
+protocol 5 and uses `bfe-sim-43`: a 2005 soldier passes over a start hub whose
+best route runs back along the corridor he stands in and steps round a wall's
+corner his way clips (only onto floor within a step of his own, sampled every
+0.8 m, with the way on checked for drops), an Enhanced 2005 flag guard with no
+enemy in his fight for 15 s at the flag joins the attack (one guard at a time,
+5 s apart, never below one guard or the defense's share of the living team), a
+2004 battle started without the spawn screen lifts the player's first life off
+a buried point as it lifts every later one, and a 2004 droideka, a bot's or a
+player's, passes over a spawn point a parked vehicle's hull covers. A
+`bfe-sim-42` peer gets the update message. No record kind is added.
+Update clients and dedicated servers together. A 2004 battle publishes and exchanges
+what it did under `bfe-sim-29` and protocol 3: the same input tables,
 numeric adapter and decoder, the same snapshot and own-correction bytes, the
 same hellos, announcements and `/info` apart from the two version values, and
 the same admission on any rotation. A 2005 match names itself and its record

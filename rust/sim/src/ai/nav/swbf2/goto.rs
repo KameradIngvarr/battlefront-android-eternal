@@ -80,6 +80,115 @@ const WALL_PRESS_TRIGGER: f64 = 0.35;
 const WALL_DETOUR_DURATION: f64 = 0.65;
 const WALL_NORMAL_HOLD: f64 = 4.0;
 const WALL_PROGRESS_RADIUS_SQ: f64 = 0.45 * 0.45;
+/// How far along a sidestep the drop check looks: about the ground a running soldier covers in the step's
+/// [`WALL_DETOUR_DURATION`].
+const DETOUR_LOOK: f64 = 4.5;
+
+/// The drop check along a sidestep from `at` in the horizontal direction `(dx, dz)`.
+fn sidestep_drop(world: &mut dyn Swbf2GotoWorld, at: Vec3, (dx, dz): (f64, f64)) -> DropCheck {
+    world.drop_between(at, Vec3::new(at.x + DETOUR_LOOK * dx, at.y, at.z + DETOUR_LOOK * dz), false)
+}
+
+/// How far a step round a wall's corner may go to either side of the way (tried in quarters of it), how far the way
+/// on from the step must be clear of walls (past the corner), and the room kept to either side of that way for the
+/// soldier's body.
+const CORNER_STEP: f64 = 3.0;
+const CORNER_LOOK: f64 = 4.0;
+const CORNER_ROOM: f64 = 0.4;
+/// The spacing of a corner step's floor samples: no coarser than the soldier's body (twice [`CORNER_ROOM`]).
+const CORNER_SAMPLE: f64 = 2.0 * CORNER_ROOM;
+/// The most rays one corner step candidate casts, all counted in the tick's ray room: one wall ray to the step, the
+/// floor samples to it (at most `CORNER_STEP / CORNER_SAMPLE`, rounded up: 4), three wall rays on the way on and its
+/// floor samples over [`CORNER_LOOK`] (5). A search casts one more first, for the floor under the first point.
+pub(super) const CORNER_CANDIDATE_RAYS: u32 = 13;
+
+/// The floor under the way from `from` (on its floor) toward `to`, sampled every [`CORNER_SAMPLE`] or closer over
+/// its first `upto` metres, the last sample at `upto` (or at `to`, when nearer). `level`: each sample's floor lies
+/// within a step's height of the soldier's own floor (`from`'s); else of the sample before it (a ramp). The floor at
+/// the last sample, or None at a sample with no floor within a step.
+fn floor_run(world: &mut dyn Swbf2GotoWorld, from: Vec3, to: Vec3, upto: f64, level: bool) -> Option<Vec3> {
+    let (dx, dz) = (to.x - from.x, to.z - from.z);
+    let length = v8math::hypot(dx, dz);
+    let span = v8math::min(length, upto);
+    if !span.is_finite() || span <= 0.0 {
+        return Some(from);
+    }
+    let n = v8math::ceil(span / CORNER_SAMPLE) as u32;
+    let mut last = from;
+    for i in 1..=n {
+        let t = span * f64::from(i) / f64::from(n) / length;
+        let y = if level { from.y } else { last.y };
+        last = world.corner_floor(Vec3::new(from.x + dx * t, y, from.z + dz * t))?;
+    }
+    Some(last)
+}
+
+/// A rule of ours for soldiers: the way from `start` to a route's first point `first` meets a wall within its first
+/// metres (the corner of a wall the leg clips), and no start hub elsewhere would do. The step round it: the nearest
+/// point square to the way, up to [`CORNER_STEP`] to either side (the left first at each distance), to which the step
+/// is clear of walls and planning barriers (`blocked`, the walk's own), with a floor under every sample of the way
+/// there and under the step itself within a step's height of the soldier's own floor, and from which the way on to
+/// `first` is clear of walls for [`CORNER_LOOK`], along its middle and [`CORNER_ROOM`] to either side, of barriers,
+/// and of drops: its floor sampled as the way to the step is over [`CORNER_LOOK`], and past that the walk's own drop
+/// check. The soldier walks there and keeps his route. (Turning to a start hub elsewhere sent Jabba's flag carrier to
+/// a hub 8 m behind him whose route led back past him, and his next plan turned him round again. A step across a
+/// barrier cannot be walked: on Kamino a soldier planned one every few ticks and never moved. A step checked only by
+/// the walk's drop check, which samples every 1.5 m short of the end, could leave a bridge's edge at 0.75, 1.5 or
+/// 2.25 m.) A check that has to wait (`waits`, or the tick's rays spent) counts as a drop: no step is taken
+/// unchecked. Cost: at most eight steps, each two barrier tests and [`CORNER_CANDIDATE_RAYS`] rays, every one counted
+/// in the tick's ray room (a step whose rays do not fit is not tried: the search ends there), and one walk drop check.
+pub(super) fn corner_step(
+    world: &mut dyn Swbf2GotoWorld,
+    blocked: &mut dyn FnMut(Vec3, Vec3) -> bool,
+    start: Vec3,
+    first: Vec3,
+    waits: bool,
+    forced: bool,
+) -> Option<Vec3> {
+    let (dx, dz) = (first.x - start.x, first.z - start.z);
+    let length = v8math::hypot(dx, dz);
+    if !length.is_finite() || length <= 0.5 || waits || !world.corner_room(1 + CORNER_CANDIDATE_RAYS) {
+        return None;
+    }
+    let (lx, lz) = (-dz / length, dx / length);
+    let beside = |p: Vec3, by: f64| Vec3::new(p.x + lx * by, p.y, p.z + lz * by);
+    // The way on aims at knee height over the floor under the first point, found once at the soldier's level.
+    let first_floor = world.corner_floor_below(Vec3::new(first.x, start.y, first.z)).map_or(start.y, |f| f.y);
+    for quarter in 1..=4 {
+        let reach = CORNER_STEP * f64::from(quarter) / 4.0;
+        for side in [1.0, -1.0] {
+            let step = beside(start, reach * side);
+            if blocked(start, step) || blocked(step, first) {
+                continue;
+            }
+            if !world.corner_room(CORNER_CANDIDATE_RAYS) {
+                return None;
+            }
+            if world.corner_wall(start, step, reach) {
+                continue;
+            }
+            let Some(step) = floor_run(world, start, step, reach, true) else { continue };
+            let on = |p: Vec3, by: f64| {
+                let b = beside(p, by);
+                Vec3::new(b.x, first_floor, b.z)
+            };
+            if [0.0, CORNER_ROOM, -CORNER_ROOM].into_iter().any(|by| world.corner_wall(beside(step, by), on(first, by), CORNER_LOOK)) {
+                continue;
+            }
+            if floor_run(world, step, first, CORNER_LOOK, false).is_none() {
+                continue;
+            }
+            let onward = v8math::hypot(first.x - step.x, first.z - step.z);
+            let drop = if onward > CORNER_LOOK { world.drop_between(step, first, forced) } else { DropCheck::Clear };
+            match drop {
+                DropCheck::Clear | DropCheck::Unseen => return Some(step),
+                DropCheck::Wait => return None,
+                DropCheck::Drop => {}
+            }
+        }
+    }
+    None
+}
 
 /// The leap branch of a 2005 soldier's controller update: one jump press
 /// carrying the request's vector while no jet sequence runs.
@@ -156,6 +265,26 @@ pub trait Swbf2GotoWorld: GotoWorld {
     /// it is never checked. A world without collision sees none.
     fn drop_between(&mut self, _from: Vec3, _to: Vec3, _forced: bool) -> DropCheck {
         DropCheck::Clear
+    }
+    /// Whether `rays` more rays fit in the tick's ray room, which counts a corner step's rays ([`corner_step`]). A
+    /// world without collision has room.
+    fn corner_room(&mut self, _rays: u32) -> bool {
+        true
+    }
+    /// The walkable floor within a step's height of `p` (from 0.65 m above it to 0.75 m below, as
+    /// [`Self::step_floor`]), its ray counted in the tick's ray room.
+    fn corner_floor(&mut self, p: Vec3) -> Option<Vec3> {
+        self.step_floor(p)
+    }
+    /// The floor under `p` from 0.5 m above it to 8 m below (where [`Self::wall_between`] aims), its ray counted in
+    /// the tick's ray room.
+    fn corner_floor_below(&mut self, p: Vec3) -> Option<Vec3> {
+        self.foot(p)
+    }
+    /// [`Self::wall_between`] toward `to` standing on its floor already (`to.y`): one ray, counted in the tick's ray
+    /// room.
+    fn corner_wall(&mut self, from: Vec3, to: Vec3, within: f64) -> bool {
+        self.wall_between(from, to, within)
     }
     fn crosses(&mut self, from: Vec3, to: Vec3, unit: &NavUnit, _movement: u8) -> bool {
         self.line_of_walk(from, to, unit)
@@ -798,12 +927,16 @@ impl super::super::route::MapNavigation {
     /// keep steering straight at the node (avoiding corridor facing reversals),
     /// while pressing into an opposing wall without progress steps back and around
     /// along the outward wall normal and reports `avoid_side` to recovery.
+    /// Two rules of ours for soldiers and droidekas: a sidestep never walks off a drop (the side over a drop gives way
+    /// to the other, and with drops on both there is no step), and when a sidestep ends the walk plans its way again
+    /// from where the body stands ([`WallPress::rejoin`]), so it does not cut back across a gap to its old line.
     fn update_wall_press(
         &mut self,
         control: usize,
         dt: f64,
         unit: &NavUnit,
         contact: Option<Vec3>,
+        world: &mut dyn Swbf2GotoWorld,
     ) {
         if unit.kind != kind::SOLDIER && unit.kind != kind::DROIDEKA {
             return;
@@ -839,9 +972,13 @@ impl super::super::route::MapNavigation {
                         wp_slot.normal_x = nx;
                         wp_slot.normal_z = nz;
                         wp_slot.normal_age = 0.0;
+                        wp_slot.rejoin = true;
                         return;
                     }
                 }
+            }
+            if wp_slot.detour_left <= 0.0 {
+                wp_slot.rejoin = true;
             }
             let (dx, dz, side) = (wp_slot.detour_x, wp_slot.detour_z, wp_slot.side);
             self.common.controls[control].request.steering_target =
@@ -881,17 +1018,34 @@ impl super::super::route::MapNavigation {
             return;
         }
         let (tx, tz) = (nz, -nx);
-        let chosen = if wp_slot.side != 0.0 {
+        let mut chosen = if wp_slot.side != 0.0 {
             wp_slot.side
         } else if tx * ux + tz * uz >= 0.0 {
             1.0
         } else {
             -1.0
         };
-        let rx = 0.55 * nx + 0.85 * chosen * tx;
-        let rz = 0.55 * nz + 0.85 * chosen * tz;
-        let rl = v8math::sqrt(rx * rx + rz * rz);
-        let (dx, dz) = if rl > 1e-6 { (rx / rl, rz / rl) } else { (nx, nz) };
+        let toward = |side: f64| {
+            let rx = 0.55 * nx + 0.85 * side * tx;
+            let rz = 0.55 * nz + 0.85 * side * tz;
+            let rl = v8math::sqrt(rx * rx + rz * rz);
+            if rl > 1e-6 { (rx / rl, rz / rl) } else { (nx, nz) }
+        };
+        // The step is looked along before it is taken; when the tick's rays cannot tell, the body presses on and
+        // looks again on the next tick.
+        match sidestep_drop(world, pos, toward(chosen)) {
+            DropCheck::Wait => return,
+            DropCheck::Drop => match sidestep_drop(world, pos, toward(-chosen)) {
+                DropCheck::Clear | DropCheck::Unseen => chosen = -chosen,
+                DropCheck::Wait => return,
+                DropCheck::Drop => {
+                    wp_slot.pressed = 0.0;
+                    return;
+                }
+            },
+            DropCheck::Clear | DropCheck::Unseen => {}
+        }
+        let (dx, dz) = toward(chosen);
         wp_slot.detour_x = dx;
         wp_slot.detour_z = dz;
         wp_slot.detour_left = WALL_DETOUR_DURATION;
@@ -925,7 +1079,7 @@ impl super::super::route::MapNavigation {
             s.avoidance = Some(Vec3::default());
         }
         self.swbf2_control_update(control, dt, unit, world);
-        self.update_wall_press(control, dt, unit, wall_contact);
+        self.update_wall_press(control, dt, unit, wall_contact, world);
         let (request, hold) = {
             let c = &self.controls[control];
             (c.request, c.executor.as_ref().map(|e| e.hold))
@@ -1237,7 +1391,7 @@ impl super::super::route::MapNavigation {
         }
         match h.mode {
             GotoMode::Straight => self.start_straight(h, unit, world, point),
-            GotoMode::Direct => self.start_direct(h, unit, point),
+            GotoMode::Direct => self.start_direct(h, unit, world, point),
             // Every route walk (an order, a follow and its refresh, a replan, a next leg) begins here, under the
             // tick's route starts: past them the walk waits, deferred, and begins on a later tick with its goal.
             GotoMode::Route if self.swbf2.as_mut().is_some_and(|s| !s.take_order_start(h.control)) => {
@@ -1314,7 +1468,7 @@ impl super::super::route::MapNavigation {
 
     /// Direct approach: for vehicles uses local barrier search (with straight
     /// fallback); for soldiers clips against 2D planning barriers.
-    fn start_direct(&mut self, h: &mut Swbf2GroundGoto, unit: &mut NavUnit, target: Vec3) {
+    fn start_direct(&mut self, h: &mut Swbf2GroundGoto, unit: &mut NavUnit, world: &mut dyn Swbf2GotoWorld, target: Vec3) {
         let (radius, mask) = (traversal_radius(unit), traversal_mask(unit));
         let origin = unit.position;
         if mask == 0 {
@@ -1369,6 +1523,13 @@ impl super::super::route::MapNavigation {
             if h2(origin.x, origin.z, end.x, end.z) < 0.04 {
                 end = push_out_of_barriers(&mut self.common.barriers, origin, radius, mask);
             }
+        }
+        // A rule of ours for soldiers and droidekas: a slide that would take the body off a drop is not made (the
+        // fight's move that asked for it picks again). Unlike a route's check it never waits: a slide the tick's
+        // rays cannot look along goes on unchecked, as before.
+        if (unit.kind == kind::SOLDIER || unit.kind == kind::DROIDEKA) && world.drop_between(origin, end, false) == DropCheck::Drop {
+            self.fail_walk(h, unit);
+            return;
         }
         self.install_local_direct(h, unit, origin, end, radius, mask);
     }
@@ -1627,20 +1788,75 @@ impl super::super::route::MapNavigation {
             } else {
                 super::graph::NEAR_WALL
             };
-            let mut walled = |p: Vec3, first: bool| {
-                soldier
-                    && world.wall_between(
-                        start,
-                        p,
-                        if first { first_reach } else { f64::INFINITY },
-                    )
+            // Another, for soldiers and droidekas starting off the graph (attached to its nearest arc, no hub disc or
+            // corridor holding them): the route does not start at a hub the straight walk to which passes over a
+            // drop. The cheaper end of the nearest arc can lie across a gap (the Death Star's CP3 spawn stands on a
+            // narrow bridge, the arc's far end beyond the pit beside it): the route then starts at the arc's other
+            // end, when the way there is clear. A check the tick's rays cannot cover makes the walk wait for its
+            // forced check, as a short walk's does; a way past the check's reach is not checked.
+            let mut plain = plain;
+            if (soldier || unit.kind == kind::DROIDEKA) && plain.3.kind == 0 && q.hops > 0 {
+                let other = self.swbf2.as_ref().and_then(|s| s.graph.as_ref())
+                    .and_then(|g| Some((g.hubs.get(plain.0)?.pos(), g.route_from_other_end(plain, dest, mask, can_jet)?)));
+                if let Some((first, other)) = other.filter(|(first, _)| drop_check_reaches(start, *first)) {
+                    let waits = self.swbf2.as_ref().is_some_and(|s| s.drop_check_waits(h.control));
+                    let mut check = |p: Vec3| if waits { DropCheck::Wait } else { world.drop_between(start, p, forced) };
+                    let found = match check(first) {
+                        DropCheck::Drop => {
+                            let second = self.swbf2.as_ref().and_then(|s| s.graph.as_ref()).and_then(|g| g.hubs.get(other.0)).map(|h| h.pos());
+                            match second.map(|p| if drop_check_reaches(start, p) { check(p) } else { DropCheck::Unseen }) {
+                                Some(DropCheck::Clear | DropCheck::Unseen) => {
+                                    plain = other;
+                                    DropCheck::Clear
+                                }
+                                Some(found) => found,
+                                None => DropCheck::Drop,
+                            }
+                        }
+                        found => found,
+                    };
+                    if found == DropCheck::Wait {
+                        if let Some(s) = self.swbf2.as_mut() {
+                            s.give_back_order_start(h.control);
+                        }
+                        self.stand_while_waiting(h.control, unit);
+                        h.deferred = true;
+                        h.walk_waits = true;
+                        return;
+                    }
+                }
+            }
+            let mut first_walled = false;
+            let cursor = {
+                let mut walled = |p: Vec3, first: bool| {
+                    let wall = soldier
+                        && world.wall_between(
+                            start,
+                            p,
+                            if first { first_reach } else { f64::INFINITY },
+                        );
+                    first_walled |= first && wall;
+                    wall
+                };
+                self.swbf2
+                    .as_mut()
+                    .and_then(|s| s.graph.as_mut())
+                    .and_then(|g| Swbf2Cursor::init_graph(g, Some(plain), start, dest, mask, can_jet, clearance, rev, &mut walled))
             };
-            let cursor = self
-                .swbf2
-                .as_mut()
-                .and_then(|s| s.graph.as_mut())
-                .and_then(|g| Swbf2Cursor::init_graph(g, Some(plain), start, dest, mask, can_jet, clearance, rev, &mut walled));
-            let Some(cursor) = cursor else {
+            // Another for soldiers: when no start hub elsewhere would do (each led back to the walled one, or back
+            // past him along the arc he stands by), a way to the plain route's first point that clips a wall's corner
+            // within its first metres is walked round the corner and the route kept (`corner_step`).
+            let corner = match cursor.as_ref() {
+                Some(c) if first_walled && !c.detour && soldier && !walled_short => {
+                    let first = self.swbf2.as_ref().and_then(|s| s.graph.as_ref()).and_then(|g| g.first_point(plain, start, dest));
+                    let waits = self.swbf2.as_ref().is_some_and(|s| s.drop_check_waits(h.control));
+                    let barriers = &mut self.common.barriers;
+                    let mut blocked = |a: Vec3, b: Vec3| barriers.segment_blocked(a, b, radius, mask, None);
+                    first.and_then(|first| corner_step(world, &mut blocked, start, first, waits, forced))
+                }
+                _ => None,
+            };
+            let Some(mut cursor) = cursor else {
                 self.swbf2
                     .as_mut()
                     .unwrap()
@@ -1649,6 +1865,11 @@ impl super::super::route::MapNavigation {
                 self.fail_walk(h, unit);
                 return;
             };
+            if corner.is_some() {
+                // The step first, then the route (a direct walk then goes on to the destination).
+                cursor.corner = corner;
+                cursor.finished = false;
+            }
             h.cursor = Some(cursor);
             if !self.install_next_leg(h, unit, world) {
                 self.swbf2
@@ -1688,7 +1909,7 @@ impl super::super::route::MapNavigation {
         } else if craft(unit) {
             // A large hull on a map without planning arcs for its size still
             // steers as far toward its goal as barriers permit.
-            self.start_direct(h, unit, dest);
+            self.start_direct(h, unit, world, dest);
         } else {
             self.swbf2
                 .as_mut()
@@ -2091,6 +2312,7 @@ impl super::super::route::MapNavigation {
             if let Some(wp) = state.wall_press.get_mut(h.control) {
                 wp.pressed = 0.0;
                 wp.detour_left = 0.0;
+                wp.rejoin = false;
             }
         }
     }
@@ -2109,6 +2331,7 @@ impl super::super::route::MapNavigation {
             if let Some(wp) = state.wall_press.get_mut(control) {
                 wp.pressed = 0.0;
                 wp.detour_left = 0.0;
+                wp.rejoin = false;
             }
         }
     }
@@ -2345,6 +2568,14 @@ impl super::super::route::MapNavigation {
                     }
                 }
             }
+        }
+
+        // A sidestep round a wall has ended: the walk plans its way again from where the body now stands (the route
+        // start's rules, the drop check among them, apply), rather than cutting back to its old line.
+        let rejoin = self.swbf2.as_mut().and_then(|s| s.wall_press.get_mut(h.control)).is_some_and(|wp| std::mem::take(&mut wp.rejoin));
+        if rejoin && h.mode == GotoMode::Route {
+            self.replan_walk(h, unit, world);
+            return;
         }
 
         if self.common.controls[h.control].executor.is_some() {

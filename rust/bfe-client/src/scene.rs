@@ -714,6 +714,7 @@ pub struct Scene {
     local_slots: Option<Vec<usize>>,
     local_pack_eye: Option<[f64; 3]>,
     active_shadow_region: Option<usize>,
+    floor_shadow: Option<crate::floor_shadow::FloorShadow>,
     near_far_plane: f64,
     far_near: f64,
     far_reach: f64,
@@ -864,6 +865,17 @@ fn far_extent(size: [i32; 2], window: [i32; 2], reduced: bool) -> [i32; 2] {
     if !reduced { return size; }
     let scale = (FAR_MIN_LINES / size[1].max(1) as f64).clamp(0.5, 1.);
     size.map(|v| ((v as f64 * scale).round() as i32).max(1))
+}
+/// The particle depth target's size: the scene's, never above the window's
+/// own size. Its readers above the window's size (soft particles, shields,
+/// haze) sample it by screen position, so a sample a window pixel is all
+/// they read, as with the water's scene copy, whose depth it takes when
+/// the water copies the scene: the copy is then one to one instead of
+/// stretched over a supersampled target. The temporal upscaler's readers,
+/// which fetch it pixel by pixel, run only at or below the window's size,
+/// where it keeps the scene's own.
+fn particle_depth_extent(size: [i32; 2], window: [i32; 2]) -> [i32; 2] {
+    [size[0].min(window[0]).max(1), size[1].min(window[1]).max(1)]
 }
 // The near scene's colour image: half-float when `wide`.
 fn scene_image(size: [i32; 2], wide: bool) -> String {
@@ -2128,9 +2140,17 @@ impl Scene {
         let mut light2_data = None;
         let mut light_regions = Vec::new();
         let mut static_locals = Vec::new();
+        let mut floor_shadow = None;
         if is_swbf2 {
             let shadow_intensity = swbf2_shadow_intensity(content.visual_effects());
             let (l2, regions) = build_light2(&content.map, &content.content.battle.world, shadow_intensity);
+            let sun_dynamic = l2[shader::LIGHT2_TERRAIN_LIGHT] > 0.5;
+            let sun_casts_shadow = l2[shader::LIGHT2_TERRAIN_LIGHT + 1] > 0.5;
+            floor_shadow = Some(crate::floor_shadow::FloorShadow::from_world(
+                &content.world,
+                sun_dynamic,
+                sun_casts_shadow,
+            ));
             if crate::loading_work::checkpoint().await {
                 bridge.r.core.state.reset();
             }
@@ -2351,6 +2371,7 @@ impl Scene {
                 local_slots: None,
                 local_pack_eye: None,
                 active_shadow_region: None,
+                floor_shadow,
                 near_far_plane: camera.far_plane,
                 far_near,
                 far_reach,
@@ -2797,10 +2818,11 @@ impl Scene {
             self.resources.source_desc(frame.source, &scene_image(size, frame.wide))?;
             self.resources.resize_target(frame.target, &frame_target(size, frame.sample, true, frame.samples))?;
         }
+        let depth = particle_depth_extent(size, self.size);
         for (source, format, data_type) in [(self.depth_source, 1027, 1020), (self.depth_color_source, 1028, 1009)] {
-            self.resources.source_desc(source, &serde_json::json!({"width":size[0],"height":size[1],"depth":1,"target":glow::TEXTURE_2D,"format":format,"dataType":data_type,"srgb":false,"renderTarget":true}).to_string())?;
+            self.resources.source_desc(source, &serde_json::json!({"width":depth[0],"height":depth[1],"depth":1,"target":glow::TEXTURE_2D,"format":format,"dataType":data_type,"srgb":false,"renderTarget":true}).to_string())?;
         }
-        self.resources.resize_target(self.depth_target, &serde_json::json!({"width":size[0],"height":size[1],"color":self.depth_color,"depth":self.depth_sample,"depthBuffer":true,"stencil":true,"samples":0,"resolveDepth":false,"resolveStencil":false,"cube":false}).to_string())?;
+        self.resources.resize_target(self.depth_target, &serde_json::json!({"width":depth[0],"height":depth[1],"color":self.depth_color,"depth":self.depth_sample,"depthBuffer":true,"stencil":true,"samples":0,"resolveDepth":false,"resolveStencil":false,"cube":false}).to_string())?;
         self.image_step[bfe_render::post::STEP_WIDTH] = size[0] as f64;
         self.image_step[bfe_render::post::STEP_HEIGHT] = size[1] as f64;
         self.bridge.r.replace_sample_texture(self.depth_texture as usize, self.resources.texture(self.depth_sample)?)?;
@@ -3267,8 +3289,9 @@ impl Scene {
             row.fill(0.);
             row[b::TARGET] = self.depth_target as f64;
             row[b::SAMPLE] = -1.;
-            row[b::WIDTH] = self.render_size[0] as f64;
-            row[b::HEIGHT] = self.render_size[1] as f64;
+            let depth = particle_depth_extent(self.render_size, self.size);
+            row[b::WIDTH] = depth[0] as f64;
+            row[b::HEIGHT] = depth[1] as f64;
             self.bridge.r.frames.meta[r::DEPTH * m::LEN + m::BOUND] = 1.;
             self.bridge.r.frames.plan.facts[f::DEPTH_LATE] = 1.;
         }
@@ -3457,6 +3480,11 @@ impl Scene {
         let lamp_timer = self.bridge.r.core.profile.clock();
         let online=&self.online;
         self.lamps.instances(&mut self.bridge.r.core,records,false,&mut |from,to|online.as_ref().is_none_or(|online|online.lamp_visible(from,to)));
+        if self.shadows_enabled {
+            if let Some(floor) = &self.floor_shadow {
+                floor.apply_instances(&mut self.bridge.r.core, records);
+            }
+        }
         if !self.lamp_worlds.is_empty(){let values=self.lamps.select((1u64<<49,0,0,0),[0.;3],&mut |from,to|online.as_ref().is_none_or(|online|online.lamp_visible(from,to)));for &id in &self.lamp_worlds{self.bridge.world_lamps(id,&values);}}
         self.bridge.r.core.profile.cpu("lamp selection", lamp_timer);
         let motion_timer = self.bridge.r.core.profile.clock();
@@ -4702,10 +4730,13 @@ fn pack_regions(l2: &mut [f64; shader::LIGHT2_FLOATS], metas: &mut [LightRegionM
         l2[shader::LIGHT2_REGION_SPHERE + slot * 4..shader::LIGHT2_REGION_SPHERE + (slot + 1) * 4]
             .copy_from_slice(&[m.centre[0], m.centre[1], m.centre[2], m.bound]);
     }
+    // Which of them each square of the ground can see.
+    shader::pack_light_grids(l2);
 }
 
 // The regions to carry for an eye: the ones it is inside first (by how
-// far in), then the nearest centres, at most the block's slots.
+// far in), then the nearest bounding spheres (so a large adjacent room
+// beats smaller regions farther away), at most the block's slots.
 fn nearest_regions(metas: &[LightRegionMeta], eye: [f64; 3]) -> Vec<usize> {
     if metas.len() <= shader::MAX_LIGHT_REGIONS {
         return (0..metas.len()).collect();
@@ -4717,7 +4748,8 @@ fn nearest_regions(metas: &[LightRegionMeta], eye: [f64; 3]) -> Vec<usize> {
             let d = ((m.centre[0] - eye[0]).powi(2)
                 + (m.centre[1] - eye[1]).powi(2)
                 + (m.centre[2] - eye[2]).powi(2))
-            .sqrt();
+            .sqrt()
+                - m.bound;
             (-m.weight(eye), d, i)
         })
         .collect();
@@ -4751,6 +4783,8 @@ fn pack_locals(l2: &mut [f64; shader::LIGHT2_FLOATS], locals: &[StaticLocal], ch
             }
         }
     }
+    // Which of them each square of the ground can see.
+    shader::pack_light_grids(l2);
 }
 
 // The plain light's one shade region: a sphere over everything, its own ambient colours the
@@ -4998,6 +5032,14 @@ mod camera_tests {
         assert!(resolution_can_help(20.,f64::NAN,1.,floor,b));
     }
     #[test]
+    fn the_particle_depth_target_keeps_the_scene_size_up_to_the_window_and_the_window_size_above(){
+        assert_eq!(particle_depth_extent([3840,2108],[2560,1405]),[2560,1405]);
+        assert_eq!(particle_depth_extent([2560,1405],[2560,1405]),[2560,1405]);
+        // At or below the window's size the temporal upscaler fetches it pixel by pixel.
+        assert_eq!(particle_depth_extent([1280,703],[2560,1405]),[1280,703]);
+        assert_eq!(particle_depth_extent([0,0],[2560,1405]),[1,1]);
+    }
+    #[test]
     fn the_reduced_far_image_is_half_the_scene_and_never_empty(){
         assert_eq!(far_extent([1920,1080],[1920,1080],true),[960,540]);
         assert_eq!(far_extent([3840,2160],[3840,2160],true),[1920,1080]);
@@ -5215,6 +5257,37 @@ mod camera_tests {
         let r = region_bound([3.0, 4.0, 0.0], false, 0.0, 2.0);
         assert!((r - (16.0f64 + 25.0 + 1.0).sqrt()).abs() < 0.02);
         assert!((region_bound([7.0, 0.0, 0.0], true, 7.0, 2.0) - 8.0).abs() < 0.02);
+        // When a map carries more than MAX_LIGHT_REGIONS shade regions, a large
+        // adjacent room whose edge is 4 m from the eye beats smaller boxes
+        // whose centres happen to sit closer than the room's centre.
+        let make_region = |x: f64, radius: f64| {
+            let mut inv = Matrix4::default().elements;
+            inv[12] = -x;
+            LightRegionMeta {
+                slot: usize::MAX,
+                inverse: inv,
+                half: [radius, 0.0, 0.0],
+                is_sphere: true,
+                radius,
+                dir0_scale: 0.5,
+                shadow_dir: None,
+                centre: [x, 0.0, 0.0],
+                bound: radius + 1.25,
+                encoded_half: [radius, -1.0, 0.0, 2.5],
+                amb_top: [0.3, 0.3, 0.3, 0.5],
+                amb_bot: [0.2, 0.2, 0.2, 1.0],
+                region_dir: [0.0, -1.0, 0.0, 0.0],
+                region_dir_col: [0.0, 0.0, 0.0, 1.0],
+            }
+        };
+        let mut regions: Vec<LightRegionMeta> = (0..shader::MAX_LIGHT_REGIONS)
+            .map(|i| make_region(35.0 + i as f64 * 0.1, 2.0))
+            .collect();
+        let hangar = regions.len();
+        regions.push(make_region(56.0, 50.0));
+        let chosen = nearest_regions(&regions, [0.0, 0.0, 0.0]);
+        assert_eq!(chosen.len(), shader::MAX_LIGHT_REGIONS);
+        assert_eq!(chosen[0], hangar);
     }
 
     #[test]

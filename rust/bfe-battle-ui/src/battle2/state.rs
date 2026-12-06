@@ -176,7 +176,12 @@ pub struct Body<'a> {
     pub subject: Subject,
     pub role: Role,
     pub health: Gauge,
+    /// Energy against the class's capacity: below nought after an overdraw.
     pub stamina: Gauge,
+    /// The overdraw latch: no energy is spent until the bar is back to the class's sprint
+    /// threshold.
+    #[serde(default)]
+    pub exhausted: bool,
     pub blocking: bool,
     pub map: Point,
     pub yaw: Sample,
@@ -555,6 +560,16 @@ pub struct BattleView<'a> {
     pub capture: Option<Capture>,
     /// The control hint on the tooltip strip (its slot in [`super::tips::DEFS`]) and its opacity.
     pub tooltip: Option<(usize, f32)>,
+    /// The jetpack of the player's class, on foot.
+    pub jet: Option<JetFuel>,
+}
+
+/// A jetpack as the HUD shows it: the fuel left (0 to 1) and the least fuel its class needs to
+/// start (`JetFuelMinBorder`, 0 to 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JetFuel {
+    pub fuel: f32,
+    pub threshold: f32,
 }
 
 /// The game's capture icon for the command post the player stands in on foot while his team does not

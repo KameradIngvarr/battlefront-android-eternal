@@ -40,6 +40,8 @@ mod instance;
 mod content_manage;
 mod first_run;
 pub(crate) mod gamepad;
+#[cfg(target_os = "android")]
+pub use gamepad::android::AndroidPad;
 pub mod games;
 mod pace;
 pub(crate) mod instant;

@@ -134,6 +134,12 @@ git merge upstream/main
 
 Run the simulation regression test and check the Android ARM64 build after resolving any conflicts. When `tools/content-version.json` changes, check existing packs against the new build and regenerate content with the matching packer where required.
 
+## Android controllers
+
+Connect an Android-compatible gamepad over Bluetooth or USB. In the menus, use the d-pad or left stick to navigate, the bottom face button to confirm, and the right face button to go back. In Instant Action, up and down select the map, left cycles the mode, right cycles the era, the left face button adds the map to the playlist, and the bottom face button launches it. On the deployment screen, use the bumpers to select a command post and the bottom face button to spawn.
+
+Battles use the original controller layouts for infantry, vehicles and starfighters. Start opens the pause menu. Controller Options has stick settings and per-seat button layouts. Android hides the on-screen battle controls while it recognizes a connected controller and restores them on disconnect. Menus remain touch-enabled. Android controller vibration is currently unavailable.
+
 ## Upstream Docs & Multiplayer
 
 Most gameplay behavior, dedicated server setup, and modding support match upstream Battlefront Eternal:

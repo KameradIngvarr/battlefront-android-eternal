@@ -3141,7 +3141,7 @@ impl BattleController {
         self.bug_sheet_up = up;
     }
 
-    pub(super) fn controller_context(&self) -> ControlContext {
+    pub fn controller_context(&self) -> ControlContext {
         let receiver = self.authority.receiver();
         if self.authority.family() == GameFamily::Swbf1 {
             if receiver.in_aircraft() { return ControlContext::Starfighter; }

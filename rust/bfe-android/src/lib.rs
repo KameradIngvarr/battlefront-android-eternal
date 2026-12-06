@@ -14,10 +14,10 @@ use bfe_client::{
         settings::AppSettingsStore,
         shell::{ShellHost, ShellTransition},
         slint_ui::SlintHost,
-        sync_battle_options, BattleLoadTarget,
+        sync_battle_options, AndroidPad, BattleLoadTarget,
     },
     audio::SharedAudioRouter,
-    input::InputTrigger,
+    input::{controller::PadKey, InputTrigger},
     platform_keys::{KeyCode, MouseButton},
     resources::Ranges,
 };
@@ -74,6 +74,7 @@ const ACTION_HERO_DECLINE: i32 = 15;
 const UI_REQ_NONE: u8 = 0;
 const UI_REQ_IMPORT_PACK: u8 = 1;
 const UI_REQ_QUIT: u8 = 2;
+const UI_REQ_TOUCH_LAYOUT: u8 = 3;
 
 #[derive(Clone, Copy)]
 struct SendWindow(*mut ndk_sys::ANativeWindow);
@@ -83,6 +84,10 @@ struct SendWindow(*mut ndk_sys::ANativeWindow);
 unsafe impl Send for SendWindow {}
 
 enum RenderCommand {
+    ControllerAttached { name: String, vendor: Option<u16> },
+    ControllerDetached,
+    ControllerAxes([f32; 4]),
+    ControllerButton(PadKey, bool),
     SurfaceCreated {
         window: SendWindow,
         width: i32,
@@ -116,6 +121,8 @@ struct SharedTouchInput {
     look_dy: f32,
     move_x: f32,
     move_y: f32,
+    stick_held: bool,
+    stick_outside: bool,
 }
 
 #[derive(Default)]
@@ -150,7 +157,8 @@ static HOST: OnceLock<Mutex<HostState>> = OnceLock::new();
 static TELEMETRY: OnceLock<Mutex<Telemetry>> = OnceLock::new();
 static TOUCH_INPUT: OnceLock<Mutex<SharedTouchInput>> = OnceLock::new();
 static IN_GAMEPLAY: AtomicBool = AtomicBool::new(false);
-static IN_JEDI: AtomicBool = AtomicBool::new(false);
+static TOUCH_CONTEXT: AtomicU8 = AtomicU8::new(0);
+static TOUCH_SPRINT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HERO_OFFER: Mutex<String> = Mutex::new(String::new());
 static CONTENT_READY: AtomicBool = AtomicBool::new(false);
 static PAUSED_FLAG: AtomicBool = AtomicBool::new(false);
@@ -439,10 +447,11 @@ struct RenderRuntime {
     fps_frames: u32,
     loading_drawn: f64,
     stick_held: [bool; 4],
-    sprint_held: bool,
     fire_primary_held: bool,
+    fire_secondary_held: bool,
     last_fire_pulse: Instant,
     queued_actions: VecDeque<(i32, bool)>,
+    controller: AndroidPad,
 }
 
 impl RenderRuntime {
@@ -492,10 +501,11 @@ impl RenderRuntime {
             fps_frames: 0,
             loading_drawn: 0.0,
             stick_held: [false; 4],
-            sprint_held: false,
             fire_primary_held: false,
+            fire_secondary_held: false,
             last_fire_pulse: now,
             queued_actions: VecDeque::new(),
+            controller: AndroidPad::default(),
         }
     }
 
@@ -895,11 +905,12 @@ impl RenderRuntime {
             .unwrap_or_else(|| self.settings.paths.content_root.clone());
 
         self.stick_held = [false; 4];
-        self.sprint_held = false;
+        TOUCH_SPRINT_ACTIVE.store(false, Ordering::Release);
         self.fire_primary_held = false;
+        self.fire_secondary_held = false;
         self.queued_actions.clear();
         IN_GAMEPLAY.store(false, Ordering::Release);
-        IN_JEDI.store(false, Ordering::Release);
+        TOUCH_CONTEXT.store(0, Ordering::Release);
         if let Ok(mut offer) = HERO_OFFER.lock() {
             offer.clear();
         }
@@ -987,6 +998,11 @@ impl RenderRuntime {
     }
 
     fn handle_touch_ui(&mut self, action: i32, x_px: f32, y_px: f32) {
+        if action == 0 {
+            if let Some(ui) = &mut self.ui {
+                ui.set_keyboard_nav(false);
+            }
+        }
         let consumed = self
             .ui
             .as_mut()
@@ -1098,11 +1114,62 @@ impl RenderRuntime {
         }
     }
 
+    fn pad_gameplay(&self) -> bool {
+        matches!(&self.state, EngineState::Battle(battle)
+            if !battle.is_overlay_open() && !battle.options_open)
+            && !self.ui.as_ref().is_some_and(SlintHost::battle_overlay_visible)
+    }
+
+    fn detach_controller(&mut self) {
+        let battle = match &mut self.state {
+            EngineState::Battle(battle) => Some(battle.as_mut()),
+            _ => None,
+        };
+        self.controller.detach(battle, &mut self.settings);
+    }
+
+    fn controller_button(&mut self, key: PadKey, down: bool) {
+        if self.paused {
+            return;
+        }
+        self.controller.sync_options(&self.settings, self.shell.as_deref_mut());
+        let gameplay = self.pad_gameplay();
+        if !gameplay {
+            AndroidPad::keyboard_navigation(self.ui.as_mut(), down);
+        }
+        match &mut self.state {
+            EngineState::Shell => {
+                let transition = self.shell.as_mut().and_then(|shell| {
+                    self.controller.shell_button(key, down, shell, self.ui.as_mut(), &mut self.settings, &self.audio_router)
+                });
+                self.apply_shell_transition(transition);
+            }
+            EngineState::Battle(battle) => {
+                self.controller.battle_button(key, down, battle, gameplay, self.shell.as_deref_mut(), &mut self.settings);
+                sync_battle_options(battle, &mut self.shell, &mut self.ui, &self.settings);
+            }
+            _ => {}
+        }
+    }
+
+    fn controller_frame(&mut self, now: Instant) {
+        self.controller.sync_options(&self.settings, self.shell.as_deref_mut());
+        let gameplay = self.pad_gameplay();
+        if let EngineState::Battle(battle) = &mut self.state {
+            self.controller.battle_frame(battle, gameplay, &mut self.settings);
+        }
+        if let Some(key) = self.controller.navigation(now, gameplay) {
+            self.controller_button(key, true);
+            self.controller_button(key, false);
+        }
+    }
+
     fn flush_gameplay_touch(&mut self) {
         let EngineState::Battle(battle) = &mut self.state else {
             self.stick_held = [false; 4];
-            self.sprint_held = false;
+            TOUCH_SPRINT_ACTIVE.store(false, Ordering::Release);
             self.fire_primary_held = false;
+            self.fire_secondary_held = false;
             self.queued_actions.clear();
             return;
         };
@@ -1118,11 +1185,10 @@ impl RenderRuntime {
             if self.stick_held.iter().any(|&v| v) {
                 self.stick_held = [false; 4];
             }
-            if self.sprint_held {
-                trigger_input(&mut battle.input, Some(InputTrigger::Key(KeyCode::ShiftLeft)), false);
-                self.sprint_held = false;
-            }
+            battle.input.set_touch_sprint(None);
+            TOUCH_SPRINT_ACTIVE.store(false, Ordering::Release);
             self.fire_primary_held = false;
+            self.fire_secondary_held = false;
             // Still process Pause or Scoreboard toggle actions safely when overlays are open.
             while let Some((code, down)) = self.queued_actions.pop_front() {
                 match code {
@@ -1155,17 +1221,18 @@ impl RenderRuntime {
             return;
         }
 
-        let (look_dx, look_dy, move_x, move_y) = if let Ok(mut t) = touch_input().lock() {
-            let res = (t.look_dx, t.look_dy, t.move_x, t.move_y);
+        let (look_dx, look_dy, move_x, move_y, stick_held, stick_outside) = if let Ok(mut t) = touch_input().lock() {
+            let res = (t.look_dx, t.look_dy, t.move_x, t.move_y, t.stick_held, t.stick_outside);
             t.look_dx = 0.0;
             t.look_dy = 0.0;
             res
         } else {
-            (0.0, 0.0, 0.0, 0.0)
+            (0.0, 0.0, 0.0, 0.0, false, false)
         };
 
         let flight_mode = battle.input.device.flight_mode;
-        let swbf2 = battle.input.context().is_some();
+        let context = battle.input.context();
+        let swbf2 = context.is_some();
         let in_vehicle = flight_mode
             || matches!(
                 battle.input.context(),
@@ -1185,7 +1252,6 @@ impl RenderRuntime {
                 .motion((look_dx * look_mult) as f64, (look_dy * look_mult) as f64);
         }
 
-        let stick_mag = move_x.hypot(move_y);
         let desired = map_touch_stick(move_x, move_y, in_vehicle && !flight_mode);
 
         if desired != self.stick_held {
@@ -1212,11 +1278,23 @@ impl RenderRuntime {
             }
         }
 
-        let sprint_threshold = if self.sprint_held { 0.82 } else { 0.92 };
-        let want_sprint = swbf2 && !flight_mode && !in_vehicle && desired[0] && stick_mag >= sprint_threshold;
-        if want_sprint != self.sprint_held {
-            trigger_input(&mut battle.input, Some(InputTrigger::Key(KeyCode::ShiftLeft)), want_sprint);
-            self.sprint_held = want_sprint;
+        // A press and release can both arrive between two frames. Keep sprint off for that shot.
+        let infantry_firing = context == Some(ControlContext::Infantry) && (
+            self.fire_primary_held || self.fire_secondary_held ||
+            self.queued_actions.iter().any(|&(code, down)|
+                down && matches!(code, ACTION_FIRE_PRIMARY | ACTION_FIRE_SECONDARY))
+        );
+        let forward_ok = match context {
+            Some(ControlContext::Infantry | ControlContext::Jedi | ControlContext::Vehicle) =>
+                desired[0] && !desired[1],
+            Some(ControlContext::Starfighter) => !desired[1],
+            None if flight_mode => desired[0],
+            _ => false,
+        };
+        let want_sprint = stick_held && stick_outside && forward_ok && !infantry_firing;
+        battle.input.set_touch_sprint((stick_held || infantry_firing).then_some(want_sprint));
+        if TOUCH_SPRINT_ACTIVE.swap(want_sprint, Ordering::AcqRel) != want_sprint {
+            log::debug!("Touch sprint/boost: {want_sprint}");
         }
 
         let mut primary_fired_this_frame = false;
@@ -1236,6 +1314,7 @@ impl RenderRuntime {
                     trigger_input(&mut battle.input, trig, down);
                 }
                 ACTION_FIRE_SECONDARY => {
+                    self.fire_secondary_held = down;
                     let trig = if flight_mode {
                         first_or(&battle.input.device.flight.fire_secondary, InputTrigger::Mouse(2))
                     } else {
@@ -1382,6 +1461,12 @@ impl RenderRuntime {
         };
 
         self.flush_gameplay_touch();
+        self.controller_frame(now);
+        if self.shell.as_mut().is_some_and(|shell|
+            std::mem::take(&mut shell.options_ctrl.touch_layout_requested)
+        ) {
+            PENDING_UI_REQUEST.store(UI_REQ_TOUCH_LAYOUT, Ordering::Release);
+        }
 
         let Some(egl) = &self.egl else { return };
 
@@ -1557,11 +1642,16 @@ impl RenderRuntime {
                                 .ui
                                 .as_ref()
                                 .is_some_and(|u| u.battle_overlay_visible());
+                        let context = battle.input.context().unwrap_or_else(|| battle.controller_context());
+                        // These IDs follow TouchSeat in the Android host.
+                        let touch_context = match context {
+                            ControlContext::Infantry => 0,
+                            ControlContext::Jedi => 1,
+                            ControlContext::Vehicle | ControlContext::Turret => 2,
+                            ControlContext::Starfighter => 3,
+                        };
+                        TOUCH_CONTEXT.store(touch_context, Ordering::Release);
                         IN_GAMEPLAY.store(in_gameplay, Ordering::Release);
-                        IN_JEDI.store(
-                            matches!(battle.input.context(), Some(ControlContext::Jedi)),
-                            Ordering::Release,
-                        );
                         if let Ok(mut offer) = HERO_OFFER.lock() {
                             *offer = if in_gameplay {
                                 battle
@@ -1741,6 +1831,8 @@ fn ensure_render_thread(files_dir: PathBuf) -> Sender<RenderCommand> {
     let (tx, rx) = mpsc::channel::<RenderCommand>();
     let handle = thread::Builder::new()
         .name("bfe-render".into())
+        // Battle initialization can exceed the default stack in less optimized builds.
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || render_thread_main(files_dir, rx))
         .expect("spawn bfe-render thread");
     host.render_tx = Some(tx.clone());
@@ -1824,6 +1916,7 @@ fn handle_command(runtime: &mut RenderRuntime, cmd: RenderCommand) {
             }
         }
         RenderCommand::SurfaceDestroyed(ack) => {
+            runtime.detach_controller();
             if let Some(egl) = &mut runtime.egl {
                 unsafe {
                     egl.destroy_surface();
@@ -1832,6 +1925,7 @@ fn handle_command(runtime: &mut RenderRuntime, cmd: RenderCommand) {
             let _ = ack.send(());
         }
         RenderCommand::Pause => {
+            runtime.detach_controller();
             runtime.paused = true;
             PAUSED_FLAG.store(true, Ordering::Release);
             IN_GAMEPLAY.store(false, Ordering::Release);
@@ -1839,8 +1933,13 @@ fn handle_command(runtime: &mut RenderRuntime, cmd: RenderCommand) {
                 offer.clear();
             }
             runtime.stick_held = [false; 4];
-            runtime.sprint_held = false;
+            TOUCH_SPRINT_ACTIVE.store(false, Ordering::Release);
             runtime.fire_primary_held = false;
+            runtime.fire_secondary_held = false;
+            runtime.queued_actions.clear();
+            if let Ok(mut touch) = touch_input().lock() {
+                *touch = SharedTouchInput::default();
+            }
             if let EngineState::Battle(battle) = &mut runtime.state {
                 battle.input.clear();
                 if !battle.is_overlay_open() {
@@ -1862,6 +1961,14 @@ fn handle_command(runtime: &mut RenderRuntime, cmd: RenderCommand) {
             }
             log::info!("Engine resumed");
         }
+        RenderCommand::ControllerAttached { name, vendor } => {
+            runtime.detach_controller();
+            log::info!("Android controller input: {name}");
+            runtime.controller.attach(vendor, name);
+        }
+        RenderCommand::ControllerDetached => runtime.detach_controller(),
+        RenderCommand::ControllerAxes(axes) => runtime.controller.axes(axes),
+        RenderCommand::ControllerButton(key, down) => runtime.controller_button(key, down),
         RenderCommand::TouchUi { action, x_px, y_px } => {
             runtime.handle_touch_ui(action, x_px, y_px);
         }
@@ -1898,7 +2005,7 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeInit(
     PENDING_UI_REQUEST.store(UI_REQ_NONE, Ordering::Release);
     PAUSED_FLAG.store(false, Ordering::Release);
     IN_GAMEPLAY.store(false, Ordering::Release);
-    IN_JEDI.store(false, Ordering::Release);
+    TOUCH_CONTEXT.store(0, Ordering::Release);
     if let Ok(mut offer) = HERO_OFFER.lock() {
         offer.clear();
     }
@@ -2166,6 +2273,53 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeOnResum
     }
 }
 
+fn post_controller(command: RenderCommand) {
+    if let Some(tx) = host_state().lock().ok().and_then(|host| host.render_tx.clone()) {
+        let _ = tx.send(command);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeControllerAttached(
+    mut env: JNIEnv, _class: JClass, name: JString, vendor: jint,
+) {
+    if let Some(name) = jstring_to_string(&mut env, &name) {
+        let vendor = u16::try_from(vendor).ok().filter(|&id| id != 0);
+        post_controller(RenderCommand::ControllerAttached { name, vendor });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeControllerDetached(
+    _env: JNIEnv, _class: JClass,
+) {
+    post_controller(RenderCommand::ControllerDetached);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeControllerAxes(
+    _env: JNIEnv, _class: JClass, lx: jfloat, ly: jfloat, rx: jfloat, ry: jfloat,
+) {
+    post_controller(RenderCommand::ControllerAxes([lx, ly, rx, ry]));
+}
+
+// These are the normalized button IDs sent by ControllerInput.kt.
+const CONTROLLER_KEYS: [PadKey; 16] = [
+    PadKey::South, PadKey::East, PadKey::West, PadKey::North,
+    PadKey::Back, PadKey::Start, PadKey::Lb, PadKey::Rb,
+    PadKey::Lt, PadKey::Rt, PadKey::Ls, PadKey::Rs,
+    PadKey::Up, PadKey::Down, PadKey::Left, PadKey::Right,
+];
+
+#[no_mangle]
+pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeControllerButton(
+    _env: JNIEnv, _class: JClass, button: jint, down: jboolean,
+) {
+    if let Some(&key) = CONTROLLER_KEYS.get(button as usize) {
+        post_controller(RenderCommand::ControllerButton(key, down != JNI_FALSE));
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeTouchUi(
     _env: JNIEnv,
@@ -2211,11 +2365,23 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeGamepla
     _class: JClass,
     move_x: jfloat,
     move_y: jfloat,
+    stick_held: jboolean,
+    stick_outside: jboolean,
 ) {
     if let Ok(mut t) = touch_input().lock() {
         t.move_x = move_x.clamp(-1.0, 1.0);
         t.move_y = move_y.clamp(-1.0, 1.0);
+        t.stick_held = stick_held != JNI_FALSE;
+        t.stick_outside = stick_outside != JNI_FALSE;
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeIsTouchSprinting(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    if TOUCH_SPRINT_ACTIVE.load(Ordering::Acquire) { JNI_TRUE } else { JNI_FALSE }
 }
 
 #[no_mangle]
@@ -2259,11 +2425,11 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeIsInGam
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeIsJedi(
+pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeTouchContext(
     _env: JNIEnv,
     _class: JClass,
-) -> jboolean {
-    if IN_JEDI.load(Ordering::Acquire) { JNI_TRUE } else { JNI_FALSE }
+) -> jint {
+    jint::from(TOUCH_CONTEXT.load(Ordering::Acquire))
 }
 
 #[no_mangle]

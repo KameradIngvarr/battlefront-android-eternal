@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -14,6 +15,8 @@ import android.provider.OpenableColumns
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -36,6 +39,10 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var touchOverlay: TouchOverlayView
+    private lateinit var root: FrameLayout
+    private val touchLayouts by lazy { TouchLayouts(this) }
+    private var savedTouchLayouts: Map<TouchSeat, Map<String, TouchPlacement>> = emptyMap()
+    private var touchEditor: TouchLayoutEditor? = null
     private lateinit var statusView: TextView
     private lateinit var importButton: Button
     private lateinit var importLogButton: Button
@@ -98,7 +105,8 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
             importLogFile.useLines { it.lastOrNull()?.endsWith(" Import finished") != true }
         }.getOrDefault(false)
 
-        val root = FrameLayout(this)
+        root = FrameLayout(this)
+        reloadTouchLayouts()
 
         surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
@@ -275,6 +283,10 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (touchEditor != null) {
+                        closeTouchEditor(saved = false)
+                        return
+                    }
                     if (!BfeNative.nativeBackPressed()) {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -287,14 +299,61 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         updateHudAndPoll()
     }
 
+    private fun reloadTouchLayouts() {
+        savedTouchLayouts = TouchSeat.entries.associateWith(touchLayouts::load)
+    }
+
+    private fun showTouchEditor(seat: TouchSeat) {
+        if (touchEditor != null || touchOverlay.width <= 0 || touchOverlay.height <= 0) return
+        controllerInput.reset()
+        val editor = TouchLayoutEditor(
+            this, touchLayouts, seat, touchOverlay.width, touchOverlay.height, ::closeTouchEditor,
+        )
+        touchEditor = editor
+        root.addView(editor, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+    }
+
+    private fun closeTouchEditor(saved: Boolean) {
+        touchEditor?.let(root::removeView)
+        touchEditor = null
+        if (saved) reloadTouchLayouts()
+        immersive()
+    }
+
+    private fun positionHeroCard() {
+        val placement = touchOverlay.heroPlacement()
+        if (placement == null) {
+            heroCard.scaleX = 1f
+            heroCard.scaleY = 1f
+            heroCard.translationX = 0f
+            heroCard.translationY = 0f
+            return
+        }
+        if (heroCard.width <= 0 || heroCard.height <= 0 || root.width <= 0 || root.height <= 0) return
+        val bounds = TouchOverlayView.placedBounds(
+            placement, heroCard.width / 2f, heroCard.height / 2f, root.width.toFloat(), root.height.toFloat(),
+        )
+        val scale = minOf(bounds.width() / heroCard.width, bounds.height() / heroCard.height)
+        heroCard.scaleX = scale
+        heroCard.scaleY = scale
+        heroCard.translationX = bounds.centerX() - (heroCard.left + heroCard.width / 2f)
+        heroCard.translationY = bounds.centerY() - (heroCard.top + heroCard.height / 2f)
+    }
+
     private fun updateHudAndPoll() {
         val inGameplay = BfeNative.nativeIsInGameplay()
+        val seat = TouchSeat.entries.getOrElse(BfeNative.nativeTouchContext()) { TouchSeat.INFANTRY }
         val contentReady = BfeNative.nativeIsContentReady()
+        val controllerConnected = controllerInput.isConnected()
+        touchOverlay.setControllerConnected(controllerConnected)
         touchOverlay.refreshGameplayState(inGameplay)
-        touchOverlay.setJediMode(inGameplay && BfeNative.nativeIsJedi())
+        touchOverlay.applyLayout(seat, savedTouchLayouts.getValue(seat))
+        touchOverlay.setSprintActive(inGameplay && BfeNative.nativeIsTouchSprinting())
         val rawOffer = if (inGameplay) BfeNative.nativeGetHeroOffer() else ""
         val nowMs = SystemClock.uptimeMillis()
-        if (rawOffer.isEmpty() || nowMs < heroDismissedUntilMs) {
+        if (controllerConnected || rawOffer.isEmpty() || nowMs < heroDismissedUntilMs) {
             heroCard.visibility = View.GONE
         } else {
             val sep = rawOffer.lastIndexOf('|')
@@ -306,6 +365,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
                 heroTimerView.text = "${secs}s"
             }
             heroCard.visibility = View.VISIBLE
+            positionHeroCard()
         }
 
         // Hide the landing .bfepack prompt once prepared content is loaded into ShellHost.
@@ -329,6 +389,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }
             }
             BfeNative.UI_REQ_QUIT -> finish()
+            BfeNative.UI_REQ_TOUCH_LAYOUT -> showTouchEditor(seat)
         }
     }
 
@@ -426,20 +487,35 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         if (activeHolder === holder) {
             activeHolder = null
+            controllerInput.reset()
             BfeNative.nativeSurfaceDestroyed()
         }
     }
+
+    private val controllerInput by lazy {
+        ControllerInput(requireNotNull(getSystemService(InputManager::class.java)), uiHandler)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        (touchEditor == null && hasWindowFocus() && BfeNative.nativeIsContentReady() && controllerInput.key(event)) ||
+            super.dispatchKeyEvent(event)
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+        (touchEditor == null && hasWindowFocus() && BfeNative.nativeIsContentReady() && controllerInput.motion(event)) ||
+            super.dispatchGenericMotionEvent(event)
 
     override fun onResume() {
         super.onResume()
         immersive()
         BfeNative.nativeOnResume()
+        controllerInput.resume()
         tickerRunning = true
         uiHandler.removeCallbacks(uiTicker)
         uiHandler.post(uiTicker)
     }
 
     override fun onPause() {
+        controllerInput.pause()
         tickerRunning = false
         uiHandler.removeCallbacks(uiTicker)
         BfeNative.nativeOnPause()
@@ -464,7 +540,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) immersive()
+        if (hasFocus) immersive() else controllerInput.reset()
     }
 
     @Suppress("DEPRECATION")

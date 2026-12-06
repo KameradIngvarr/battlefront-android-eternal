@@ -13,7 +13,11 @@ import kotlin.math.hypot
  * Multi-touch gameplay HUD overlay modeled after the JS Android touch interface (`touch.css`/`touch.js`),
  * and transparent UI pointer forwarder (`BfeNative.nativeTouchUi`) in menus and battle overlays.
  */
-class TouchOverlayView(context: Context) : View(context) {
+internal class TouchOverlayView(
+    context: Context,
+    private val editing: Boolean = false,
+    private val referenceWidth: Int = 0,
+) : View(context) {
 
     private enum class Shape { ROUND_RECT, CIRCLE }
 
@@ -32,6 +36,9 @@ class TouchOverlayView(context: Context) : View(context) {
         var cornerR: Float = 0f,
         var activePointerId: Int = -1
     ) {
+        val id = if (isFloatingAimFire) "aim-fire" else "action-$actionCode"
+        var scale = 1f
+
         fun hitTest(x: Float, y: Float, slop: Float): Boolean = when (shape) {
             Shape.CIRCLE -> hypot((x - anchorCx).toDouble(), (y - anchorCy).toDouble()) <= halfW * 1.2 + slop
             Shape.ROUND_RECT ->
@@ -52,6 +59,9 @@ class TouchOverlayView(context: Context) : View(context) {
     private var stickKnobX = 0f
     private var stickKnobY = 0f
     private var stickPointerId = -1
+    private var stickHasBeenInside = false
+    private var stickOutside = false
+    private var sprintActive = false
 
     // Right look surface & floating drag-to-aim fire
     private var lookPointerId = -1
@@ -59,6 +69,17 @@ class TouchOverlayView(context: Context) : View(context) {
     private var lastLookY = 0f
     private var lookMinX = 0f
     private var lookMinY = 0f
+    private val lookBounds = RectF()
+    private val heroPreviewBounds = RectF()
+    private var layout: Map<String, TouchPlacement> = emptyMap()
+    private var activeSeat = TouchSeat.INFANTRY
+    private var selected: String? = null
+    private var selectedFromList = false
+    private var dragOffsetX = 0f
+    private var dragOffsetY = 0f
+    private var editorPointer = -1
+    var onSelection: (String, Float) -> Unit = { _, _ -> }
+    var onPlacement: (String, TouchPlacement) -> Unit = { _, _ -> }
 
     private var fireAimStartX = 0f
     private var fireAimStartY = 0f
@@ -117,6 +138,14 @@ class TouchOverlayView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         strokeWidth = 1.5f * density
     }
+    private val sprintRingFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(0xc0, 0x16, 0x66, 0x5d)
+    }
+    private val sprintRingStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0x80, 0xff, 0xd4)
+        style = Paint.Style.STROKE
+        strokeWidth = 3f * density
+    }
     private val btnFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(0xa8, 0x15, 0x1b, 0x24)
         style = Paint.Style.FILL
@@ -150,7 +179,7 @@ class TouchOverlayView(context: Context) : View(context) {
     private var inJedi = false
 
     /** A lightsaber hero has no scope: its ZOOM slot becomes the BLOCK hold. */
-    fun setJediMode(jedi: Boolean) {
+    private fun setJediMode(jedi: Boolean) {
         if (jedi == inJedi) return
         val b = zoomButton
         if (b.activePointerId != -1) {
@@ -160,6 +189,74 @@ class TouchOverlayView(context: Context) : View(context) {
         inJedi = jedi
         b.actionCode = if (jedi) BfeNative.ACTION_BLOCK else BfeNative.ACTION_ZOOM
         b.label = if (jedi) "BLOCK" else "ZOOM"
+        invalidate()
+    }
+
+    fun applyLayout(seat: TouchSeat, placements: Map<String, TouchPlacement>) {
+        if (layout != placements || activeSeat != seat) {
+            if (!editing) resetGameplayControls()
+            activeSeat = seat
+            layout = placements.toMap()
+            setJediMode(seat == TouchSeat.JEDI)
+            layoutControls(width, height)
+            invalidate()
+        }
+    }
+
+    fun clearSelection() {
+        selected = null
+        selectedFromList = false
+        editorPointer = -1
+        invalidate()
+    }
+
+    fun scaleSelection(scale: Float) {
+        val id = selected ?: return
+        val bounds = elementBounds(id)
+        placeSelection(id, bounds.centerX(), bounds.centerY(), scale)
+    }
+
+    fun heroPlacement(): TouchPlacement? = layout[HERO_CARD]
+
+    fun editorElements(): List<Pair<String, String>> =
+        (listOf(MOVE, LOOK, HERO_CARD) + buttons.map { it.id }).map { it to elementLabel(it) }
+
+    fun selectElement(id: String) {
+        selectedFromList = true
+        updateSelection(id)
+    }
+
+    private fun elementLabel(id: String): String = when (id) {
+        MOVE -> "Move stick"
+        LOOK -> "Look area"
+        HERO_CARD -> "Hero offer"
+        else -> buttons.first { it.id == id }.let {
+            when {
+                it.isFloatingAimFire -> "Aim and fire"
+                it.actionCode == BfeNative.ACTION_PAUSE -> "Pause"
+                else -> it.label
+            }
+        }
+    }
+
+    private fun updateSelection(id: String) {
+        selected = id
+        onSelection(elementLabel(id), layout[id]?.scale ?: 1f)
+        invalidate()
+    }
+
+    private var controllerConnected = false
+
+    fun setControllerConnected(connected: Boolean) {
+        if (controllerConnected == connected) return
+        controllerConnected = connected
+        if (connected) resetGameplayControls()
+        invalidate()
+    }
+
+    fun setSprintActive(active: Boolean) {
+        if (sprintActive == active) return
+        sprintActive = active
         invalidate()
     }
 
@@ -177,11 +274,16 @@ class TouchOverlayView(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        if (!editing) resetGameplayControls()
+        layoutControls(w, h)
+    }
+
+    private fun layoutControls(w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
 
         val fw = w.toFloat()
         val fh = h.toFloat()
-        val dp = density
+        val dp = if (editing && referenceWidth > 0) density * fw / referenceWidth else density
 
         val leftMargin = (8f * dp).coerceAtLeast(fw * 0.015f)
         val rightMargin = (20f * dp).coerceAtLeast(fw * 0.025f)
@@ -285,21 +387,65 @@ class TouchOverlayView(context: Context) : View(context) {
         // Top Pause button `II` at `(72%, 8dp)`
         val pauseR = 22f * dp
         placeGridBtn("II", fw * 0.72f, 8f * dp + pauseR, pauseR, pauseR, pauseR)
+
+        layout[MOVE]?.let { placement ->
+            val bounds = placedBounds(placement, stickRadius, stickRadius, fw, fh)
+            stickRadius = bounds.width() / 2f
+            stickCenterX = bounds.centerX()
+            stickCenterY = bounds.centerY()
+        }
+        stickKnobX = stickCenterX
+        stickKnobY = stickCenterY
+        lookBounds.set(lookMinX, lookMinY, fw, fh)
+        layout[LOOK]?.let {
+            lookBounds.set(placedBounds(it, lookBounds.width() / 2f, lookBounds.height() / 2f, fw, fh))
+        }
+        val heroHalfW = 140f * dp
+        val heroHalfH = 20f * dp
+        heroPreviewBounds.set(placedBounds(
+            layout[HERO_CARD] ?: TouchPlacement(0.5f, (8f * dp + heroHalfH) / fh, 1f),
+            heroHalfW, heroHalfH, fw, fh,
+        ))
+        for (button in buttons) {
+            val placement = layout[button.id]
+            button.scale = placement?.scale ?: 1f
+            if (placement == null) continue
+            val bounds = placedBounds(placement, button.halfW, button.halfH, fw, fh)
+            button.halfW = bounds.width() / 2f
+            button.halfH = bounds.height() / 2f
+            button.cornerR *= placement.scale
+            button.anchorCx = bounds.centerX()
+            button.anchorCy = bounds.centerY()
+            button.drawCx = button.anchorCx
+            button.drawCy = button.anchorCy
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (!inGameplay || width <= 0 || height <= 0) return
+        if (width <= 0 || height <= 0 || (!editing && (!inGameplay || controllerConnected))) return
+        val textSize = if (editing && referenceWidth > 0) 11f * density * width / referenceWidth else 11f * density
+        if (editing) {
+            labelPaint.textSize = textSize
+            canvas.drawRect(lookBounds, moveRingFillPaint)
+            canvas.drawRect(lookBounds, moveRingStrokePaint)
+            canvas.drawText("LOOK AREA", lookBounds.centerX(), lookBounds.centerY(), labelPaint)
+            canvas.drawRoundRect(heroPreviewBounds, 8f, 8f, btnFillPaint)
+            canvas.drawRoundRect(heroPreviewBounds, 8f, 8f, btnStrokePaint)
+            canvas.drawText("HERO OFFER", heroPreviewBounds.centerX(), heroPreviewBounds.centerY() - labelPaint.ascent() / 3, labelPaint)
+        }
 
         // Virtual MOVE stick
-        canvas.drawCircle(stickCenterX, stickCenterY, stickRadius, moveRingFillPaint)
-        canvas.drawCircle(stickCenterX, stickCenterY, stickRadius, moveRingStrokePaint)
+        val sprintHighlight = sprintActive && stickOutside &&
+            (activeSeat != TouchSeat.INFANTRY || !anyWeaponHeld())
+        canvas.drawCircle(stickCenterX, stickCenterY, stickRadius, if (sprintHighlight) sprintRingFillPaint else moveRingFillPaint)
+        canvas.drawCircle(stickCenterX, stickCenterY, stickRadius, if (sprintHighlight) sprintRingStrokePaint else moveRingStrokePaint)
         val knobR = stickRadius * 0.36f
         canvas.drawCircle(stickKnobX, stickKnobY, knobR, moveKnobFillPaint)
         canvas.drawCircle(stickKnobX, stickKnobY, knobR, moveKnobStrokePaint)
 
-        labelPaint.textSize = (11f * density).coerceAtLeast(11f)
-        val textOffset = (labelPaint.descent() + labelPaint.ascent()) * 0.5f
         for (btn in buttons) {
+            labelPaint.textSize = textSize * btn.scale
+            val textOffset = (labelPaint.descent() + labelPaint.ascent()) * 0.5f
             val active = btn.activePointerId != -1
             val fill = when {
                 active -> activeFillPaint
@@ -325,9 +471,14 @@ class TouchOverlayView(context: Context) : View(context) {
             }
             canvas.drawText(btn.label, btn.drawCx, btn.drawCy - textOffset, labelPaint)
         }
+        if (editing) selected?.let { canvas.drawRect(elementBounds(it), selectionPaint) }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (editing) {
+            handleEditorTouch(event)
+            return true
+        }
         val gameplayNow = BfeNative.nativeIsInGameplay()
         if (gameplayNow != inGameplay) {
             refreshGameplayState(gameplayNow)
@@ -338,7 +489,7 @@ class TouchOverlayView(context: Context) : View(context) {
             return true
         }
 
-        handleGameplayTouch(event)
+        if (!controllerConnected) handleGameplayTouch(event)
         return true
     }
 
@@ -377,6 +528,11 @@ class TouchOverlayView(context: Context) : View(context) {
 
     private fun anyFireHeld(): Boolean =
         buttons.any { it.actionCode == BfeNative.ACTION_FIRE_PRIMARY && it.activePointerId != -1 }
+
+    private fun anyWeaponHeld(): Boolean = buttons.any {
+        it.activePointerId != -1 &&
+            (it.actionCode == BfeNative.ACTION_FIRE_PRIMARY || it.actionCode == BfeNative.ACTION_FIRE_SECONDARY)
+    }
 
     private fun handleGameplayTouch(event: MotionEvent) {
         when (event.actionMasked) {
@@ -417,7 +573,7 @@ class TouchOverlayView(context: Context) : View(context) {
                     return
                 }
 
-                if (lookPointerId == -1 && x >= lookMinX && y >= lookMinY) {
+                if (lookPointerId == -1 && lookBounds.contains(x, y)) {
                     lookPointerId = pid
                     lastLookX = x
                     lastLookY = y
@@ -473,6 +629,82 @@ class TouchOverlayView(context: Context) : View(context) {
         }
     }
 
+    private val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        strokeWidth = 2f * density
+        style = Paint.Style.STROKE
+    }
+
+    private fun elementBounds(id: String): RectF = when (id) {
+        MOVE -> RectF(stickCenterX - stickRadius, stickCenterY - stickRadius, stickCenterX + stickRadius, stickCenterY + stickRadius)
+        LOOK -> RectF(lookBounds)
+        HERO_CARD -> RectF(heroPreviewBounds)
+        else -> buttons.first { it.id == id }.let {
+            RectF(it.anchorCx - it.halfW, it.anchorCy - it.halfH, it.anchorCx + it.halfW, it.anchorCy + it.halfH)
+        }
+    }
+
+    private fun placeSelection(id: String, x: Float, y: Float, scale: Float) {
+        if (width == 0 || height == 0) return
+        val placement = TouchPlacement(
+            (x / width).coerceIn(0f, 1f), (y / height).coerceIn(0f, 1f), scale,
+        )
+        layout = layout + (id to placement)
+        layoutControls(width, height)
+        onPlacement(id, placement)
+        invalidate()
+    }
+
+    private fun handleEditorTouch(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val x = event.x
+                val y = event.y
+                val button = buttons.lastOrNull { it.hitTest(x, y, 0f) }
+                val explicit = selected?.takeIf { selectedFromList && elementBounds(it).contains(x, y) }
+                val id = when {
+                    explicit != null -> explicit
+                    heroPreviewBounds.contains(x, y) -> HERO_CARD
+                    button != null -> button.id
+                    elementBounds(MOVE).contains(x, y) -> MOVE
+                    lookBounds.contains(x, y) -> LOOK
+                    else -> return
+                }
+                selectedFromList = false
+                updateSelection(id)
+                editorPointer = event.getPointerId(0)
+                val bounds = elementBounds(id)
+                dragOffsetX = x - bounds.centerX()
+                dragOffsetY = y - bounds.centerY()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val id = selected ?: return
+                val pointer = event.findPointerIndex(editorPointer)
+                if (pointer >= 0) {
+                    placeSelection(id, event.getX(pointer) - dragOffsetX, event.getY(pointer) - dragOffsetY, layout[id]?.scale ?: 1f)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> editorPointer = -1
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (event.getPointerId(event.actionIndex) == editorPointer) editorPointer = -1
+            }
+        }
+    }
+
+    companion object {
+        private const val MOVE = "move"
+        private const val LOOK = "look"
+        private const val HERO_CARD = "hero-card"
+
+        fun placedBounds(placement: TouchPlacement, halfW: Float, halfH: Float, width: Float, height: Float): RectF {
+            val hw = (halfW * placement.scale).coerceAtMost(width / 2f)
+            val hh = (halfH * placement.scale).coerceAtMost(height / 2f)
+            val x = (placement.x * width).coerceIn(hw, width - hw)
+            val y = (placement.y * height).coerceIn(hh, height - hh)
+            return RectF(x - hw, y - hh, x + hw, y + hh)
+        }
+    }
+
     private fun releasePointer(pid: Int) {
         var changed = false
         for (btn in buttons) {
@@ -489,10 +721,7 @@ class TouchOverlayView(context: Context) : View(context) {
             }
         }
         if (stickPointerId == pid) {
-            stickPointerId = -1
-            stickKnobX = stickCenterX
-            stickKnobY = stickCenterY
-            BfeNative.nativeGameplayMove(0f, 0f)
+            releaseStick()
             changed = true
         }
         if (lookPointerId == pid) {
@@ -504,6 +733,7 @@ class TouchOverlayView(context: Context) : View(context) {
     }
 
     private fun updateStick(x: Float, y: Float) {
+        if (stickRadius <= 0f) return
         val dx = x - stickCenterX
         val dy = y - stickCenterY
         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1e-4f)
@@ -515,7 +745,19 @@ class TouchOverlayView(context: Context) : View(context) {
         val mag = clamped / stickRadius
         val moveX = nx * mag
         val moveY = -ny * mag
-        BfeNative.nativeGameplayMove(moveX, moveY)
+        if (dist <= stickRadius) stickHasBeenInside = true
+        stickOutside = stickHasBeenInside && dist > stickRadius
+        BfeNative.nativeGameplayMove(moveX, moveY, true, stickOutside)
+    }
+
+    private fun releaseStick() {
+        stickPointerId = -1
+        stickHasBeenInside = false
+        stickOutside = false
+        stickKnobX = stickCenterX
+        stickKnobY = stickCenterY
+        setSprintActive(false)
+        BfeNative.nativeGameplayMove(0f, 0f, false, false)
     }
 
     private fun resetGameplayControls() {
@@ -536,10 +778,7 @@ class TouchOverlayView(context: Context) : View(context) {
             }
         }
         if (stickPointerId != -1) {
-            stickPointerId = -1
-            stickKnobX = stickCenterX
-            stickKnobY = stickCenterY
-            BfeNative.nativeGameplayMove(0f, 0f)
+            releaseStick()
         }
         lookPointerId = -1
     }

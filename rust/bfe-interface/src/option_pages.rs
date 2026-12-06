@@ -655,7 +655,23 @@ fn build_controls_top_items(
         "vehicle" => &["mouseSensitivity", "invertMouse", "turretTurnAssist"],
         _ => &["mouseSensitivity", "invertMouse"],
     };
-    let mut items = Vec::with_capacity(keys.len());
+    let mut items = Vec::with_capacity(keys.len() + usize::from(cfg!(target_os = "android")));
+    #[cfg(target_os = "android")]
+    items.push(OptionsItem {
+        id: "touch-layout".into(),
+        label: "TOUCH CONTROLS".into(),
+        value_text: "EDIT LAYOUT".into(),
+        kind: OptionKind::Action,
+        ratio: 0.,
+        min: 0.,
+        max: 0.,
+        step: 0.,
+        disabled: false,
+        dim: false,
+        hidden: false,
+        note: String::new(),
+        action: Some(WidgetAction::Named("touch-layout".into())),
+    });
     for &key in keys {
         if let Some(spec) = option_entry(key) {
             // Format current setting value and compute `[0.0, 1.0]` slider fill ratio.
@@ -849,6 +865,8 @@ pub struct OptionsController {
     game_selector: bool,
     /// Most recent host-handled named action (`"online"`, `"integrations"`, `"audioPanel"`).
     pub last_named_action: Option<String>,
+    #[cfg(target_os = "android")]
+    pub touch_layout_requested: bool,
     /// A display resolution being tried: the value to go back to and the seconds left to keep it. The host
     /// switches the display when the setting changes; unless the player answers YES in time, the controller
     /// puts the old value back (a mode the monitor cannot show leaves the player a black screen otherwise).
@@ -880,6 +898,8 @@ impl OptionsController {
             controls_family: GameFamily::Swbf1,
             game_selector: GameFamily::Swbf2.is_available(),
             last_named_action: None,
+            #[cfg(target_os = "android")]
+            touch_layout_requested: false,
             display_trial: None,
             pad: PadOptions::default(),
         }
@@ -1075,6 +1095,11 @@ impl OptionsController {
                 }
                 // Handle in-battle viewpoint toggle, credits modal popup, or external host actions.
                 WidgetAction::Named(name) => {
+                    #[cfg(target_os = "android")]
+                    if name == "touch-layout" {
+                        self.touch_layout_requested = true;
+                        return;
+                    }
                     if name == "yes" && self.display_trial.take().is_some() {
                         self.stack.pop();
                         self.refresh_active_screen();

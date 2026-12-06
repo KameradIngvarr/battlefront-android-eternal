@@ -27,6 +27,7 @@ object BfeNative {
     const val UI_REQ_NONE = 0
     const val UI_REQ_IMPORT_PACK = 1
     const val UI_REQ_QUIT = 2
+    const val UI_REQ_TOUCH_LAYOUT = 3
 
     external fun nativeInit(filesDir: String): String
     external fun nativeImportPack(packPath: String, destDir: String): String
@@ -35,13 +36,18 @@ object BfeNative {
     external fun nativeSurfaceDestroyed()
     external fun nativeOnPause()
     external fun nativeOnResume()
+    external fun nativeControllerAttached(name: String, vendor: Int)
+    external fun nativeControllerDetached()
+    external fun nativeControllerAxes(lx: Float, ly: Float, rx: Float, ry: Float)
+    external fun nativeControllerButton(button: Int, down: Boolean)
     external fun nativeTouchUi(action: Int, x: Float, y: Float)
     external fun nativeBackPressed(): Boolean
-    external fun nativeGameplayMove(moveX: Float, moveY: Float)
+    external fun nativeGameplayMove(moveX: Float, moveY: Float, stickHeld: Boolean, outside: Boolean)
+    external fun nativeIsTouchSprinting(): Boolean
     external fun nativeGameplayLook(dx: Float, dy: Float)
     external fun nativeGameplayAction(actionCode: Int, down: Boolean)
     external fun nativeIsInGameplay(): Boolean
-    external fun nativeIsJedi(): Boolean
+    external fun nativeTouchContext(): Int
     external fun nativeGetHeroOffer(): String
     external fun nativeIsContentReady(): Boolean
     external fun nativePollUiRequest(): Int

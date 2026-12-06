@@ -1,6 +1,8 @@
 //! One controller owns the local seat. gilrs reads the platform's own controller interface
 //! (evdev on Linux, Windows.Gaming.Input, IOKit on macOS), names buttons by their position
 //! through the SDL controller database, and reports hot-plug edges.
+#[cfg(target_os = "android")]
+pub(super) mod android;
 mod browser;
 pub(crate) mod rumble;
 mod settings;

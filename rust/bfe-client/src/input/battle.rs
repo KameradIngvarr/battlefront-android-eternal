@@ -348,7 +348,7 @@ impl Swbf2Input {
         }
     }
 
-    fn sample(&mut self, commands: &mut BattleCommands) -> Swbf2Actions {
+    fn sample(&mut self, commands: &mut BattleCommands, touch_sprint: Option<bool>) -> Swbf2Actions {
         use Intent::*;
         let edges = std::mem::take(&mut self.edges);
         let holds = self.held.or(std::mem::take(&mut self.impulses));
@@ -392,7 +392,12 @@ impl Swbf2Input {
         let pilot = self.context == ControlContext::Starfighter;
         let on_foot = matches!(self.context, ControlContext::Infantry | ControlContext::Jedi);
         let vehicle = self.context == ControlContext::Vehicle;
-        let sprint_active = if on_foot || vehicle || pilot {
+        let sprint_active = if let Some(requested) = touch_sprint {
+            // The touch stick sends a hold directly, without the keyboard's tap or latch gestures.
+            let forward_ok = if pilot { !held(Brake) } else { held(Forward) && !held(Back) };
+            let cancel = on_foot && (pressed(Jump) || pressed(Roll) || pressed(Crouch));
+            requested && forward_ok && !cancel
+        } else if on_foot || vehicle || pilot {
             let (action_intent, fwd_intent, back_intent) = if pilot {
                 (Boost, Throttle, Brake)
             } else if vehicle {
@@ -511,6 +516,7 @@ pub struct BattleInput {
     pub device: Input,
     pub controller: super::controller::Controller,
     swbf2: Option<Swbf2Input>,
+    touch_sprint: Option<bool>,
 }
 
 impl BattleInput {
@@ -560,6 +566,15 @@ impl BattleInput {
         if let Some(input) = &mut self.swbf2 {
             input.sync_sprint_state(alive, sprinting, exhausted);
         }
+    }
+
+    pub fn set_touch_sprint(&mut self, requested: Option<bool>) {
+        if self.touch_sprint.is_some() != requested.is_some() {
+            if let Some(input) = &mut self.swbf2 {
+                input.reset_sprint();
+            }
+        }
+        self.touch_sprint = requested;
     }
 
     /// Held devices take on the new role immediately. A seat change never invents a press.
@@ -664,6 +679,7 @@ impl BattleInput {
     }
 
     pub fn clear(&mut self) {
+        self.touch_sprint = None;
         self.controller.clear();
         self.device.clear();
         if let Some(input) = &mut self.swbf2 {
@@ -688,7 +704,14 @@ impl BattleInput {
             self.clear();
         }
         let mut commands = self.device.sample(tick, generation, active, aspect, mouse_scale, invert);
-        let mut extra = self.swbf2.as_mut().map(|input| input.sample(&mut commands)).unwrap_or_default();
+        let mut extra = self.swbf2.as_mut()
+            .map(|input| input.sample(&mut commands, self.touch_sprint))
+            .unwrap_or_default();
+        if active && self.swbf2.is_none() && self.device.flight_mode && self.touch_sprint == Some(true) {
+            let boost = 1 << FlightHeld::Boost as u8;
+            commands.2.held |= boost;
+            commands.2.default_held |= boost;
+        }
         if active { self.controller.sample(&mut commands, &mut extra); }
         (commands, extra)
     }
@@ -708,6 +731,33 @@ mod sprint_tests {
     fn step(input: &mut BattleInput, tick: &mut u32) -> (BattleCommands, Swbf2Actions) {
         *tick += 1;
         input.sample_battle(*tick, 1, true, 1.0, 1.0, false)
+    }
+
+    #[test]
+    fn touch_sprint_is_a_hold_in_each_mobile_control_context() {
+        for context in [
+            ControlContext::Infantry,
+            ControlContext::Jedi,
+            ControlContext::Vehicle,
+            ControlContext::Starfighter,
+        ] {
+            let mut input = swbf2_input(context);
+            let mut tick = 0;
+            let active = |(commands, actions): (BattleCommands, Swbf2Actions)| match context {
+                ControlContext::Vehicle => actions.boost,
+                ControlContext::Starfighter => commands.2.held & (1 << FlightHeld::Boost as u8) != 0,
+                _ => actions.sprint,
+            };
+            input.key(KeyCode::KeyW, true);
+            input.set_touch_sprint(Some(false));
+            assert!(!active(step(&mut input, &mut tick)));
+            input.set_touch_sprint(Some(true));
+            assert!(active(step(&mut input, &mut tick)));
+            input.set_touch_sprint(Some(false));
+            assert!(!active(step(&mut input, &mut tick)));
+            input.set_touch_sprint(None);
+            assert!(!active(step(&mut input, &mut tick)));
+        }
     }
 
     #[test]

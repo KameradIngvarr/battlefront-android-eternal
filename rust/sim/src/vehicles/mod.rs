@@ -94,6 +94,13 @@ impl SpringPolygons<'_> {
 /// call as the JavaScript makes it. `hull` names a hull by its place in the
 /// battle's list (Vehicles.vehicles).
 pub trait VehicleWorld {
+    /// Optional camera samples from recordings made before simulation-owned sights.
+    fn camera_sight(&self, _id: f64, _generation: f64, _seat: usize) -> Option<(Vector3, Vector3)> {
+        None
+    }
+    fn seat_first_person(&self, _unit: crate::store::Ref<crate::gen::Unit>) -> bool {
+        false
+    }
     /// Private replay hulls override damage with a no-op. Battle worlds
     /// retain the normal damage path unless they explicitly opt out.
     fn damage_allowed(&self) -> bool { true }
@@ -104,6 +111,10 @@ pub trait VehicleWorld {
     /// CollisionWorld.cast: the first hit along a ray within `far`, leaving
     /// out `ignore`.
     fn cast(&mut self, origin: &Vector3, direction: &Vector3, far: f64, ignore: Option<BodyId>) -> Option<Hit>;
+
+    fn cast_weapon_sight(&mut self, origin: &Vector3, direction: &Vector3, far: f64, ignore: BodyId) -> Option<Hit> {
+        self.cast(origin, direction, far, Some(ignore))
+    }
     /// A hull's wall probes pushed out of the walls they meet
     /// (VehiclesWorld.pushWalls): `position` and `velocity` as they leave
     /// them; true when a push went deeper than 0.15 m.

@@ -11,6 +11,7 @@ use super::VehicleWorld;
 use crate::pose::{Clip, Pose};
 use crate::rig::hull::HullRig;
 use crate::rig::math;
+use bfe_presentation::cameras::{math::V8, vehicle::{chase_pose, chase_sight}};
 use three::{clamp, lerp, EulerOrder, Matrix4, NodeId, Quaternion, Vector3};
 use v8math::hypot;
 
@@ -66,11 +67,16 @@ pub struct SeatPose {
     pub yaw_rate: f64,
     pub target: Option<Vector3>,
     pub eye: Vector3,
+    pub camera_center: Vector3,
+    pub camera_offset: Vector3,
+    pub camera_tilt: f64,
+    pub camera_mode: u8,
     pub pivot: Vector3,
     pub up: Vector3,
     pub yaw_factor: f64,
     pub pitch_factor: f64,
     pub turret: Option<NodeId>,
+    pub turret_bind: Option<Quaternion>,
     pub weapons: Vec<WeaponPose>,
     /// The lease's frozen aim (SeatInput aiming, aim).
     pub aiming: bool,
@@ -180,6 +186,11 @@ impl HullPose {
 
 /// `aimVector(yaw, pitch, out)`: a direction from a yaw (positive to the
 /// left, +X) and an up-positive pitch.
+pub fn is_at_at(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("atat") || name.contains("at-at") || name.contains("at_at")
+}
+
 pub fn aim_vector(yaw: f64, pitch: f64) -> Vector3 {
     let x = math::sin(yaw) * math::cos(pitch);
     let y = math::sin(pitch);
@@ -224,6 +235,15 @@ pub(crate) fn seat_frame_values(position:&Vector3,quaternion:&Quaternion,flying:
     out
 }
 
+fn aimer_turn(mut rest: Quaternion, yaw: f64, pitch: f64) -> Quaternion {
+    let mut turn = Quaternion::default();
+    turn.set_from_axis_angle(&UP, yaw);
+    rest.multiply(&turn);
+    turn.set_from_axis_angle(&RIGHT, -pitch);
+    rest.multiply(&turn);
+    rest
+}
+
 impl Hull {
     fn pose_mut(&mut self) -> &mut HullPose {
         self.pose.as_mut().expect("a posed hull's rig")
@@ -259,7 +279,7 @@ impl Hull {
         }
         self.pose_seat(self.seat_index, dt);
         for i in 0..self.seats.len() {
-            if i != self.seat_index && self.crewed(i) {
+            if i != self.seat_index && self.seats[i].lease.is_some() {
                 self.pose_seat(i, dt);
             }
         }
@@ -298,7 +318,7 @@ impl Hull {
         self.pose_flight_gear();
         self.pose_seat(self.seat_index, 0.0);
         for i in 0..self.seats.len() {
-            if i != self.seat_index && self.crewed(i) {
+            if i != self.seat_index && self.seats[i].lease.is_some() {
                 self.pose_seat(i, 0.0);
             }
         }
@@ -405,6 +425,37 @@ impl Hull {
         aim_vector(seat.aim_yaw, seat.pitch)
     }
 
+    pub(super) fn player_seat_forward(&self, i: usize) -> Vector3 {
+        if i == 0 && !self.flying && !self.walking {
+            aim_vector(self.yaw, self.seats[i].pitch)
+        } else {
+            self.seat_forward(i)
+        }
+    }
+
+    fn player_sight<W: VehicleWorld>(&self, w: &W, i: usize) -> (Vector3, Vector3) {
+        let pose = &self.pose.as_ref().unwrap().seats[i];
+        let seat = &self.seats[i];
+        let direction = self.player_seat_forward(i);
+        let mut hull = Matrix4::default();
+        hull.compose(&self.position, &self.quaternion, &UNIT_SCALE);
+        let frame = self.seat_frame(i);
+        let eye_frame = if i == 0 || pose.turret.is_none() { &hull } else { &frame };
+        let mut eye = pose.eye;
+        eye.apply_matrix4(eye_frame);
+        let first = match pose.camera_mode {
+            1 => false,
+            2 => true,
+            _ => seat.lease.and_then(|lease| lease.unit).is_some_and(|unit| w.seat_first_person(unit)),
+        };
+        if first {
+            return (eye, direction);
+        }
+        let track = if i == 0 && self.walking { &hull } else { &frame };
+        let (center, turn) = chase_pose::<V8>(track, direction, pose.camera_center, pose.camera_tilt);
+        chase_sight(center, turn, pose.camera_offset, eye, direction)
+    }
+
     /// aimSeats: the point each manned seat's guns turn to, and
     /// how fast each seat's aim turns.
     fn aim_seats<W: VehicleWorld>(&mut self, w: &mut W, dt: f64) {
@@ -419,13 +470,24 @@ impl Hull {
             }
             let player = self.driver && i == self.seat_index;
             debug_assert!(!player, "the page's player has no seat in a world");
-            if !player && !self.crewed(i) {
+            if !player && self.seats[i].lease.is_none() {
+                self.pose.as_mut().unwrap().seats[i].target = None;
                 continue;
             }
-            let origin = self.seat_eye(i);
+            let human = self.human_gunner_sight(i);
+            let player_sight = human.then(|| {
+                w.camera_sight(self.target_id, self.target_generation, i)
+                    .unwrap_or_else(|| self.player_sight(w, i))
+            });
             let sp = &self.pose.as_ref().unwrap().seats[i];
-            let direction = if sp.aiming { sp.aim } else { self.seat_forward(i) };
-            let hit = w.cast(&origin, &direction, AIM_REACH, Some(self.body));
+            let (origin, direction) = player_sight.unwrap_or_else(|| {
+                (self.seat_eye(i), if sp.aiming && !human { sp.aim } else { self.seat_forward(i) })
+            });
+            let hit = if human {
+                w.cast_weapon_sight(&origin, &direction, AIM_REACH, self.body)
+            } else {
+                w.cast(&origin, &direction, AIM_REACH, Some(self.body))
+            };
             let mut far = match hit {
                 Some(h) => h.distance,
                 None => AIM_REACH,
@@ -443,19 +505,27 @@ impl Hull {
     /// aimers turned toward its target (a turn only with time, dt > 0).
     fn pose_seat(&mut self, i: usize, dt: f64) {
         let (aim_yaw, pitch) = (self.seats[i].aim_yaw, self.seats[i].pitch);
+        let player_sight = self.human_gunner_sight(i);
         let seats = &self.seats; let driver = self.driver; let seat_index = self.seat_index;
         let p = self.pose.as_mut().unwrap();
         let root = p.rig.root;
         let turret = p.seats[i].turret;
         if let Some(turret) = turret {
-            let root_yaw = p.rig.tree.node_mut(root).rotation().y;
+            let root_q = p.rig.tree.node(root).quaternion;
+            let mut forward = Vector3::new(0.0, 0.0, 1.0);
+            forward.apply_quaternion(&root_q);
+            let root_yaw = math::atan2(forward.x, forward.z);
             let sp = &p.seats[i];
-            let q2 = look_basis(&aim_vector(sp.yaw_factor * angle(aim_yaw - root_yaw), sp.pitch_factor * pitch), &sp.up);
+            let direction = aim_vector(sp.yaw_factor * angle(aim_yaw - root_yaw), sp.pitch_factor * pitch);
+            let mut q2 = look_basis(&direction, &sp.up);
+            if let Some(bind) = sp.turret_bind {
+                let mut neutral = look_basis(&Vector3::new(0., 0., 1.), &sp.up);
+                q2.multiply(neutral.invert()).multiply(&bind);
+            }
             let parent = p.rig.tree.node(turret).parent.expect("a turret's parent");
             let mut q = Quaternion::default();
             p.rig.tree.get_world_quaternion(parent, &mut q);
             q.invert();
-            let root_q = p.rig.tree.node(root).quaternion;
             q.multiply(&root_q).multiply(&q2);
             p.rig.tree.node_mut(turret).copy_quaternion(&q);
             p.rig.tree.update_matrix_world(turret, true);
@@ -475,12 +545,41 @@ impl Hull {
                 p.rig.tree.update_world_matrix(parent, true, false);
                 let parent_world = p.rig.tree.node(parent).matrix_world;
                 let bone_position = p.rig.tree.node(bone).position;
+                let barrel_offset = if player_sight && dt > 0.0 && target.is_some() {
+                    let muzzles = &p.rig.seats[i].weapons[wi].muzzles;
+                    let mut barrel = p.seats[i].weapons[wi].barrel;
+                    let first = super::firing::next_barrel(&mut barrel, muzzles.len()).unwrap_or(0);
+                    (0..muzzles.len()).map(|n| &muzzles[(first + n) % muzzles.len()])
+                        .find(|muzzle| muzzle.source_aimer == Some(ai))
+                        .map(|muzzle| {
+                            let mut offset = Vector3::default();
+                            p.rig.tree.get_world_position(muzzle.fire_node, &mut offset);
+                            let mut pivot = bone_position;
+                            pivot.apply_matrix4(&parent_world);
+                            offset.sub(&pivot);
+                            let world_rest = p.rig.tree.get_world_quaternion(bone, &mut Quaternion::default());
+                            let mut to_rest = world_rest;
+                            to_rest.invert();
+                            offset.apply_quaternion(&to_rest);
+                            // Aim from the point on the barrel's line nearest
+                            // the pivot, so a long barrel can settle at close range.
+                            offset.z = 0.0;
+                            let a = &p.seats[i].weapons[wi].aimers[ai];
+                            offset.apply_quaternion(&aimer_turn(world_rest, a.yaw, a.pitch));
+                            offset
+                        })
+                } else {
+                    None
+                };
                 let a = &mut p.seats[i].weapons[wi].aimers[ai];
                 if dt > 0.0 {
                     let mut v;
                     let mut q = Quaternion::default();
                     if let Some(target) = target {
                         v = target;
+                        if let Some(offset) = barrel_offset {
+                            v.sub(&offset);
+                        }
                         let mut to_local = parent_world;
                         to_local.invert();
                         q.copy(&rest).invert();
@@ -492,24 +591,31 @@ impl Hull {
                         q.multiply(&rest).invert();
                         v.apply_quaternion(&q);
                     }
+                    let wanted_yaw = math::atan2(v.x, v.z);
+                    let wanted_pitch = math::atan2(v.y, hypot(v.x, v.z));
                     let step = a.yaw_rate * dt;
-                    let mut yaw = a.yaw + clamp(angle(math::atan2(v.x, v.z) - a.yaw), -step, step);
+                    let mut yaw = a.yaw + clamp(angle(wanted_yaw - a.yaw), -step, step);
                     if a.wrap_yaw && yaw < 0.0 {
                         yaw += 2.0 * std::f64::consts::PI;
                     }
-                    let pitch = approach(a.pitch, math::atan2(v.y, hypot(v.x, v.z)), a.pitch_rate * dt);
+                    let pitch = approach(a.pitch, wanted_pitch, a.pitch_rate * dt);
                     let ([y0, y1], [p0, p1]) = (a.yaw_limits, a.pitch_limits);
-                    a.in_limits = Some((y0 == y1 || (yaw >= y0 && yaw <= y1)) && (p0 == p1 || (pitch >= p0 && pitch <= p1)));
+                    let (yaw_test, pitch_test) = if player_sight {
+                        let wanted_yaw = if a.wrap_yaw && wanted_yaw < 0.0 {
+                            wanted_yaw + 2.0 * std::f64::consts::PI
+                        } else {
+                            wanted_yaw
+                        };
+                        (wanted_yaw, wanted_pitch)
+                    } else {
+                        (yaw, pitch)
+                    };
+                    a.in_limits = Some((y0 == y1 || (y0..=y1).contains(&yaw_test))
+                        && (p0 == p1 || (p0..=p1).contains(&pitch_test)));
                     a.yaw = clamp(yaw, y0, y1);
                     a.pitch = clamp(pitch, p0, p1);
                 }
-                let mut turn = rest;
-                let mut q = Quaternion::default();
-                q.set_from_axis_angle(&UP, a.yaw);
-                turn.multiply(&q);
-                let mut q2 = Quaternion::default();
-                q2.set_from_axis_angle(&RIGHT, -a.pitch);
-                turn.multiply(&q2);
+                let turn = aimer_turn(rest, a.yaw, a.pitch);
                 let parent_world = p.rig.tree.node(parent).matrix_world;
                 a.facing.set(0.0, 0.0, 1.0).apply_quaternion(&turn).transform_direction(&parent_world);
                 a.posed = a.owner < 0 || !(seats[a.owner as usize].lease.is_some() || driver && seat_index == a.owner as usize);

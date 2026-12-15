@@ -1810,6 +1810,51 @@ fn a_transport_waits_on_its_deck_for_crew() {
 }
 
 #[test]
+fn bots_keep_a_friendly_transport_parked_on_the_enemy_deck() {
+    use crate::battle::f4_connections::mission::bot_transport_spawn;
+    use crate::gen::Character;
+
+    let transport = SpaceFlightProfile {
+        is_command_flyer: true,
+        spawn_point_count: 1,
+        spawn_point_offsets: vec![[12.0, 0.0, 0.0]],
+        ..fighter_profile()
+    };
+    let (mut w, bots) = scene(
+        vec![transport],
+        &[(0, 1, [0.0; 3])],
+        &[(1, [4.0, 0.0, 0.0]), (1, [-4.0, 0.0, 0.0])],
+        &[([-40.0, -2.0, -40.0], [40.0, 0.0, 40.0])],
+        |_, _| Vec::new(),
+    );
+    let seat = w.space_board_seat(&bots[0], 0, 0).expect("pilot in reach");
+    let unit = bots[0].reference();
+    let life = w.sim.store.unit.get(unit).unwrap().generation;
+    let space = w.space_mut().unwrap();
+    space.pilots.bots[unit.slot as usize] = Bot {
+        phase: PilotPhase::Hangar, receipt: Some(seat), craft: 0, ..Bot::fresh(life, 0)
+    };
+    let matrix = three::Matrix4::default().elements;
+    space.bounds.landing_zones.push(crate::space::bounds::OrientedRegion::from_matrix(
+        String::from("enemy deck"), 2, matrix, [40.0, 8.0, 40.0], Some(0.0),
+    ));
+    space.fighters[0].landed_zone = Some(0);
+    space.fighters[0].mobile_spawn_active = true;
+
+    let friendly = w.sim.store.character.insert(Character { team: 1.0, ..Default::default() });
+    let enemy = w.sim.store.character.insert(Character { team: 2.0, ..Default::default() });
+    assert!(bot_transport_spawn(&mut w, enemy).is_none());
+    let (_, feet, _) = bot_transport_spawn(&mut w, friendly).expect("friendly spawn on enemy deck");
+    assert!((feet[0] - 12.0).abs() < 0.01 && feet[1].abs() < 0.01, "{feet:?}");
+
+    run(&mut w, 120);
+    let space = w.space().unwrap();
+    assert_eq!(space.pilots.census.takeoff_presses, 0);
+    assert!(space.fighters[0].pilot.is_none());
+    assert!(space.fighters[0].can_spawn_infantry());
+}
+
+#[test]
 fn a_waiting_craft_lures_bots_from_the_missions_notify_radius() {
     // A craft 80 m from a bot: out of reach at the released default radius,
     // in reach once the mission host passes a radius of 125 m.
@@ -2941,4 +2986,103 @@ fn a_craft_taking_off_still_holds_its_spot() {
     let space = w.space().unwrap();
     let f = space.fighters[me].clone_view();
     assert!(PilotBots::spot_taken(&w, &f, space.fighters[2].position), "no setting down over a rising craft");
+}
+
+#[test]
+fn a_bot_flies_and_fires_a_six_weapon_fighter_without_panicking() {
+    use crate::space::flight::{SpacePilotId, SpacePilotInput};
+
+    let blaster = |seat: u8, channel: u8| SpaceWeaponSpec {
+        name: format!("test_blaster_{seat}_{channel}"),
+        seat,
+        channel,
+        ai_targets_vehicle: true,
+        max_range: 900.0,
+        velocity: 900.0,
+        shot_delay: 0.12,
+        rounds_per_clip: 20,
+        max_damage: 1.0,
+        ..Default::default()
+    };
+    let sixth_missile = SpaceWeaponSpec {
+        name: String::from("test_sixth_lock_missile"),
+        seat: 0,
+        channel: 1,
+        ai_targets_vehicle: true,
+        max_range: 600.0,
+        velocity: 450.0,
+        shot_delay: 0.2,
+        rounds_per_clip: 6,
+        lock_on_range: 600.0,
+        target_lock_max_distance: 650.0,
+        lock_time: 0.15,
+        lock_on_angle_deg: 35.0,
+        max_damage: 1.0,
+        ..Default::default()
+    };
+    let profile = SpaceFlightProfile {
+        class_name: String::from("test_six_weapon_flyer"),
+        seat_count: 3,
+        weapons: vec![
+            blaster(0, 0),
+            blaster(1, 2),
+            blaster(1, 3),
+            blaster(2, 4),
+            blaster(2, 5),
+            sixth_missile,
+        ],
+        ..fighter_profile()
+    };
+    assert_eq!(profile.weapons.len(), 6);
+
+    let craft = [(0, 1, [0.0, 0.0, 0.0]), (0, 2, [0.0, 0.0, 220.0])];
+    let (mut w, bots) = scene(
+        vec![profile],
+        &craft,
+        &[(1, [4.0, 0.0, 0.0]), (2, [4.0, 0.0, 220.0])],
+        &[],
+        |_, _| Vec::new(),
+    );
+    let receipt = w.space_board_seat(&bots[0], 0, 0).expect("bot boards pilot seat");
+    let life = w.sim.store.unit.get(bots[0].reference()).unwrap().generation;
+    let slot = bots[0].reference().slot as usize;
+    w.space_mut().unwrap().pilots.bots[slot] = Bot {
+        phase: PilotPhase::Fight,
+        receipt: Some(receipt),
+        craft: 0,
+        seat: 0,
+        ..Bot::fresh(life, 0)
+    };
+    let enemy_owner = w.space_launch_owner(&bots[1]).unwrap();
+    w.space_mut().unwrap().fighters[1].pilot = Some(SpacePilotId {
+        owner: enemy_owner,
+        team: 2,
+        is_human: false,
+        repair_capable: false,
+    });
+    fly(&mut w, 0, [0.0, 0.0, 0.0]);
+    fly(&mut w, 1, [0.0, 0.0, 220.0]);
+
+    for _ in 0..90 {
+        assert!(w.space_step_tick(SPACE_FIXED_DT));
+        after_ai_in(&mut w, SPACE_FIXED_DT);
+    }
+    let space = w.space().unwrap();
+    assert!(space.fighters[0].alive, "six-weapon fighter stays alive under bot control");
+    assert_eq!(space.profiles[0].weapons.len(), 6);
+
+    // Explicitly exercise weapon slot index 5 through the combat firing path.
+    w.space_mut().unwrap().fighters[0].pending_input = SpacePilotInput {
+        weapon_index: Some(5),
+        fire_primary: true,
+        lock_target: true,
+        ..Default::default()
+    };
+    for _ in 0..10 {
+        assert!(w.space_step_tick(SPACE_FIXED_DT));
+    }
+    assert!(
+        w.space().unwrap().fighters[0].weapons[5].shots_fired > 0,
+        "sixth weapon slot fires cleanly without panicking"
+    );
 }

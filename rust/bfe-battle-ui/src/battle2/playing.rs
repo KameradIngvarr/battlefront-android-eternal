@@ -28,6 +28,7 @@ pub(super) fn draw(
         });
     names(p, v);
     flag_world_marks(p, v);
+    let mut reticle_offset = [0., 0.];
     if show_reticle && v.aim.visible {
         // The reticle follows the projected aim, which is a point of the whole window.
         p.place(CENTRE);
@@ -41,7 +42,7 @@ pub(super) fn draw(
             .position
             .filter(|_| !scoped)
             .map_or(anchor, |xy| p.viewport_point([f64::from(xy[0]), f64::from(xy[1])]));
-        let offset = [at[0] - anchor[0], at[1] - anchor[1]];
+        reticle_offset = [at[0] - anchor[0], at[1] - anchor[1]];
         // A ground hull's seat aims with its own weapon's reticle picture.
         let seat_reticle = v.vehicle.and_then(|seat| seat.ground).map(|ground| ground.reticle);
         let weapon = match body {
@@ -62,19 +63,19 @@ pub(super) fn draw(
         );
         if v.vehicle.is_none() && !scoped {
             if let Some(body) = body {
-                weapon_rings(p, &body.slots, v.tick, f, offset, &mut memory.overheat);
+                weapon_rings(p, &body.slots, v.tick, f, reticle_offset, &mut memory.overheat);
             }
         }
         // A ground hull's seat keeps its weapon's rings on its reticle, where its aim projects.
         if let Some(seat) = v.vehicle.filter(|seat| seat.ground.is_some()) {
-            weapon_rings(p, &seat.slots, v.tick, f, offset, &mut memory.overheat);
+            weapon_rings(p, &seat.slots, v.tick, f, reticle_offset, &mut memory.overheat);
         }
     }
     if let Some(target) = &v.target {
         target_info(p, target, v.team, f);
     }
     if let Some(vehicle) = v.vehicle.as_ref() {
-        super::space::flight(p, vehicle, v.tick, f, &mut memory.overheat);
+        super::space::flight(p, vehicle, v.tick, f, reticle_offset, &mut memory.overheat);
     } else if let Some(body) = body {
         let awarded = body.role == Role::AwardedHero;
         let health = if awarded {
@@ -715,7 +716,7 @@ fn scores(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32, bleed: &mut [Pulse; 2
             let Some(w) = layout.binding("text", points) else {
                 continue;
             };
-            let color = pulse_color(w, pulse, team.bleed, v.tick, f);
+            let color = pulse_color(w, pulse, team.id == v.team, team.bleed, v.tick, f);
             p.place(w.pin);
             match team.target {
                 Some(target) => p.game_text(w, w.at, color, format_args!("{}/{target}", team.score)),
@@ -725,7 +726,7 @@ fn scores(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32, bleed: &mut [Pulse; 2
             let Some(w) = layout.binding("text", reserve) else {
                 continue;
             };
-            let color = pulse_color(w, pulse, team.bleed, v.tick, f);
+            let color = pulse_color(w, pulse, team.id == v.team, team.bleed, v.tick, f);
             p.place(w.pin);
             p.game_text(w, w.at, color, format_args!("{count}"));
         }
@@ -942,12 +943,14 @@ fn turned_bar(p: &mut Painter<'_>, w: &Widget, amount: f64, color: Color) {
 }
 
 /// A team counter's colour with its bleed pulse, when its definition has one.
-fn pulse_color(w: &Widget, pulse: &mut Pulse, rate: f32, tick: u32, f: f32) -> Color {
+fn pulse_color(w: &Widget, pulse: &mut Pulse, friendly: bool, rate: f32, tick: u32, f: f32) -> Color {
+    let mut base = team_color(friendly);
+    base[3] = w.color[3];
     if w.pulse_event.is_empty() {
-        return w.color;
+        return base;
     }
     let mix = pulse.mix(w.pulse, Some(bleed_seconds(rate)), tick, f, w.change_rate);
-    pulsed(w, w.color, mix)
+    std::array::from_fn(|i| if i == 3 { base[i] } else { base[i] + (1. - base[i]) * mix })
 }
 
 /// The game's weapon boxes: the backdrop model, the weapon's own model where its `MeshInfo`

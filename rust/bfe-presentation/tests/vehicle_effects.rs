@@ -388,6 +388,7 @@ fn dying_walker_poses_death_clip_from_dying_clock_and_blends_from_last_alive_pos
     let death_handle = poser.load_clip(FRAMES, 30.0, false, vec![0, 1], floats);
     let idle_handle = poser.load_clip(1, 30.0, false, vec![0, 1], idle_floats);
     let rig = poser.add_rig(RigInput {
+        preserve_turret_bind: false,
         source_height: 0.0,
         source_animal: false,
         bones: vec![

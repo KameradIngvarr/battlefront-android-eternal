@@ -139,6 +139,7 @@ impl<F: Lifecycle> PlayerServices for World<'_, Actions<'_, '_, F, NoHuman>> {
         } else {
             super::native_actions::unbury_spawn_in(self.services.w, [point[0], point[1], point[2]])
         };
+        let position = super::native_actions::clear_spawn_in(self.services.w, position, point[3])?;
         let request = F4PlayerRequest {
             character: self.prepared.local_character,
             body: Some(local),

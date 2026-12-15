@@ -700,6 +700,15 @@ fn build_controls_top_items(
             });
         }
     }
+    #[cfg(target_os = "android")]
+    if tab == "infantry" {
+        let mut aim = items[0].clone();
+        aim.id = "touch-aim".into();
+        aim.label = "TOUCH AIM ASSIST".into();
+        aim.value_text = "CONFIGURE".into();
+        aim.action = Some(WidgetAction::Named("touch-aim".into()));
+        items.insert(1, aim);
+    }
     items
 }
 
@@ -867,6 +876,8 @@ pub struct OptionsController {
     pub last_named_action: Option<String>,
     #[cfg(target_os = "android")]
     pub touch_layout_requested: bool,
+    #[cfg(target_os = "android")]
+    pub touch_aim_requested: bool,
     /// A display resolution being tried: the value to go back to and the seconds left to keep it. The host
     /// switches the display when the setting changes; unless the player answers YES in time, the controller
     /// puts the old value back (a mode the monitor cannot show leaves the player a black screen otherwise).
@@ -900,6 +911,8 @@ impl OptionsController {
             last_named_action: None,
             #[cfg(target_os = "android")]
             touch_layout_requested: false,
+            #[cfg(target_os = "android")]
+            touch_aim_requested: false,
             display_trial: None,
             pad: PadOptions::default(),
         }
@@ -1098,6 +1111,11 @@ impl OptionsController {
                     #[cfg(target_os = "android")]
                     if name == "touch-layout" {
                         self.touch_layout_requested = true;
+                        return;
+                    }
+                    #[cfg(target_os = "android")]
+                    if name == "touch-aim" {
+                        self.touch_aim_requested = true;
                         return;
                     }
                     if name == "yes" && self.display_trial.take().is_some() {

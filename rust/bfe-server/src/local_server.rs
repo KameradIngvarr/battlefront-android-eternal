@@ -51,6 +51,7 @@ struct WorldLoop {
     /// The host's Min Players to Start (0: at once).
     min_players: usize,
     record_to: Option<std::path::PathBuf>,
+    manage_replays: bool,
     show_names: bool,
 }
 
@@ -148,15 +149,95 @@ struct WorldTickCounters {
     attempted: AtomicU64,
     refused: AtomicU64,
     errors: AtomicU64,
+    distant: std::sync::atomic::AtomicU32,
+    suppressed: std::sync::atomic::AtomicU32,
+    recording: AtomicBool,
+    requested: AtomicBool,
 }
 
-/// The game port of a running service: its UDP game socket and its `/info` listener. One battle
+impl WorldTickCounters {
+    fn observe(&self, w: &NativeWorldHost, recording: bool) {
+        self.recording.store(recording, Ordering::Relaxed);
+        if !w.tick.is_multiple_of(60) { return; }
+        if let Ok(Some((distant, suppressed))) = w.context.owned(|world| world.distance_totals(w.publication_session)) {
+            self.distant.store(distant, Ordering::Relaxed);
+            self.suppressed.store(suppressed, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The game port of a running service: its UDP game socket and its `/info` route. One battle
 /// hands it to the next (`LocalDedicatedServer::hand_over`), so the port stays open across a battle
-/// change: a join or a probe arriving in between waits in the socket queues instead of meeting a
-/// closed port (a reset or "port unreachable" at the client).
+/// change: a join arriving in between waits in the socket queue instead of meeting a closed port (a
+/// reset or "port unreachable" at the client), and `/info` answers throughout (see [`InfoRoute`]).
 pub struct GamePort {
     udp: Arc<Mutex<UdpGameServer>>,
-    info: TcpListener,
+    info: InfoRoute,
+}
+
+/// The `/info` route of a game port: a thread answering with whatever answer it is pointed at. A
+/// running battle points it at its own answer; at a battle change the route goes with the port to the
+/// next battle and answers through that battle's load (a map load took about 11 s on a busy server)
+/// with the last battle's answer in its loading state ([`loading_info`]), until the next battle runs
+/// and points it at its own answer. Dropped, it stops its thread (the listener closes with it).
+pub struct InfoRoute {
+    current: Arc<RwLock<Arc<RwLock<Value>>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl InfoRoute {
+    fn start(listener: TcpListener, answer: &Arc<RwLock<Value>>) -> Self {
+        let current = Arc::new(RwLock::new(Arc::clone(answer)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = start_info_http_listener(listener, Arc::clone(&current), Arc::clone(&stop));
+        Self { current, stop, thread: Some(thread) }
+    }
+
+    /// Answer with `answer` from now on (a battle's own, which its world loop keeps current).
+    fn serve(&self, answer: &Arc<RwLock<Value>>) {
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(answer);
+    }
+
+    /// The answer given now.
+    fn answer(&self) -> Value {
+        let current = Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()));
+        let answer = current.read().unwrap_or_else(|e| e.into_inner()).clone();
+        answer
+    }
+
+    /// Answer with `answer` in its loading state while the battle `next` (a query, when known) loads.
+    fn loading(&self, answer: Value, next: Option<&str>) {
+        self.serve(&Arc::new(RwLock::new(loading_info(answer, next))));
+    }
+}
+
+impl Drop for InfoRoute {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A server's last `/info` answer while its next battle loads: the same fields, and
+/// `"state": "loading"`; with the loading battle's query known, `next` names it (in place of the
+/// battle the end table announced: an operator's switch can load another) and `loadingMap` its map.
+/// A client joining waits while `next` is there, as it does at the end table, and a client of this
+/// build also while the state is loading; a ready server's answer has no `state`.
+pub fn loading_info(mut answer: Value, next: Option<&str>) -> Value {
+    if let Some(fields) = answer.as_object_mut() {
+        fields.insert("state".to_string(), json!("loading"));
+        if let Some(query) = next {
+            fields.insert("next".to_string(), json!({"query": query, "delayMs": 0}));
+            let map = bfe_content::mission::Query::parse(query).get("map").to_string();
+            if !map.is_empty() {
+                fields.insert("loadingMap".to_string(), json!(map));
+            }
+        }
+    }
+    answer
 }
 
 /// Running local dedicated server instance (`export async function startLocalServer`).
@@ -179,10 +260,8 @@ pub struct LocalDedicatedServer {
     info_snapshot: Arc<RwLock<Value>>,
     pub udp: Arc<Mutex<UdpGameServer>>,
     world_tx: Sender<WorldCommand>,
-    info_http_stop: Arc<AtomicBool>,
-    info_http_thread: Option<JoinHandle<()>>,
-    /// A second handle on the `/info` listener, passed on by `hand_over`.
-    info_keep: Option<TcpListener>,
+    /// The `/info` route, passed on by `hand_over` (None after it).
+    info_route: Option<InfoRoute>,
     lan: Option<LanDiscoveryResponder>,
     tick_stop: Arc<AtomicBool>,
     tick_thread: Option<JoinHandle<()>>,
@@ -199,8 +278,9 @@ impl Drop for BattleReadiness<'_> {
 
 fn released_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
     let WorldLoop { udp_c, info_c, tick_c, finished_c, world_ticks_c, stop_c, world_rx, server_id, server_name,
-        content_for_tick, rotation, auto_spawn, auto_assign_teams, browser_c, is_banned, max_players, actual_port, min_players, record_to, show_names } = state;
-    let mut recording = record_to.as_deref().and_then(|dir|crate::replay::start(w, dir, show_names));
+        content_for_tick, rotation, auto_spawn, auto_assign_teams, browser_c, is_banned, max_players, actual_port, min_players, record_to, manage_replays, show_names } = state;
+    world_ticks_c.requested.store(record_to.is_some(), Ordering::Relaxed);
+    let mut recording = record_to.as_deref().and_then(|dir|crate::replay::start(w, dir, show_names, manage_replays));
     let mut hold = StartHold::new(min_players);
     let mut next_tick = Instant::now();
     let mut world_tick_failed = false;
@@ -249,7 +329,7 @@ fn released_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
             w.last_now_ms = w.last_now_ms.max(now_ms);
             for ev in events {
                 match ev {
-                    WorldPeerEvent::Joined { id, name, plan, spectator, .. } => {
+                    WorldPeerEvent::Joined { id, name, plan, spectator, seed, .. } => {
                         // The battle is over and the next one is announced: the finished
                         // world has no spawn for a newcomer, so send it on to the next battle.
                         if let Some(next) = u.joiner_match_event() {
@@ -258,12 +338,13 @@ fn released_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
                         }
                         // Send `entity-registry` before `welcome` (`handle("join")`).
                         u.send_events(&id, &w.registry_message());
-                        match w.add_player(
+                        match w.add_seeded_player(
                             &id,
                             &name,
                             spectator,
                             auto_spawn && !spectator,
                             !auto_assign_teams && !spectator,
+                            seed.0,
                         ) {
                             Ok(player_welcome) => {
                                 crate::players::note(crate::players::Event::Join { battle: played.clone(), key: id.clone(), name: name.clone(),
@@ -337,44 +418,9 @@ fn released_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
                         );
                     }
                     WorldPeerEvent::Chat { id, text, team } => {
-                        // A peer sitting the battle out speaks on the global channel only,
-                        // to everyone who reads it.
-                        if let Some(peer) = u.peers.get(&id).filter(|p| p.watching || p.sitting_out.is_some()) {
-                            if team {
-                                continue;
-                            }
-                            let message = json!({"type":"chat", "sender":peer.peer.name.clone(), "text":text, "team":false});
-                            let recipients: Vec<_> = u.peers.iter()
-                                .filter(|(_, state)| state.session.started || state.sitting_out.is_some())
-                                .map(|(peer, _)| peer.clone()).collect();
-                            for peer in recipients {
-                                u.send_events(&peer, &message);
-                            }
-                            continue;
-                        }
-                        // routes only started players, and a
-                        // team line follows current teams after a side switch.
-                        if !u.peers.get(&id).is_some_and(|p| p.session.started) {
-                            continue;
-                        }
-                        let Some(sender_team) = w.player_team(&id) else {
-                            continue;
-                        };
-                        let sender = u.peers[&id].peer.name.clone();
-                        let recipients: Vec<_> = u
-                            .peers
-                            .iter()
-                            .filter(|(peer, state)| {
-                                state.session.started
-                                    && (!team || !state.watching && w.player_team(peer) == Some(sender_team))
-                                    // Global chat also reaches peers sitting the battle out.
-                                    || !team && state.sitting_out.is_some()
-                            })
-                            .map(|(peer, _)| peer.clone())
-                            .collect();
-                        let message = json!({"type":"chat", "sender":sender, "text":text, "team":team});
-                        for peer in recipients {
-                            u.send_events(&peer, &message);
+                        if !crate::review::command(&mut u, &played, w.tick, now_ms, &id, &text,
+                            recording.as_ref().and_then(|s| s.filename())) {
+                            crate::local_moderation::route(&mut u, w, now_ms, &id, &text, team);
                         }
                     }
                     WorldPeerEvent::EdgeAck { id, message } => {
@@ -384,8 +430,11 @@ fn released_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
                         w.handle_record(&id, kind, revision, &body, now_ms);
                     }
                     WorldPeerEvent::Input { id, bytes } => {
-                        if !w.handle_input(&id, &bytes, now_ms) {
-                            if let Some(peer) = u.peers.get_mut(&id) { peer.peer.drop_invalid_state(); }
+                        if let Some(peer) = u.peers.get_mut(&id) {
+                            peer.session.decisions = w.sample_player(&id, now_ms, peer.peer.timing_sample(now_ms));
+                            if !w.tracked_input(&id, &bytes, now_ms, Some(&mut peer.controls)) {
+                                peer.peer.drop_invalid_state();
+                            }
                         }
                     }
                     WorldPeerEvent::Resync { id } => {
@@ -394,6 +443,7 @@ fn released_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
                 }
             }
 
+            crate::review::sample(&mut u, w, &played);
             w.links.clear();
             for (id, peer) in &u.peers {
                 if let Some(&native_id) = w.native_by_client.get(id) {
@@ -430,6 +480,7 @@ fn released_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
                 }
             };
             if !waits { crate::replay::sample(w, &mut recording); }
+            world_ticks_c.observe(w, recording.is_some());
             if let Some(pub_out) = publication {
                 // A player whose updates have failed for a second is told why and
                 // leaves; the battle goes on for everyone else.
@@ -520,8 +571,9 @@ fn released_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
 
 fn swbf2_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
     let WorldLoop { udp_c, info_c, tick_c, finished_c, world_ticks_c, stop_c, world_rx, server_id, server_name,
-        content_for_tick, rotation, auto_spawn, auto_assign_teams, browser_c, is_banned, max_players, actual_port, min_players, record_to, show_names } = state;
-    let mut recording = record_to.as_deref().and_then(|dir|crate::replay::start(w, dir, show_names));
+        content_for_tick, rotation, auto_spawn, auto_assign_teams, browser_c, is_banned, max_players, actual_port, min_players, record_to, manage_replays, show_names } = state;
+    world_ticks_c.requested.store(record_to.is_some(), Ordering::Relaxed);
+    let mut recording = record_to.as_deref().and_then(|dir|crate::replay::start(w, dir, show_names, manage_replays));
     let mut hold = StartHold::new(min_players);
     let mut next_tick = Instant::now();
     let mut world_tick_failed = false;
@@ -566,18 +618,19 @@ fn swbf2_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
             w.last_now_ms = w.last_now_ms.max(now_ms);
             for ev in events {
                 match ev {
-                    WorldPeerEvent::Joined { id, name, plan, spectator, .. } => {
+                    WorldPeerEvent::Joined { id, name, plan, spectator, seed, .. } => {
                         if let Some(next) = u.joiner_match_event() {
                             u.send_events(&id, &next);
                             continue;
                         }
                         u.send_events(&id, &w.registry_message());
-                        match w.add_player(
+                        match w.add_seeded_player(
                             &id,
                             &name,
                             spectator,
                             auto_spawn && !spectator,
                             !auto_assign_teams && !spectator,
+                            seed.0,
                         ) {
                             Ok(player_welcome) => {
                                 crate::players::note(crate::players::Event::Join { battle: played.clone(), key: id.clone(), name: name.clone(),
@@ -644,39 +697,9 @@ fn swbf2_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
                         );
                     }
                     WorldPeerEvent::Chat { id, text, team } => {
-                        if let Some(peer) = u.peers.get(&id).filter(|p| p.watching || p.sitting_out.is_some()) {
-                            if team {
-                                continue;
-                            }
-                            let message = json!({"type":"chat", "sender":peer.peer.name.clone(), "text":text, "team":false});
-                            let recipients: Vec<_> = u.peers.iter()
-                                .filter(|(_, state)| state.session.started || state.sitting_out.is_some())
-                                .map(|(peer, _)| peer.clone()).collect();
-                            for peer in recipients {
-                                u.send_events(&peer, &message);
-                            }
-                            continue;
-                        }
-                        if !u.peers.get(&id).is_some_and(|p| p.session.started) {
-                            continue;
-                        }
-                        let Some(sender_team) = w.player_team(&id) else {
-                            continue;
-                        };
-                        let sender = u.peers[&id].peer.name.clone();
-                        let recipients: Vec<_> = u
-                            .peers
-                            .iter()
-                            .filter(|(peer, state)| {
-                                state.session.started
-                                    && (!team || !state.watching && w.player_team(peer) == Some(sender_team))
-                                    || !team && state.sitting_out.is_some()
-                            })
-                            .map(|(peer, _)| peer.clone())
-                            .collect();
-                        let message = json!({"type":"chat", "sender":sender, "text":text, "team":team});
-                        for peer in recipients {
-                            u.send_events(&peer, &message);
+                        if !crate::review::command(&mut u, &played, w.tick, now_ms, &id, &text,
+                            recording.as_ref().and_then(|s| s.filename())) {
+                            crate::local_moderation::route(&mut u, w, now_ms, &id, &text, team);
                         }
                     }
                     WorldPeerEvent::EdgeAck { id, message } => {
@@ -686,8 +709,11 @@ fn swbf2_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
                         w.handle_record(&id, kind, revision, &body, now_ms);
                     }
                     WorldPeerEvent::Input { id, bytes } => {
-                        if !w.handle_input(&id, &bytes, now_ms) {
-                            if let Some(peer) = u.peers.get_mut(&id) { peer.peer.drop_invalid_state(); }
+                        if let Some(peer) = u.peers.get_mut(&id) {
+                            peer.session.decisions = w.sample_player(&id, now_ms, peer.peer.timing_sample(now_ms));
+                            if !w.tracked_input(&id, &bytes, now_ms, Some(&mut peer.controls)) {
+                                peer.peer.drop_invalid_state();
+                            }
                         }
                     }
                     WorldPeerEvent::Resync { id } => {
@@ -696,6 +722,7 @@ fn swbf2_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
                 }
             }
 
+            crate::review::sample(&mut u, w, &played);
             w.links.clear();
             for (id, peer) in &u.peers {
                 if let Some(&native_id) = w.native_by_client.get(id) {
@@ -732,6 +759,7 @@ fn swbf2_world_loop(w: &mut NativeWorldHost, state: WorldLoop) {
                 }
             };
             if !waits { crate::replay::sample(w, &mut recording); }
+            world_ticks_c.observe(w, recording.is_some());
             if let Some(pub_out) = publication {
                 for (id, reason) in faults.note(&pub_out.faults, unix_ms) {
                     eprintln!("ending player {id}'s session: their updates failed for a second: {reason}");
@@ -924,6 +952,10 @@ impl LocalDedicatedServer {
             .map(str::to_owned)
             .unwrap_or_else(random_match_hex);
         let active_query = with_match_param(&battle_query(&checked.first_query, config), &match_token);
+        // On a handed-over port `/info` answers through this battle's load, loading it.
+        if let Some(port) = &port {
+            port.info.loading(port.info.answer(), Some(&active_query));
+        }
 
         // info() includes the active battle, bot and team policy.
         let browser = browser_info(config, &active_query, 0, &map_names_for(&config.data, checked.family), 0);
@@ -952,12 +984,14 @@ impl LocalDedicatedServer {
             .map(|mut udp| {
                 udp.password = config.password.clone();
                 udp.world_spectators = config.world_spectators;
+                udp.room.configure(&config.local_moderation);
+                udp.access = crate::trust::Access::starting(config);
                 udp.battle_mod = battle_mod.clone();
                 udp.play = play.clone();
                 udp
             })
         };
-        let (udp, info_listener) = if let Some(port) = port {
+        let (udp, info_start) = if let Some(port) = port {
             {
                 let mut u = port.udp.lock().map_err(|_| "previous game port unavailable")?;
                 u.content = content_id.clone();
@@ -965,42 +999,18 @@ impl LocalDedicatedServer {
                 u.play = play.clone();
                 u.password = config.password.clone();
                 u.world_spectators = config.world_spectators;
+                u.room.configure(&config.local_moderation);
                 u.battle_mod = battle_mod.clone();
                 // A battle started on a handed-over port is the one its predecessor announced.
                 u.announced_running = u.pending_match.is_some();
             }
-            (port.udp, port.info)
-        } else if game_port == 0 {
-            let mut attempt = 0;
-            loop {
-                attempt += 1;
-                let pair = if attempt % 2 == 1 {
-                    let listener = bind_info_tcp(0, config.bind.as_deref())?;
-                    let port = listener
-                        .local_addr()
-                        .map_err(|e| format!("/info listener address: {e}"))?
-                        .port();
-                    bind_udp(port).map(|udp| (udp, listener))
-                } else {
-                    let udp = bind_udp(0)?;
-                    bind_info_tcp(udp.port, config.bind.as_deref()).map(|listener| (udp, listener))
-                };
-                match pair {
-                    Ok((udp, listener)) => break (Arc::new(Mutex::new(udp)), listener),
-                    Err(e) if attempt >= 20 => return Err(e),
-                    Err(_) => {}
-                }
-            }
+            (port.udp, InfoStart::Kept(port.info))
         } else {
-            let udp = bind_udp(game_port)?;
-            let listener = bind_info_tcp(udp.port, config.bind.as_deref())?;
-            (Arc::new(Mutex::new(udp)), listener)
+            let (udp, listener) = bind_game_port(game_port, config.bind.as_deref(), &bind_udp)?;
+            (udp, InfoStart::Bind(listener))
         };
         udp.lock().map_err(|_| "game port unavailable")?.set_match(None);
         let actual_port = udp.lock().map_err(|_| "game port unavailable")?.port;
-        let info_keep = info_listener
-            .try_clone()
-            .map_err(|e| format!("/info listener: {e}"))?;
 
         let initial_info = build_info_json(
             &identity.id,
@@ -1027,6 +1037,8 @@ impl LocalDedicatedServer {
         let root_for_tick = checked.root.clone();
         let query_for_tick = active_query.clone();
         let gate_for_tick = config.gate;
+        let enforce_view_limits = config.enforce_view_limits;
+        let distance_pilot = config.distance_pilot;
         let state = WorldLoop {
             udp_c: Arc::clone(&udp),
             info_c: Arc::clone(&info_snapshot),
@@ -1046,6 +1058,7 @@ impl LocalDedicatedServer {
             max_players,
             actual_port,
             min_players: config.min_players as usize,
+            manage_replays: config.manage_replays,
             record_to: config.record_replays.then(||config.replay_directory.clone().unwrap_or_else(||crate::config::state_dir().join("replays"))),
             show_names: config.show_names,
         };
@@ -1054,6 +1067,8 @@ impl LocalDedicatedServer {
             let _on_exit = BattleReadiness(&running);
             let mut w = match NativeWorldHost::load_battle(&root_for_tick, bfe_family::GameFamily::Swbf1, &query_for_tick, 1, gate_for_tick) {
                 Ok(mut host) => {
+                    let _ = host.context.owned(|w| w.measure_distance_filter(host.publication_session, distance_pilot));
+                    host.enforce_view_limits = enforce_view_limits;
                     host.set_state_budget(state_bytes_per_second as f64);
                     running.store(host.world_admitted, Ordering::Release);
                     let _ = init_tx.send(Ok(host.world_admitted));
@@ -1069,12 +1084,7 @@ impl LocalDedicatedServer {
         init_rx
             .recv()
             .map_err(|e| format!("world thread failed to initialize: {e}"))??;
-        let info_http_stop = Arc::new(AtomicBool::new(false));
-        let info_http_thread = start_info_http_listener(
-            info_listener,
-            Arc::clone(&info_snapshot),
-            Arc::clone(&info_http_stop),
-        );
+        let info_route = info_start.serve(&info_snapshot);
 
         let lan = if config.discovery {
             let info_for_lan = Arc::clone(&info_snapshot);
@@ -1100,9 +1110,7 @@ impl LocalDedicatedServer {
             info_snapshot,
             udp,
             world_tx,
-            info_http_stop,
-            info_http_thread: Some(info_http_thread),
-            info_keep: Some(info_keep),
+            info_route: Some(info_route),
             lan,
             tick_stop,
             tick_thread: Some(tick_thread),
@@ -1125,6 +1133,10 @@ impl LocalDedicatedServer {
             .map(str::to_owned)
             .unwrap_or_else(random_match_hex);
         let active_query = with_match_param(&battle_query(&checked.first_query, config), &match_token);
+        // On a handed-over port `/info` answers through this battle's load, loading it.
+        if let Some(port) = &port {
+            port.info.loading(port.info.answer(), Some(&active_query));
+        }
 
         // A 2005 battle starts only after its one verified admission: its world
         // loads first and computes the battle's one content digest, and until
@@ -1135,6 +1147,7 @@ impl LocalDedicatedServer {
         let root_for_tick = checked.root.clone();
         let query_for_tick = active_query.clone();
         let gate_for_tick = config.gate;
+        let enforce_view_limits = config.enforce_view_limits;
         // A mission's callbacks re-enter the script interpreter, which a
         // debug build gives up to 4 MiB of stack.
         let ready = Arc::new(AtomicBool::new(false));
@@ -1145,6 +1158,7 @@ impl LocalDedicatedServer {
             .spawn(move || {
                 let mut w = match NativeWorldHost::load_battle(&root_for_tick, bfe_family::GameFamily::Swbf2, &query_for_tick, 1, gate_for_tick) {
                     Ok(mut host) => {
+                        host.enforce_view_limits = enforce_view_limits;
                         host.set_state_budget(state_bytes_per_second as f64);
                         let _ = init_tx.send(Ok((host.world_admitted, host.fingerprint.clone(), host.has_space())));
                         host
@@ -1190,11 +1204,13 @@ impl LocalDedicatedServer {
             .map(|mut udp| {
                 udp.password = config.password.clone();
                 udp.world_spectators = config.world_spectators;
+                udp.room.configure(&config.local_moderation);
+                udp.access = crate::trust::Access::starting(config);
                 udp.battle_mod = battle_mod.clone();
                 udp
             })
         };
-        let (udp, info_listener) = if let Some(port) = port {
+        let (udp, info_start) = if let Some(port) = port {
             {
                 let mut u = port.udp.lock().map_err(|_| "previous game port unavailable")?;
                 u.content = content_id.clone();
@@ -1202,43 +1218,19 @@ impl LocalDedicatedServer {
                 u.play = None;
                 u.password = config.password.clone();
                 u.world_spectators = config.world_spectators;
+                u.room.configure(&config.local_moderation);
                 u.battle_mod = battle_mod.clone();
                 // A battle started on a handed-over port is the one its predecessor announced.
                 u.announced_running = u.pending_match.is_some();
             }
-            (port.udp, port.info)
-        } else if game_port == 0 {
-            let mut attempt = 0;
-            loop {
-                attempt += 1;
-                let pair = if attempt % 2 == 1 {
-                    let listener = bind_info_tcp(0, config.bind.as_deref())?;
-                    let port = listener
-                        .local_addr()
-                        .map_err(|e| format!("/info listener address: {e}"))?
-                        .port();
-                    bind_udp(port).map(|udp| (udp, listener))
-                } else {
-                    let udp = bind_udp(0)?;
-                    bind_info_tcp(udp.port, config.bind.as_deref()).map(|listener| (udp, listener))
-                };
-                match pair {
-                    Ok((udp, listener)) => break (Arc::new(Mutex::new(udp)), listener),
-                    Err(e) if attempt >= 20 => return Err(e),
-                    Err(_) => {}
-                }
-            }
+            (port.udp, InfoStart::Kept(port.info))
         } else {
-            let udp = bind_udp(game_port)?;
-            let listener = bind_info_tcp(udp.port, config.bind.as_deref())?;
-            (Arc::new(Mutex::new(udp)), listener)
+            let (udp, listener) = bind_game_port(game_port, config.bind.as_deref(), &bind_udp)?;
+            (udp, InfoStart::Bind(listener))
         };
         // A 2005 battle names its game, mode, map, match and record table in the signed hello.
         udp.lock().map_err(|_| "game port unavailable")?.set_match(match_descriptor_for(&checked, &match_token, has_space));
         let actual_port = udp.lock().map_err(|_| "game port unavailable")?.port;
-        let info_keep = info_listener
-            .try_clone()
-            .map_err(|e| format!("/info listener: {e}"))?;
 
         let initial_info = build_info_json(
             &identity.id,
@@ -1253,13 +1245,7 @@ impl LocalDedicatedServer {
             &browser,
         );
         let info_snapshot = Arc::new(RwLock::new(initial_info));
-
-        let info_http_stop = Arc::new(AtomicBool::new(false));
-        let info_http_thread = start_info_http_listener(
-            info_listener,
-            Arc::clone(&info_snapshot),
-            Arc::clone(&info_http_stop),
-        );
+        let info_route = info_start.serve(&info_snapshot);
 
         let lan = if config.discovery {
             let info_for_lan = Arc::clone(&info_snapshot);
@@ -1297,6 +1283,7 @@ impl LocalDedicatedServer {
             max_players,
             actual_port,
             min_players: config.min_players as usize,
+            manage_replays: config.manage_replays,
             record_to: config.record_replays.then(||config.replay_directory.clone().unwrap_or_else(||crate::config::state_dir().join("replays"))),
             show_names: config.show_names,
         }).map_err(|_| "battle stopped before its first tick".to_string())?;
@@ -1315,9 +1302,7 @@ impl LocalDedicatedServer {
             info_snapshot,
             udp,
             world_tx,
-            info_http_stop,
-            info_http_thread: Some(info_http_thread),
-            info_keep: Some(info_keep),
+            info_route: Some(info_route),
             lan,
             tick_stop,
             tick_thread: Some(tick_thread),
@@ -1384,6 +1369,10 @@ impl LocalDedicatedServer {
         let mut metrics = self.udp.lock().map(|mut u| u.transport_metrics(reset)).unwrap_or_else(|_| json!({}));
         // Like the world tick, lifetime authority totals do not reset when
         // the operator asks for a fresh transport sampling window.
+        metrics["distantCandidates"] = json!(self.world_ticks.distant.load(Ordering::Relaxed));
+        metrics["suppressedUnits"] = json!(self.world_ticks.suppressed.load(Ordering::Relaxed));
+        metrics["replayRequested"] = json!(self.world_ticks.requested.load(Ordering::Relaxed));
+        metrics["replayRecording"] = json!(self.world_ticks.recording.load(Ordering::Relaxed));
         metrics["worldTickAttempts"] = json!(self.world_ticks.attempted.load(Ordering::Relaxed));
         metrics["worldTicksRefused"] = json!(self.world_ticks.refused.load(Ordering::Relaxed));
         metrics["worldTickErrors"] = json!(self.world_ticks.errors.load(Ordering::Relaxed));
@@ -1395,11 +1384,17 @@ impl LocalDedicatedServer {
         let _ = self.world_tx.send(WorldCommand::PushPublication(pub_frame));
     }
 
-    /// Ends this battle and passes its game port to the next one: the world, LAN and `/info`
-    /// threads stop and this battle's sessions are closed as by `close`, but the UDP socket and the
-    /// `/info` listener stay open (see [`GamePort`]).
+    /// Ends this battle and passes its game port to the next one: the world and LAN threads stop and
+    /// this battle's sessions are closed as by `close`, but the UDP socket stays open and the `/info`
+    /// route goes on answering, with this battle's last answer in its loading state (the battle
+    /// announced next, if any, is the one loading) until the next battle points it at its own (see
+    /// [`GamePort`], [`InfoRoute`]).
     pub fn hand_over(mut self) -> GamePort {
-        let info = self.info_keep.take();
+        let info = self.info_route.take();
+        let next = self.udp.lock().ok().and_then(|u| u.pending_match.as_ref().map(|(query, _)| query.clone()));
+        if let Some(route) = &info {
+            route.loading(self.info(), next.as_deref());
+        }
         self.stop_threads();
         // The battle's sessions close (their players follow to the next battle), but relay
         // allocations stay: they belong to the online registration, which carries on.
@@ -1412,7 +1407,7 @@ impl LocalDedicatedServer {
         GamePort {
             udp: Arc::clone(&self.udp),
             // Both constructors store Some, and only this consuming method takes it.
-            info: info.expect("the /info listener is kept until hand_over"),
+            info: info.expect("the /info route is kept until hand_over"),
         }
     }
 
@@ -1427,25 +1422,72 @@ impl LocalDedicatedServer {
         if let Some(mut lan) = self.lan.take() {
             lan.close();
         }
-        self.info_http_stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(
-            &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.port),
-            Duration::from_millis(50),
-        );
-        if let Some(handle) = self.info_http_thread.take() {
-            let _ = handle.join();
-        }
     }
 
     /// Stops the 60 Hz tick thread, LAN discovery responder, `/info` HTTP server, and UDP game port
     /// (`async close()`).
     pub fn close(&mut self) {
         self.stop_threads();
-        // After hand_over the socket and its relay allocations belong to the next battle.
-        if self.info_keep.is_some() {
+        // After hand_over the socket, its relay allocations and the `/info` route belong to the next battle.
+        if let Some(route) = self.info_route.take() {
+            drop(route);
             if let Ok(mut udp) = self.udp.lock() {
                 udp.close_all();
             }
+        }
+    }
+}
+
+/// How a battle's `/info` route starts: kept from the battle before (answering through the load), or
+/// on a listener this battle bound.
+enum InfoStart {
+    Kept(InfoRoute),
+    Bind(TcpListener),
+}
+
+impl InfoStart {
+    /// The route answering with `answer`, this battle's own, from now on.
+    fn serve(self, answer: &Arc<RwLock<Value>>) -> InfoRoute {
+        match self {
+            Self::Kept(route) => {
+                route.serve(answer);
+                route
+            }
+            Self::Bind(listener) => InfoRoute::start(listener, answer),
+        }
+    }
+}
+
+/// Binds a fresh game port: the UDP socket and the `/info` listener on one number. Port 0 takes a free
+/// number for both, binding either first in turn, up to 20 tries.
+fn bind_game_port(
+    game_port: u16,
+    bind: Option<&str>,
+    bind_udp: &dyn Fn(u16) -> Result<UdpGameServer, String>,
+) -> Result<(Arc<Mutex<UdpGameServer>>, TcpListener), String> {
+    if game_port != 0 {
+        let udp = bind_udp(game_port)?;
+        let listener = bind_info_tcp(udp.port, bind)?;
+        return Ok((Arc::new(Mutex::new(udp)), listener));
+    }
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let pair = if attempt % 2 == 1 {
+            let listener = bind_info_tcp(0, bind)?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| format!("/info listener address: {e}"))?
+                .port();
+            bind_udp(port).map(|udp| (udp, listener))
+        } else {
+            let udp = bind_udp(0)?;
+            bind_info_tcp(udp.port, bind).map(|listener| (udp, listener))
+        };
+        match pair {
+            Ok((udp, listener)) => return Ok((Arc::new(Mutex::new(udp)), listener)),
+            Err(e) if attempt >= 20 => return Err(e),
+            Err(_) => {}
         }
     }
 }
@@ -1532,7 +1574,7 @@ pub fn match_descriptor_for(
 /// (`http.createServer` in `startLocalServer`).
 fn start_info_http_listener(
     listener: TcpListener,
-    info: Arc<RwLock<Value>>,
+    info: Arc<RwLock<Arc<RwLock<Value>>>>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     let _ = listener.set_nonblocking(true);
@@ -1574,7 +1616,7 @@ fn bind_info_tcp(port: u16, bind_host: Option<&str>) -> Result<TcpListener, Stri
 
 /// Handles a single HTTP request on the game port (`GET /info` -> 200 JSON with CORS `*`,
 /// anything else -> 404,).
-fn handle_info_request(stream: &mut TcpStream, info: &Arc<RwLock<Value>>) -> std::io::Result<()> {
+fn handle_info_request(stream: &mut TcpStream, route: &Arc<RwLock<Arc<RwLock<Value>>>>) -> std::io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     // Read the whole request header before answering: a client may send it in several segments,
     // and closing with request bytes still unread makes the system reset the connection, which
@@ -1597,6 +1639,8 @@ fn handle_info_request(stream: &mut TcpStream, info: &Arc<RwLock<Value>>) -> std
     let method = parts.next().unwrap_or_default();
     let path = parts.next().unwrap_or_default();
     if method == "GET" && path == "/info" {
+        // The answer the route points at when the request is read (a battle's own, or the last one loading).
+        let info = Arc::clone(&route.read().unwrap_or_else(|e| e.into_inner()));
         let body = serde_json::to_vec(&*info.read().unwrap_or_else(|e| e.into_inner())).unwrap_or_else(|_| b"{}".to_vec());
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

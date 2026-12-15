@@ -49,6 +49,7 @@ pub struct Input<'a> {
     pub generation: f64,
     pub view_tick: Option<f64>,
     pub fire_aim: Option<[f64;2]>,
+    pub vehicle_sight: Option<bfe_sim::vehicles::module::CameraSight>,
     pub flight_mode: bool,
 }
 
@@ -601,6 +602,7 @@ impl<E: Engine> Runtime<E> {
             generation: receiver.own.generation,
             view_tick: Some(bfe_client::online::clock::rendered_tick(receiver.clock.shown, receiver.latest)),
             fire_aim: None,
+            vehicle_sight: None,
             flight_mode: receiver.uses_flight_controls(),
         })?;
         let output = self.engine.step(input)?;
@@ -620,12 +622,25 @@ impl<E: Engine> Runtime<E> {
         command: &ClientCommand,
         look: &ClientLook,
         flight: &ClientFlightCommand,
+        view_tick: f64,
+        fire_aim: Option<[f64; 2]>,
+        flight_mode: bool,
+    ) -> Result<(), String> {
+        self.submit_with_sight(command, look, flight, view_tick, fire_aim, flight_mode, None)
+    }
+
+    pub(super) fn submit_with_sight(
+        &mut self,
+        command: &ClientCommand,
+        look: &ClientLook,
+        flight: &ClientFlightCommand,
         // The target sample the screen showed when this command was made.
         view_tick: f64,
         fire_aim: Option<[f64; 2]>,
         // Whether the screen's receiver had the player flying when the
         // command was packed (it packs flight controls then).
         flight_mode: bool,
+        vehicle_sight: Option<bfe_sim::vehicles::module::CameraSight>,
     ) -> Result<(), String> {
         if self.closed {
             return Err("local battle is closed".into());
@@ -646,6 +661,7 @@ impl<E: Engine> Runtime<E> {
             generation,
             view_tick: Some(view_tick),
             fire_aim,
+            vehicle_sight,
             flight_mode,
         })
     }

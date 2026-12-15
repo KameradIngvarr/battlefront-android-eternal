@@ -98,6 +98,68 @@ fn fixture() -> Phase {
     a[f::DEATH_HFOV] = 1.0;
     p
 }
+
+#[test]
+fn the_standing_reticle_reference_matches_the_drawn_infantry_reticle() {
+    use bfe_presentation::cameras::{lens::Lens, soldier::Def};
+    use three::Matrix4;
+
+    for aspect in [4.0 / 3.0, 20.0 / 9.0] {
+        let mut phase = fixture();
+        let mut definition = Def::default();
+        definition.sections[0].tilt = 8.0_f64.to_radians();
+        definition.sections[0].offset = [0.2, 0.6, 4.0];
+        let id = phase.add_definition(definition).unwrap();
+        phase.input[f::SOLDIER_DEF] = id as f64;
+        phase.input[f::SOLDIER_RESET] = 1.0;
+        phase.input[f::CAMERA_ASPECT] = aspect;
+        phase.set_near_clearance(true);
+        phase.set_lens(Lens::player(1.2, 1.0, 1.0));
+        let mut world = World { casts: 0, random: 0, wall: false };
+        phase.frame::<V8, _>(&mut world);
+
+        let aim = bfe_presentation::aim::Basis::new::<V8>(Vector3::default(), 0.0, 0.0, 0, false);
+        let mut point = aim.origin;
+        point.add_scaled_vector(&aim.direction, 1024.0);
+        let mut view = Matrix4::default();
+        let mut projection = Matrix4::default();
+        view.from_array(&phase.output, o::INVERSE);
+        projection.from_array(&phase.output, o::PROJECTION);
+        point.apply_matrix4(&view).apply_matrix4(&projection);
+
+        let infantry_y = (1.0 - point.y) * 0.5;
+        assert!(infantry_y < 0.5);
+        assert!((phase.standing_reticle_y::<V8>(id, aspect).unwrap() - infantry_y).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn the_classic_vehicle_reticle_anchors_match_authored_seats() {
+    use bfe_presentation::cameras::vehicle::Seat;
+
+    for (tilt, third, expected_y) in [
+        (7.5_f64, 48.0_f64, 0.30286),
+        (3.0, 48.0, 0.42152),
+        (5.0, 48.0, 0.36899),
+        (0.0, 48.0, 0.5),
+        (-5.0, 48.0, 0.63101),
+        (4.0, 55.0, 0.41045),
+        (5.0, 0.0, 0.5),
+    ] {
+        let seat = Seat {
+            eye: Vector3::default(),
+            center: Vector3::default(),
+            offset: Vector3::default(),
+            tilt: tilt.to_radians(),
+            first: 60.0_f64.to_radians(),
+            third: third.to_radians(),
+            rates: [30.0; 6],
+            aim: 30.0,
+        };
+        assert!((seat.classic_reticle_y::<V8>() - expected_y).abs() < 0.0001);
+    }
+}
+
 #[test]
 fn camera_priority_is_exclusive_and_spawn_overrides_after_the_pre_shake_record() {
     let mut p = fixture();

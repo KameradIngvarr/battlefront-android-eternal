@@ -1042,7 +1042,7 @@ impl ClassicSpawnView {
         let place = spawn_map_place(height);
         let half = self.map_proj.post_icon_size.max(self.post_hit_size) * 0.5;
         for post in port.posts(model.team) {
-            if post.owner != model.team || !post.eligible {
+            if !post.eligible {
                 continue;
             }
             let [px, py] = self

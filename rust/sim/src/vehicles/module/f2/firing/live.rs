@@ -476,9 +476,24 @@ fn emit_in(world_ctx: &mut crate::world::owner::World, r: Ref<Vehicle>, seat: us
     }) else { return; };
     let tow = firing_state(&mut world_ctx.fleet.firing, &mut world_ctx.sim.strings).weapons.get(wr).unwrap().birth.tow;
     let fallback = if tow { tow_aim_in(world_ctx, r, seat, wr, &muzzle).unwrap_or(bot) } else { bot };
-    let mut direction = geometry_in(world_ctx, r, |h, weapons| {
-        h.shot_direction(seat, weapon, m.aimer, &weapons.get(wr).unwrap().keys, &muzzle, target.as_ref(), Some(&fallback))
+    let (mut direction, converge) = geometry_in(world_ctx, r, |h, weapons| {
+        let aim_target = if tow && m.aimer.is_none() { None } else { target.as_ref() };
+        let direction = h.shot_direction(seat, weapon, m.aimer, &weapons.get(wr).unwrap().keys, &muzzle, aim_target, Some(&fallback));
+        let converge = !tow && !h.flying && h.human_gunner_sight(seat) && m.aimer.is_none();
+        (direction, converge)
     });
+    if let (true, Some(mut delta)) = (converge, target) {
+        let def = firing_state(&mut world_ctx.fleet.firing, &mut world_ctx.sim.strings)
+            .weapons.get(wr).unwrap().birth.ordnance;
+        if let Some((speed, gravity, life)) = def.and_then(|id| world_ctx.ordnance.shell_ballistics(id)) {
+            delta.sub(&muzzle);
+            if direction.dot(&delta) > delta.length() * 0.999 {
+                if let Some(aim) = crate::vehicles::firing::shell_direction(delta, speed, gravity, life) {
+                    direction = aim;
+                }
+            }
+        }
+    }
     spread(yaw, pitch, &mut direction, &mut Vector3::default());
     let v = world_ctx.sim.store.vehicle.get(r).unwrap();
     let flying = v.flying;
@@ -1070,7 +1085,11 @@ impl State {
         h.seat_index = v.seat_index as usize;
         for (i, s) in h.seats.iter_mut().enumerate() {
             s.aim_yaw = v.seats[i].aim_yaw; s.pitch = v.seats[i].pitch;
-            s.lease = v.seats[i].lease.map(|_| crate::vehicles::hull::Lease { human: v.seat_leases[i].human == Some(true), ..Default::default() });
+            s.lease = v.seats[i].lease.map(|_| crate::vehicles::hull::Lease {
+                human: v.seat_leases[i].human == Some(true),
+                network_human: v.seat_leases[i].network_human == Some(true),
+                ..Default::default()
+            });
         }
         std::mem::swap(h.pose.as_mut().unwrap(), &mut poses[r.slot as usize].as_mut().unwrap().pose);
         let result = run(h, &self.weapons);

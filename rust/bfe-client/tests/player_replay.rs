@@ -31,6 +31,11 @@ fn command() -> WorldMessage {
         flight: Default::default(),
         view_tick: 21.125,
         fire_aim: Some([-0., 2.12]),
+        vehicle_sight: Some(bfe_sim::vehicles::module::CameraSight {
+            mount: (3, 5, 1),
+            origin: [0.125, 10., -3.],
+            direction: [0., 0., 1.],
+        }),
         flight_mode: true,
         infantry: Some(Controls {
             block_pressed: true,
@@ -175,6 +180,7 @@ fn recorded_local_battle_is_byte_identical() {
                 flight: Default::default(),
                 view_tick: (tick - 1).into(),
                 fire_aim: None,
+                vehicle_sight: None,
                 flight_mode: false,
                 infantry: None,
                 pilot: None,

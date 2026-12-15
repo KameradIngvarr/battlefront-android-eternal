@@ -268,6 +268,7 @@ pub struct HullSource<'a> {
     /// Its pad: its place in the battle's list and its matrix.
     pub slot: usize,
     pub slot_matrix: &'a [f64; 16],
+    pub camera_sections: Option<&'a [Value]>,
     /// A 2005 battle's hull (its hover probes start from its floor).
     pub swbf2: bool,
 }
@@ -414,11 +415,20 @@ pub fn build(src: &HullSource, index: usize, id: crate::store::Ref<crate::gen::V
                 WeaponPose { barrel: 0.0, aimers, muzzles }
             })
             .collect();
+        let turret_bind = rig_seat.turret.filter(|_| super::pose::is_at_at(src.name))
+            .map(|turret| rig.tree.get_world_quaternion(turret, &mut Quaternion::default()));
+        let camera = src.camera_sections.and_then(|sections| sections.get(index)).or(ss);
+        let (center, offset, tilt) = bfe_pose::rig::construction::vehicle_camera_section(camera, flying);
         seat_poses.push(SeatPose {
+            turret_bind,
             last_yaw: None,
             yaw_rate: 0.0,
             target: None,
-            eye: vec3_key(key("EyePointOffset"), Vector3::default()),
+            eye: vec3_key(camera.and_then(|section| section.get("EyePointOffset")), Vector3::default()),
+            camera_center: Vector3::new(center[0], center[1], center[2]),
+            camera_offset: Vector3::new(offset[0], offset[1], offset[2]),
+            camera_tilt: tilt,
+            camera_mode: num(setting(camera, "ForceMode"), 0.0) as u8,
             pivot: rig_seat.pivot,
             up: rig_seat.up,
             yaw_factor: num(key("YawTurnFactor"), 1.0),

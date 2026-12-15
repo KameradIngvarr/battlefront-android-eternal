@@ -119,6 +119,88 @@ fn frame(v: &mut Vehicles, entries: usize) {
 }
 
 #[test]
+fn a_pilot_head_joint_turns_with_the_seat_aim() {
+    use bfe_pose::rig::{hull::{HullDesc, HullRig, SeatDesc}, skeleton::BoneDesc};
+    let head = "aimer_head";
+    let base = HullRig::new(&HullDesc {
+        model: "imp_walk_atat".into(),
+        bones: vec![
+            BoneDesc { name: "body".into(), parent: -1, local: three::Matrix4::default().elements },
+            BoneDesc { name: head.into(), parent: 0, local: three::Matrix4::default().elements },
+        ],
+        seats: vec![SeatDesc { turret_node_name: Some(head.into()), ..SeatDesc::default() }],
+        ..HullDesc::default()
+    });
+    let head_node = base.seats[0].turret.expect("the pilot owns the head joint");
+    let mut descriptor = rig(false, 0);
+    descriptor["preserveTurretBind"] = serde_json::json!(true);
+    descriptor["seats"][0]["turret"] = serde_json::json!(head_node - 1);
+    descriptor["seats"][0]["yawFactor"] = serde_json::json!(0.5);
+    descriptor["seats"][0]["pitchFactor"] = serde_json::json!(0.5);
+    descriptor["seats"].as_array_mut().unwrap().truncate(1);
+    let mut vehicles = Vehicles::new();
+    let hull = vehicles.add_rig(serde_json::from_value(descriptor).unwrap());
+    entry(&mut vehicles, 0, hull, mode::ALIVE, 0.25);
+    let seat = vehicles.slot_seats(hull, 0);
+    vehicles.stream_in[seat + si::POSE] = 1.0;
+    vehicles.stream_in[seat + si::HELD] = 1.0;
+    vehicles.stream_in[seat + si::AIM_YAW] = 1.1;
+    vehicles.stream_in[seat + si::PITCH] = 0.4;
+    frame(&mut vehicles, 1);
+    let nodes = vehicles.slot_nodes(hull, 0).unwrap();
+    let forward = head_node as usize * vn::STRIDE + vn::WORLD + 8;
+    assert!((nodes[forward].atan2(nodes[forward + 2]) - 0.8).abs() < 1e-9);
+    assert!((nodes[forward + 1].asin() - 0.2).abs() < 1e-9);
+}
+
+#[test]
+fn a_pilot_barrel_aims_in_the_shared_head_after_the_gunner_turns_it() {
+    let mut vehicles = Vehicles::new();
+    let mut descriptor = rig(false, 0);
+    descriptor["seats"][0]["weapons"][0][0]["bone"] = serde_json::json!(2);
+    let hull = vehicles.add_rig(serde_json::from_value(descriptor).unwrap());
+    entry(&mut vehicles, 0, hull, mode::ALIVE, 0.25);
+    let pilot = vehicles.slot_input(hull, 0);
+    let gunner = pilot + si::STRIDE;
+    for seat in [pilot, gunner] {
+        vehicles.stream_in[seat + si::HELD] = 1.0;
+        vehicles.stream_in[seat + si::POSE] = 1.0;
+        vehicles.stream_in[seat + si::AIM_YAW] = 0.8;
+    }
+    frame(&mut vehicles, 1);
+    let [_, _, _, yaw, pitch] = vehicles.aimer_angles(hull).next().unwrap();
+    assert!(yaw.abs() < 1e-6 && pitch.abs() < 1e-6, "{yaw}, {pitch}");
+}
+
+#[test]
+fn a_turret_with_rotated_bind_axes_keeps_its_rest_orientation_while_aiming() {
+    let mut vehicles = Vehicles::new();
+    let mut descriptor = rig(false, 0);
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    descriptor["preserveTurretBind"] = serde_json::json!(true);
+    descriptor["bones"][1]["quaternion"] = serde_json::json!([half, 0.0, half, 0.0]);
+    descriptor["bones"][1]["bind"] = serde_json::json!([half, 0.0, half, 0.0, 0.0, 1.0, 0.0]);
+    descriptor["seats"][1]["up"] = serde_json::json!([0.0, -1.0, 0.0]);
+    let hull = vehicles.add_rig(serde_json::from_value(descriptor).unwrap());
+    entry(&mut vehicles, 0, hull, mode::ALIVE, 0.25);
+    vehicles.input[vf::STRIDE + ve::YAW] = 0.0;
+    vehicles.input[vf::STRIDE + ve::TICK_YAW] = 0.0;
+    let gunner = vehicles.slot_input(hull, 0) + si::STRIDE;
+    vehicles.stream_in[gunner + si::HELD] = 1.0;
+    vehicles.stream_in[gunner + si::POSE] = 1.0;
+    frame(&mut vehicles, 1);
+    let at = 2 * vn::STRIDE + vn::WORLD;
+    let neutral = vehicles.slot_nodes(hull, 0).unwrap()[at..at + 16].to_vec();
+    assert!((neutral[8] - 1.0).abs() < 1e-6, "{neutral:?}");
+    assert!((neutral[5] + 1.0).abs() < 1e-6, "{neutral:?}");
+    vehicles.stream_in[gunner + si::AIM_YAW] = std::f64::consts::FRAC_PI_2;
+    frame(&mut vehicles, 1);
+    let aimed = &vehicles.slot_nodes(hull, 0).unwrap()[at..at + 16];
+    assert!((aimed[10] + 1.0).abs() < 1e-6, "{aimed:?}");
+    assert!((aimed[5] + 1.0).abs() < 1e-6, "{aimed:?}");
+}
+
+#[test]
 fn a_ground_hull_is_placed_and_its_held_seat_turned() {
     let mut v = Vehicles::new();
     let c = clip(&mut v);

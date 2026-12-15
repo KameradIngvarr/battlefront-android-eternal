@@ -1086,6 +1086,9 @@ pub fn try_fire_fighter_weapon(
     let Some(spec) = profile.weapons.get(weapon_idx) else {
         return (0, fighter.position, fighter.forward());
     };
+    if weapon_idx >= fighter.weapons.len() || weapon_idx >= fighter.weapon_locks.len() {
+        return (0, fighter.position, fighter.forward());
+    }
     let pilot = fighter.occupant(spec.seat);
     if pilot.is_none() {return (0, fighter.position, fighter.forward());}
     let fwd = if spec.seat == 0 { fighter.forward() } else { fighter.seat_input(spec.seat).aim.unwrap_or_else(|| fighter.forward()) };
@@ -1128,26 +1131,25 @@ pub fn try_fire_fighter_weapon(
             if spec.rounds_per_clip > 0
                 && rt.ammo_in_clip == 0
                 && rt.clock.salvos == 0
-                && spec.reload_time > 0.0
                 && rt.reload_timer <= 0.0
             {
-                rt.reload_timer = spec.reload_time;
+                rt.reload(spec);
             }
             if barrage && rt.clock.salvos == 0 && rt.barrage_remaining == 0 && spec.barrage_delay > 0.0 {
                 rt.barrage_timer = spec.barrage_delay;
             }
         }
         if rounds.is_none() {
-            let loaded = spec.rounds_per_clip == 0 || rt.ammo_in_clip > 0;
             let may_start = trigger_held
                 && rt.warm_up >= spec.warm_up_time
                 && !rt.overheated
                 && rt.reload_timer <= 0.0
                 && !(barrage && rt.barrage_timer > 0.0);
             let starting_shot = rt.clock.done();
-            if may_start && !loaded && starting_shot {
-                rt.reload_timer = spec.reload_time;
+            if may_start && starting_shot && spec.rounds_per_clip > 0 && rt.ammo_in_clip == 0 {
+                rt.reload(spec);
             }
+            let loaded = spec.rounds_per_clip == 0 || rt.ammo_in_clip > 0;
             if !rt.clock.due(spec, may_start && loaded, &mut left) {
                 break;
             }

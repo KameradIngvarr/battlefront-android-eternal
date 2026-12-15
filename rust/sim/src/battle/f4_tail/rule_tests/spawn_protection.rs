@@ -87,6 +87,41 @@ fn players_step_suicide_opens_team_and_class_change_while_protected() {
     );
 }
 
+#[test]
+fn vehicle_sight_uses_the_connection_body_and_its_current_seat() {
+    use crate::battle::{f4_connections, f4_core};
+    use crate::players::owner::Player;
+    use crate::vehicles::{module::{CameraSight, JsWorld}, VehicleWorld};
+    use three::Vector3;
+
+    let mut w = world();
+    let (unit, _) = soldier(&mut w, 1.);
+    prepare_tail(&mut w);
+    let handle = F4Handle::take(f4_core::f4_character_handle_in(&mut w, 0), &[]);
+    f4_connections::f4_connections_init_in(&mut w, 4);
+    let admit = F4ConnectionCommand { op: F4ConnectionOp::Admit, target: handle.clone(), ordinal: 1., ..Default::default() };
+    w.sim.calls.result(F4ConnectionCommand::WORDS, |row, heap| admit.put(row, heap));
+    f4_connections::f4_connection_command_in(&mut w);
+    f4_connections::set_test_unit(&mut w, &handle, unit);
+    let mut player = Player::new(0, 0., 4);
+    player.character = Some(handle);
+    let player = w.input.players.admit(player).unwrap();
+
+    let hull = w.sim.store.vehicle.insert(Vehicle { target_id: 14., target_generation: 3., ..Default::default() });
+    let lease = w.sim.store.seat_lease.insert(SeatLease { vehicle: Some(hull), unit: Some(unit), index: 1., ..Default::default() });
+    w.sim.store.unit.get_mut(unit).unwrap().seat = Some(lease);
+    let sight = CameraSight { mount: (14, 3, 1), origin: [4., 6., -10.], direction: [0., 0., 1.] };
+    w.queue_vehicle_sight(player, 1., sight);
+    w.fleet.advance_vehicle_sight(1.);
+
+    let solver = JsWorld::new_in(&mut w, 0);
+    assert_eq!(solver.camera_sight(14., 3., 1), Some((Vector3::new(4., 6., -10.), Vector3::new(0., 0., 1.))));
+    assert!(solver.camera_sight(14., 3., 0).is_none());
+    assert!(solver.camera_sight(14., 4., 1).is_none());
+    w.sim.store.unit.get_mut(unit).unwrap().seat = None;
+    assert!(JsWorld::new_in(&mut w, 0).camera_sight(14., 3., 1).is_none());
+}
+
 // battle/native_human.rs: local human kill_player kills a spawn-protected player.
 #[test]
 fn native_human_kill_player_kills_a_protected_local_player() {

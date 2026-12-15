@@ -62,9 +62,27 @@ impl Lifecycle for Native {
             .expect("spawning Character")
             .human;
         let local = human && self.character == Some(character);
-        let name = match post {
-            SpawnPost::Post(r) => w.sim.store.post.get(r).unwrap().name,
-            SpawnPost::MobilePost(r) => w.sim.store.mobile_post.get(r).unwrap().name,
+        let transport = if !human {
+            super::f4_connections::mission::bot_transport_spawn(w, character)
+        } else if self.exact.is_none() {
+            super::f4_connections::mission::transport_spawn(w, character)
+        } else {
+            None
+        };
+        let yaw = yaw.unwrap_or(0.0);
+        let (name, at, yaw) = if let Some(spawn) = transport {
+            spawn
+        } else {
+            let at = if human && self.exact.is_some() {
+                at
+            } else {
+                super::native_actions::clear_spawn_in(w, at, yaw)?
+            };
+            let name = match post {
+                SpawnPost::Post(r) => w.sim.store.post.get(r).unwrap().name,
+                SpawnPost::MobilePost(r) => w.sim.store.mobile_post.get(r).unwrap().name,
+            };
+            (name, at, yaw)
         };
         let unit = if human {
             f4_factory::player(w,
@@ -74,14 +92,14 @@ impl Lifecycle for Native {
                     class_name: class,
                     post: Some(name),
                     position: at,
-                    yaw: yaw.unwrap_or(0.0),
+                    yaw,
                     local,
                 },
                 services.reborrow(),
             )?
         } else {
             let unit = f4_factory::acquire(w,class, services.reborrow())?;
-            f3::spawn_native_in(w, unit, character, at, yaw.unwrap_or(0.0), services.reborrow());
+            f3::spawn_native_in(w, unit, character, at, yaw, services.reborrow());
             unit
         };
         if let Some(feet) = self.exact.filter(|_| human) {
@@ -99,10 +117,6 @@ impl Lifecycle for Native {
         let u = w.sim.store.unit.get(unit).unwrap();
         let p = u.position();
         let key = F3UnitKey::of(unit, u);
-        let name = match post {
-            SpawnPost::Post(r) => w.sim.store.post.get(r).unwrap().name,
-            SpawnPost::MobilePost(r) => w.sim.store.mobile_post.get(r).unwrap().name,
-        };
         F4SpawnNotice {
             key,
             unit,

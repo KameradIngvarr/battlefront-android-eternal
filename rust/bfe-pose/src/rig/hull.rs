@@ -652,22 +652,20 @@ impl HullRig {
     /// seatView's rig: a turret seat's node, its pivot and up at rest, and
     /// the rider's node.
     fn seat_view(&mut self, index: usize, seat: &SeatDesc, creature: bool) {
-        if index > 0 {
-            match self.named(seat.turret_node_name.as_deref()) {
-                Some(node) => {
-                    let mut pivot = Vector3::default();
-                    self.tree.get_world_position(node, &mut pivot);
-                    let mut q = Quaternion::default();
-                    self.tree.get_world_quaternion(node, &mut q);
-                    let mut up = Vector3::new(0.0, 1.0, 0.0);
-                    up.apply_quaternion(&q);
-                    let s = &mut self.seats[index];
-                    s.turret = Some(node);
-                    s.pivot = pivot;
-                    s.up = up;
-                }
-                None => self.seats[index].pivot = seat.pivot,
-            }
+        // A walker can author an aiming joint in its pilot section (BODY).
+        if let Some(node) = self.named(seat.turret_node_name.as_deref()) {
+            let mut pivot = Vector3::default();
+            self.tree.get_world_position(node, &mut pivot);
+            let mut q = Quaternion::default();
+            self.tree.get_world_quaternion(node, &mut q);
+            let mut up = Vector3::new(0.0, 1.0, 0.0);
+            up.apply_quaternion(&q);
+            let s = &mut self.seats[index];
+            s.turret = Some(node);
+            s.pivot = pivot;
+            s.up = up;
+        } else if index > 0 {
+            self.seats[index].pivot = seat.pivot;
         }
         if let Some(anim) = &seat.pilot_animation {
             let name = match &seat.pilot_position {

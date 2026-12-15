@@ -75,6 +75,7 @@ const UI_REQ_NONE: u8 = 0;
 const UI_REQ_IMPORT_PACK: u8 = 1;
 const UI_REQ_QUIT: u8 = 2;
 const UI_REQ_TOUCH_LAYOUT: u8 = 3;
+const UI_REQ_TOUCH_AIM: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct SendWindow(*mut ndk_sys::ANativeWindow);
@@ -159,6 +160,7 @@ static TOUCH_INPUT: OnceLock<Mutex<SharedTouchInput>> = OnceLock::new();
 static IN_GAMEPLAY: AtomicBool = AtomicBool::new(false);
 static TOUCH_CONTEXT: AtomicU8 = AtomicU8::new(0);
 static TOUCH_SPRINT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TOUCH_AIM_ASSIST: AtomicBool = AtomicBool::new(false);
 static HERO_OFFER: Mutex<String> = Mutex::new(String::new());
 static CONTENT_READY: AtomicBool = AtomicBool::new(false);
 static PAUSED_FLAG: AtomicBool = AtomicBool::new(false);
@@ -1185,6 +1187,7 @@ impl RenderRuntime {
             if self.stick_held.iter().any(|&v| v) {
                 self.stick_held = [false; 4];
             }
+            battle.input.set_touch_move([false; 4]);
             battle.input.set_touch_sprint(None);
             TOUCH_SPRINT_ACTIVE.store(false, Ordering::Release);
             self.fire_primary_held = false;
@@ -1231,11 +1234,11 @@ impl RenderRuntime {
         };
 
         let flight_mode = battle.input.device.flight_mode;
-        let context = battle.input.context();
+        let context = battle.input.context().map(|_| battle.controller_context());
         let swbf2 = context.is_some();
         let in_vehicle = flight_mode
             || matches!(
-                battle.input.context(),
+                context,
                 Some(
                     ControlContext::Vehicle
                         | ControlContext::Turret
@@ -1245,16 +1248,42 @@ impl RenderRuntime {
             || battle.scene.bridge.hud_model.input[HudFrame::VEHICLE] != 0.0
             || battle.scene.bridge.hud_model.input[HudFrame::MOUNT] != 0.0;
 
-        if look_dx.abs() > f32::EPSILON || look_dy.abs() > f32::EPSILON {
+        let aiming = look_dx.abs() > f32::EPSILON || look_dy.abs() > f32::EPSILON;
+        if TOUCH_AIM_ASSIST.load(Ordering::Acquire) && !in_vehicle && (aiming || self.fire_primary_held) {
+            let (x, y) = battle.assist_touch_look(look_dx, look_dy, &self.settings);
+            battle.input.motion(x, y);
+        } else if aiming {
             let look_mult = if in_vehicle { 2.2 } else { 1.0 };
             battle
                 .input
                 .motion((look_dx * look_mult) as f64, (look_dy * look_mult) as f64);
         }
 
-        let desired = map_touch_stick(move_x, move_y, in_vehicle && !flight_mode);
-
-        if desired != self.stick_held {
+        // A press and release can both arrive between two frames. Keep sprint off for that shot.
+        let infantry_firing = context == Some(ControlContext::Infantry) && (
+            self.fire_primary_held || self.fire_secondary_held ||
+            self.queued_actions.iter().any(|&(code, down)|
+                down && matches!(code, ACTION_FIRE_PRIMARY | ACTION_FIRE_SECONDARY))
+        );
+        let ground_stick = if swbf2 {
+            matches!(context, Some(ControlContext::Vehicle | ControlContext::Turret))
+        } else {
+            in_vehicle && !flight_mode
+        };
+        let mut desired = map_touch_stick(move_x, move_y, ground_stick);
+        if matches!(context, Some(ControlContext::Infantry | ControlContext::Jedi))
+            && stick_held && stick_outside && !infantry_firing && desired[0]
+            && move_x.abs() < 0.577 * move_y
+        {
+            // Within the mover's sprint-start cone, keep the digital stick
+            // from reporting full strafe for a small sideways deflection.
+            desired[2..].fill(false);
+        }
+        if swbf2 {
+            // Refresh held directions even if a spawn or overlay cleared input
+            // while the same touch was held.
+            battle.input.set_touch_move(desired);
+        } else if desired != self.stick_held {
             let axis_triggers = if flight_mode {
                 [
                     first_or(&battle.input.device.flight.throttle, InputTrigger::Key(KeyCode::KeyW)),
@@ -1278,12 +1307,6 @@ impl RenderRuntime {
             }
         }
 
-        // A press and release can both arrive between two frames. Keep sprint off for that shot.
-        let infantry_firing = context == Some(ControlContext::Infantry) && (
-            self.fire_primary_held || self.fire_secondary_held ||
-            self.queued_actions.iter().any(|&(code, down)|
-                down && matches!(code, ACTION_FIRE_PRIMARY | ACTION_FIRE_SECONDARY))
-        );
         let forward_ok = match context {
             Some(ControlContext::Infantry | ControlContext::Jedi | ControlContext::Vehicle) =>
                 desired[0] && !desired[1],
@@ -1466,6 +1489,11 @@ impl RenderRuntime {
             std::mem::take(&mut shell.options_ctrl.touch_layout_requested)
         ) {
             PENDING_UI_REQUEST.store(UI_REQ_TOUCH_LAYOUT, Ordering::Release);
+        }
+        if self.shell.as_mut().is_some_and(|shell|
+            std::mem::take(&mut shell.options_ctrl.touch_aim_requested)
+        ) {
+            PENDING_UI_REQUEST.store(UI_REQ_TOUCH_AIM, Ordering::Release);
         }
 
         let Some(egl) = &self.egl else { return };
@@ -2382,6 +2410,15 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeIsTouch
     _class: JClass,
 ) -> jboolean {
     if TOUCH_SPRINT_ACTIVE.load(Ordering::Acquire) { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeSetTouchAimAssist(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+) {
+    TOUCH_AIM_ASSIST.store(enabled != JNI_FALSE, Ordering::Release);
 }
 
 #[no_mangle]

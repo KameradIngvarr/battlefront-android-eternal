@@ -11,6 +11,10 @@ use bfe_sim::{
 };
 use std::{cell::RefCell, rc::Rc};
 pub const COMMANDS: usize = 128;
+/// A correction this far (metres, counting the offset still easing) snaps the drawn body to the prediction.
+pub const SNAP: f64 = 2.5;
+/// The same for a soldier shoved out of a craft made on the pad he stood on: the hull's reach, eased as a push.
+pub const PAD_PUSH_SNAP: f64 = 12.;
 pub type Collision = Rc<RefCell<Box<CollisionOwner>>>;
 
 #[inline(never)]
@@ -463,6 +467,8 @@ pub struct Replay {
     predicted_zoom: Option<f64>,
     life: [f64; 3],
     pub fleet: Box<super::hull_replay::Fleet>,
+    /// A Space battle's craft hulls in the soldier's collision world.
+    craft_hulls: Option<super::space_hulls::CraftHulls>,
     pub space: Option<Box<super::space_receiver::SpacePredictor>>,
     /// An online 2005 battle on the ground: its doors, handed to the receiver when it connects.
     pub(crate) ground_doors: Option<Box<super::ground_doors::GroundDoors>>,
@@ -607,6 +613,16 @@ impl Replay {
         crate::loading_work::checkpoint().await;
         let mut owner = Box::new(ClientPrediction::default());
         owner.configure_actor(&[0.]).map_err(str::to_string)?;
+        // A Space battle's craft hulls join the soldier's world before the fleet sizes its flags and the
+        // replay sizes its collision caches.
+        let space_meta = super::space_receiver::SpaceClientMeta::build(
+            &content.content.battle,
+            Some(&defs),
+            &mut collision.borrow_mut(),
+            installed.world as usize,
+        );
+        let craft_hulls = space_meta.as_ref()
+            .map(|meta| super::space_hulls::CraftHulls::new(&meta.data, &mut collision.borrow_mut(), installed.world));
         let fleet = Box::new(super::hull_replay::Fleet::new(content, &mut collision.borrow_mut(), installed.world)?);
         crate::loading_work::checkpoint().await;
         owner.configure_actor(&[0.]).map_err(str::to_string)?;
@@ -646,12 +662,6 @@ impl Replay {
                 }
             }
         }
-        let space_meta = super::space_receiver::SpaceClientMeta::build(
-            &content.content.battle,
-            Some(&defs),
-            &mut collision.borrow_mut(),
-            installed.world as usize,
-        );
         let space = space_meta.map(|meta| {
             let mut space = Box::new(super::space_receiver::SpacePredictor::new(
                 meta,
@@ -668,6 +678,7 @@ impl Replay {
             ground_doors,
             props,
             fleet,
+            craft_hulls,
             space,
             arsenal,
             mounted,
@@ -915,6 +926,10 @@ impl Replay {
                 return Ok(());
             }
         }
+        // His soldier walks against the craft as the server's does (`space_hulls`).
+        if let (Some(hulls), Some(space)) = (&mut self.craft_hulls, r.space_online.as_deref()) {
+            hulls.place(space, &mut collision_mut(&self.collision), &mut self.fleet.bodies.flags, self.shown_tick);
+        }
         if r.own.remote.is_some() {
             return Ok(());
         }
@@ -1101,6 +1116,8 @@ impl Replay {
             let authority = bfe_sim::client::Swbf2MeleeAuthority {
                 summary_tick: r.swbf2_summary_tick(),
                 melee: display.and_then(|d| d.melee),
+                // His own combo state with his newest correction, the one this frame carries.
+                own: r.swbf2_own_melee(),
                 choked: display.is_some_and(|d| d.choked.is_some()),
                 saber_locked: throw.is_some_and(|t| t.press.is_some() || t.launch.is_some()),
             };
@@ -1119,7 +1136,10 @@ impl Replay {
             if result.actor_words as usize == Soldier::WORDS {
                 let body = Soldier::take(&self.owner.output[result.actor_at as usize..], &[]);
                 if result.check_found {
-                    let note = self.smoother.note(self.shown_position, result.check_position, 2.5);
+                    // A soldier who stood in a pad's place may have been shoved out of a craft made there (the
+                    // game makes it whoever stands there): that correction is drawn as a push, eased, not a snap.
+                    let pushed = self.craft_hulls.as_ref().is_some_and(|hulls| hulls.in_pad_place(self.shown_position, self.shown_tick));
+                    let note = self.smoother.note(self.shown_position, result.check_position, if pushed { PAD_PUSH_SNAP } else { SNAP });
                     self.correction_metres += note.size;
                     if note.size > 0.25 {
                         let d: [f64; 3] = std::array::from_fn(|i| result.check_position[i] - self.shown_position[i]);

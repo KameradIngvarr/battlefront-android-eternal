@@ -50,7 +50,7 @@ struct RemoteSlot {
 /// Rows stay initialized, so shortening a publication cannot drop buffers that
 /// the next publication would have to allocate again.
 pub struct Capture {
-    classes: Vec<u32>, weapon_names: Vec<u32>, posts: Vec<u32>, transport_posts: Vec<u32>, weapons: Vec<u32>, items: Vec<u32>, remotes: Vec<u32>,
+    classes: Vec<u32>, weapon_names: Vec<u32>, posts: Vec<u32>, transport_posts: Vec<u32>, space_transport_posts: Vec<u32>, weapons: Vec<u32>, items: Vec<u32>, remotes: Vec<u32>,
     rows: Vec<WireRecord>, count: usize, known: Vec<Known>, next_known: Vec<Known>,
     item_slots: Vec<ItemSlot>, remote_slots: Vec<RemoteSlot>, remote_order: Vec<usize>, max_entities: usize, max_seats: usize,
     /// Last on-foot `(generation, position, yaw, pitch)` per unit slot for 2005 Space battles.
@@ -73,10 +73,10 @@ pub(crate) fn definitions(values: &[crate::gen::WireStoreDefinition]) -> Result<
 }
 // transportPosts names the authored pad, independently of the hull class
 // currently occupying it. Parse those immutable names once at attachment.
-fn transport_ids(values: &[crate::gen::WireStoreName], strings: &Strings) -> Result<Vec<u32>> {
+fn transport_ids(values: &[crate::gen::WireStoreName], strings: &Strings, prefix: &[u8]) -> Result<Vec<u32>> {
     let mut out = Vec::new();
     for value in values {
-        let name = strings.list.get(value.name.0 as usize).ok_or("invalid transport post name")?; let prefix = b"transport-";
+        let name = strings.list.get(value.name.0 as usize).ok_or("invalid transport post name")?;
         if name.len() <= prefix.len() || !name[..prefix.len()].iter().zip(prefix).all(|(&a, &b)| a == b as u16) { continue; }
         let mut index = 0usize;
         for &c in &name[prefix.len()..] {
@@ -123,7 +123,7 @@ impl Capture {
         for _ in 0..setup.record_capacity {
             rows.push(WireRecord { seats: Some(Vec::with_capacity(setup.seat_capacity as usize)), ..Default::default() });
         }
-        Ok(Self { classes, transport_posts: transport_ids(&setup.posts, strings)?, weapon_names: name_ids(&setup.weapon_names, strings)?, posts: name_ids(&setup.posts, strings)?, weapons: definitions(&setup.weapons)?, items: definitions(&setup.items)?,
+        Ok(Self { classes, transport_posts: transport_ids(&setup.posts, strings, b"transport-")?, space_transport_posts: transport_ids(&setup.posts, strings, b"space-transport-")?, weapon_names: name_ids(&setup.weapon_names, strings)?, posts: name_ids(&setup.posts, strings)?, weapons: definitions(&setup.weapons)?, items: definitions(&setup.items)?,
             remotes: definitions(&setup.remotes)?, rows, count: 0,
             known: Vec::with_capacity(setup.entity_capacity as usize),
             next_known: Vec::with_capacity(setup.entity_capacity as usize),
@@ -157,6 +157,9 @@ impl Capture {
         if !index.is_finite() || index < 0. || index.fract() != 0. || index > 65535. { return None; }
         required(&self.transport_posts, index as u32).ok()
     }
+    pub(crate) fn space_transport_post_id(&self, slot: usize) -> Option<f64> {
+        required(&self.space_transport_posts, slot as u32).ok()
+    }
     pub(crate) fn post_id(&self, name: crate::store::StrId) -> Option<f64> { required(&self.posts, name.0).ok() }
     pub(crate) fn weapon_id(&self, definition: u32) -> Option<f64> { required(&self.weapons, definition).ok() }
     pub(crate) fn remote_id(&self, definition: u32) -> Option<f64> { required(&self.remotes, definition).ok() }
@@ -172,7 +175,10 @@ impl Capture {
         let classes = name_ids(&setup.classes, strings)?; let weapons = definitions(&setup.weapons)?;
         let items = definitions(&setup.items)?; let remotes = definitions(&setup.remotes)?;
         let weapon_names = name_ids(&setup.weapon_names, strings)?; let posts = name_ids(&setup.posts, strings)?;
-        self.transport_posts = transport_ids(&setup.posts, strings)?;
+        let transport_posts = transport_ids(&setup.posts, strings, b"transport-")?;
+        let space_transport_posts = transport_ids(&setup.posts, strings, b"space-transport-")?;
+        self.transport_posts = transport_posts;
+        self.space_transport_posts = space_transport_posts;
         self.classes = classes; self.weapon_names = weapon_names; self.posts = posts; self.weapons = weapons; self.items = items; self.remotes = remotes;
         Ok(())
     }

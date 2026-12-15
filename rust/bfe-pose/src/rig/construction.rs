@@ -38,6 +38,17 @@ fn vector(value: Option<&Value>) -> Option<[f64; 3]> {
     let parts: Vec<f64> = split_space(&text).iter().map(|p| bfe_content::js::string_to_number(p)).collect();
     (parts.len() >= 3 && parts[..3].iter().all(|v| v.is_finite())).then(|| [parts[0],parts[1],parts[2]])
 }
+
+/// The chase boom used by vehicle rendering and by the simulation's sight line.
+/// Explicit zero offsets are valid, including on speeders.
+pub fn vehicle_camera_section(settings: Option<&Value>, flying: bool) -> ([f64; 3], [f64; 3], f64) {
+    let key = |name| settings.and_then(|section| section.get(name));
+    let center = vector(key("TrackCenter")).unwrap_or_else(|| {
+        if flying { vector(key("EyePointOffset")).unwrap_or([0.; 3]) } else { [0., 2., 0.] }
+    });
+    let offset = vector(key("TrackOffset")).unwrap_or(if flying { [0.; 3] } else { [0., 1., 8.] });
+    (center, offset, num(key("TiltValue"), 0.) * DEG)
+}
 // Limits use the first two finite components. The degree conversion stays
 // outside parsing so every caller keeps the JavaScript operation order.
 fn pair(value: Option<&Value>) -> Option<[f64; 2]> {
@@ -152,7 +163,23 @@ pub fn vehicle(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let class_seats = class.get("seats").and_then(Value::as_array).unwrap_or(&[]);
     let seats: Vec<Record> = rig.seats.iter().enumerate().map(|(i,seat)| {
         let definition = class_seats.get(i);
-        let mut view = view(definition.and_then(|s|s.get("settings")),i,desc.flying,input.turn_rate);
+        let settings = definition.and_then(|seat| seat.get("settings"));
+        let mut view = view(settings, i, desc.flying, input.turn_rate);
+        let (center, offset, tilt) = vehicle_camera_section(settings, desc.flying);
+        view["center"] = record!(center);
+        view["offset"] = record!(offset);
+        view["tilt"] = record!(tilt);
+        if i == 0 {
+            let key = |name, hash| setting(settings, name).or_else(|| settings.and_then(|s| s.get(hash)));
+            view["fastFov"] = record!(num(
+                if desc.flying { key("FastFOV", "aaa6d95c") } else { setting(settings, "BoostFOV") },
+                0.0
+            ) * DEG);
+            if desc.flying {
+                view["slowOffset"] = record!(vector(key("SlowOffset", "5dbcabb0")).unwrap_or([0.; 3]));
+                view["fastOffset"] = record!(vector(key("FastOffset", "8d0cfc36")).unwrap_or([0.; 3]));
+            }
+        }
         view["turret"] = record!(seat.turret);
         view["pivot"] = record!(xyz(seat.pivot)); view["up"] = record!(xyz(seat.up));
         view["rider"] = seat.rider.as_ref().map(|r| record!({"anim":r.anim,"clip":r.clip,"ninePose":r.nine_pose,"node":r.node,"shootable":r.shootable})).unwrap_or(Record::Null);

@@ -24,11 +24,42 @@ use bfe_content::value::Value;
 use super::{BodyId, Ground, Hit, Polygon, VehicleWorld};
 use crate::gen::*;
 use crate::store::{Ref, StrId};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use three::{Matrix4, Quaternion, Vector3};
 
 /// FIXED_STEP: a ground hull's substep.
 const FIXED_STEP: f64 = 1.0 / 120.0;
+
+/// The local viewport's center ray, qualified by the occupied hull and seat.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraSight {
+    pub mount: (u32, u32, usize),
+    pub origin: [f64; 3],
+    pub direction: [f64; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlayerSight {
+    player: usize,
+    ray: CameraSight,
+}
+
+impl crate::world::owner::World {
+    pub fn queue_vehicle_sight(&mut self, player: usize, tick: f64, mut sight: CameraSight) {
+        if !tick.is_finite() || !sight.origin.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let mut direction = vec(&sight.direction);
+        if !(0.5..=2.0).contains(&direction.length_sq()) {
+            return;
+        }
+        direction.normalize();
+        sight.direction = v3(&direction);
+        let pending = &mut self.fleet.sight_pending;
+        if pending.len() == 64 { pending.pop_front(); }
+        pending.push_back((tick, PlayerSight { player, ray: sight }));
+    }
+}
 
 /// A ground hull's pose kept in the module: the life it was taken for, the
 /// pose, and its seats' turn rates (seatView's turnRate, the 9-pose's).
@@ -71,6 +102,8 @@ pub(crate) struct Fleet {
     templates: Option<HashMap<String, VehicleTemplate>>,
     defs: Option<HashMap<String, Value>>,
     poses: Vec<Option<Posed>>,
+    sight_pending: VecDeque<(f64, PlayerSight)>,
+    sight_active: Option<(f64, PlayerSight)>,
     clock: Option<f64>,
     bytes: Vec<u8>,
     flight_env: Option<Environment>,
@@ -98,6 +131,20 @@ pub(crate) struct Fleet {
     pub(crate) turret_classes: Vec<String>,
 }
 impl Fleet {
+    pub(crate) fn advance_vehicle_sight(&mut self, tick: f64) {
+        let active = &mut self.sight_active;
+        self.sight_pending.retain(|&(at, sample)| {
+            if at > tick { return true; }
+            if active.is_none_or(|(previous, _)| at >= previous) {
+                *active = Some((at, sample));
+            }
+            false
+        });
+        if active.is_some_and(|(at, _)| tick - at > 12.) {
+            *active = None;
+        }
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             classes: None,
@@ -108,6 +155,8 @@ impl Fleet {
             templates: None,
             defs: None,
             poses: Vec::new(),
+            sight_pending: VecDeque::new(),
+            sight_active: None,
             clock: None,
             bytes: Vec::new(),
             flight_env: None,
@@ -758,6 +807,36 @@ impl<'w, 'a> JsWorld<'w, 'a> {
 }
 
 impl VehicleWorld for JsWorld<'_, '_> {
+    fn seat_first_person(&self, unit: Ref<crate::gen::Unit>) -> bool {
+        self.world_ctx.sim.store.unit.get(unit).is_some_and(|rider| rider.combat.first_person)
+    }
+
+    fn camera_sight(&self, id: f64, generation: f64, seat: usize) -> Option<(Vector3, Vector3)> {
+        let world = &self.world_ctx;
+        let (_, sight) = world.fleet.sight_active?;
+        if sight.ray.mount != (id as u32, generation as u32, seat) {
+            return None;
+        }
+        let player = world.input.players.pool.get(sight.player)?;
+        let handle = player.character.as_ref()?;
+        let unit = crate::battle::f4_connections::wire_view_in(&world.battle, &world.sim.store, handle)?.unit?;
+        let unit = world.sim.store.unit.get(unit)?;
+        let lease = world.sim.store.seat_lease.get(unit.seat?)?;
+        let hull = world.sim.store.vehicle.get(lease.vehicle?)?;
+        if lease.released || hull.target_id != id || hull.target_generation != generation || lease.index as usize != seat {
+            return None;
+        }
+        Some((vec(&sight.ray.origin), vec(&sight.ray.direction)))
+    }
+
+    fn cast_weapon_sight(&mut self, origin: &Vector3, direction: &Vector3, far: f64, ignore: BodyId) -> Option<Hit> {
+        let world = &mut *self.world_ctx;
+        world.fleet.collision.as_mut()?.cast_masked_in(
+            &mut world.collision.state, world.movement.flags_mut(), origin, direction, far,
+            Some(ignore), bfe_content::collision::mask::ORDNANCE,
+        )?
+    }
+
     // VehiclesWorld's spatial queries share the battle's native kernel. No
     // query round-trip can interleave a stale JavaScript collider mirror.
     fn cast(&mut self, origin: &Vector3, direction: &Vector3, far: f64, ignore: Option<BodyId>) -> Option<Hit> { let world_ctx = &mut *self.world_ctx;
@@ -1154,7 +1233,7 @@ impl Fleet {
         let model = def.get("model").and_then(Value::as_str)?;
         let template = templates.get(model)?;
         // Only the pose is kept: the probes do not matter here.
-        let source = super::build::HullSource { name, def, template, slot: 0, slot_matrix: &[0.0; 16], swbf2: false };
+        let source = super::build::HullSource { name, def, template, slot: 0, slot_matrix: &[0.0; 16], camera_sections: None, swbf2: false };
         let (hull, extras) = super::build::build(&source, 0, Ref::default(), 0);
         Some((hull.pose?, extras.seat_turn_rates))
     }
@@ -1214,5 +1293,24 @@ mod robustness_tests {
         world.enable_body(u32::MAX, true);
         assert!(!world.body_enabled(u32::MAX));
         assert!(world.cast(&position, &velocity, 1.0, Some(u32::MAX)).is_none());
+    }
+
+    #[test]
+    fn camera_sight_is_applied_at_its_input_tick_and_expires_without_updates() {
+        let mut fleet = Fleet::new();
+        let ray = CameraSight {
+            mount: (14, 3, 1), origin: [0., 6., -10.], direction: [0., 0., 1.],
+        };
+        let first = PlayerSight { player: 1, ray };
+        let second = PlayerSight { ray: CameraSight { origin: [0., 4., -5.], ..ray }, ..first };
+        fleet.sight_pending.extend([(23., second), (20., first)]);
+        fleet.advance_vehicle_sight(19.);
+        assert!(fleet.sight_active.is_none());
+        fleet.advance_vehicle_sight(20.);
+        assert_eq!(fleet.sight_active, Some((20., first)));
+        fleet.advance_vehicle_sight(23.);
+        assert_eq!(fleet.sight_active, Some((23., second)));
+        fleet.advance_vehicle_sight(36.);
+        assert!(fleet.sight_active.is_none());
     }
 }

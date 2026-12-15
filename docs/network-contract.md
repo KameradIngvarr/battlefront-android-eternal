@@ -19,7 +19,7 @@ world. Its readiness state carries the validated contract to the LAN listener,
 master listing, transport hello and game session. Health checks (`/healthz`)
 inspect the advertised contract as well as process liveness.
 
-The current engine requires `bfe-sim-43`, adapter ABI 4, and own-player
+The current engine requires `bfe-sim-48`, adapter ABI 4, and own-player
 correction schema 11. The server sends the verified entity registry followed by
 a `snapshot-delta-v1` welcome and starts the shared snapshot publisher directly.
 Local and remote worlds use the same records and the same snapshot codec
@@ -60,6 +60,8 @@ presentation omits default-valued fields and cannot overwrite own replay state.
 Input and own-correction view ticks retain their fractional part. Hit-history
 interpolates same-life poses without crossing death or teleport boundaries;
 projectile catch-up retains the existing 48-tick limit and checks current walls.
+The dedicated server can impose a shorter per-player view window at input
+resolution. See [Dedicated server fair play](dedicated-fair-play.md).
 Bolt launch/terminal payloads are 130/82 bytes: fractional float64 launch time,
 integer execution tick, and primary/secondary channel identity. Prediction matches
 sound, every pellet and its impact by channel and execution tick. Old clients must
@@ -260,8 +262,8 @@ bottom and set down on the deck, not on struts or beams, however full the
 hangar. The battle and the player's own prediction now ask one
 function each for when guns are held, when fire ends a sprint, when a zoom
 ends, when a press waits and what a weapon switch selects (no behaviour
-change). A `bfe-sim-41` peer got the update message. This release keeps
-protocol 5 and uses `bfe-sim-43`: a 2005 soldier passes over a start hub whose
+change). A `bfe-sim-41` peer got the update message. The release after it
+(Preview 458) kept protocol 5 and used `bfe-sim-43`: a 2005 soldier passes over a start hub whose
 best route runs back along the corridor he stands in and steps round a wall's
 corner his way clips (only onto floor within a step of his own, sampled every
 0.8 m, with the way on checked for drops), an Enhanced 2005 flag guard with no
@@ -270,12 +272,58 @@ enemy in his fight for 15 s at the flag joins the attack (one guard at a time,
 2004 battle started without the spawn screen lifts the player's first life off
 a buried point as it lifts every later one, and a 2004 droideka, a bot's or a
 player's, passes over a spawn point a parked vehicle's hull covers. A
-`bfe-sim-42` peer gets the update message. No record kind is added.
-Update clients and dedicated servers together. A 2004 battle publishes and exchanges
-what it did under `bfe-sim-29` and protocol 3: the same input tables,
-numeric adapter and decoder, the same snapshot and own-correction bytes, the
-same hellos, announcements and `/info` apart from the two version values, and
-the same admission on any rotation. A 2005 match names itself and its record
+`bfe-sim-42` peer got the update message. The release after it (Preview 460)
+kept protocol 5 and used `bfe-sim-44`: a 2005 overdraw leaves a soldier's energy below zero, down to
+minus his class's dearest single charge (the own correction already carries
+energy as a signed value from the class's floor); a space fighter off its
+launch path neither dives nor boosts for 4 s; 2005 flag defenders split between
+the flag and its stand and walk the game's defend order (an approach 2 to 5 m
+from what they defend, patrols of 15 m), and the Enhanced quiet guard's clock
+runs wherever that walk keeps him; and a 2005 destroy order keeps its course and
+shoots on the move. At a rotation the server's `/info` keeps answering through
+the next battle's load, with the battle before's answer in a loading state
+(`"state": "loading"`, `next` and `loadingMap` naming the battle that loads; see
+[native-server.md](native-server.md)); a ready server's answer is unchanged. A
+`bfe-sim-43` peer got the update message; no record kind was added. The
+release after it (Preview 462) kept protocol 5 and used `bfe-sim-45`: with the hold-to-block setting
+a 2005 hero's block let go lasts the original's minimum, a held block always
+keeps the guard, and every way out of a guard drops a block press made in it;
+and the player's own prediction takes a held guard's clock from the server's
+corrections. It added optional record kind 38, a hero's whole combo state at
+the tick of his own correction (its state, its clocks, and the buttons held and
+the presses, taps and holds still waiting in it), carried in his own datagram
+only (24 to 122 bytes, sent while it changes; see
+[network-two-games.md](network-two-games.md), "Hero combo record"). Protocol 5, adapter ABI 4, own-player correction schema 11 and
+the shared combat display (kind 5) are unchanged: a reader that does not know
+kind 38 skips it, and a server that does not name it sends none. A reader
+since that release refuses an own correction for a soldier slot outside the
+battle. A `bfe-sim-44` peer got the update message. The release after it
+(Preview 464) kept protocol 5 and used `bfe-sim-46`: a 2005 hangar's vehicle spawn holds its time
+only while a craft it made itself still sits in its spawn box, and counts on
+from there instead of starting it again; another spawn's craft in the place
+neither holds nor restarts its time, and its new craft is made the first tick
+the place is clear of that craft (never inside it); and in Enhanced a craft
+whose time is up waits up to 2 s for a player's soldier standing in its place (see
+[vehicles.md](vehicles.md)). No record kind was added. A `bfe-sim-45` peer got
+the update message. The following release kept protocol 5 and used `bfe-sim-47`. A
+2005 walker's walk clips no longer move the nodes its guns turn and slide (each
+section's turret, aimer and barrel node), which start from the model's own rest
+pose and move only with the aim and the recoil, so the AT-TE's main cannon sits
+on its turret and fires from there, and the AT-AT's head and chin guns face
+forward; and a power-up is taken when it touches the taker's own collision body
+(a soldier's or droideka's by posture), not the narrower body that rounds hit,
+so one resting against a wall can be picked up. No record kind was added. A
+`bfe-sim-46` peer got the update message.
+
+**Dedicated server fair play fix for 2004 and 2005.** `bfe-sim-48` keeps
+protocol 5, the input tables, adapter, decoder, record layouts and own
+correction format. The dedicated host owns action timing and random draws,
+can limit view age and sampled aim, and restricts snapshot contents per
+recipient. A private `player-report` event uses the existing reliable JSON lane.
+The 2004 source traffic limit now matches 2005. A `bfe-sim-47` peer gets the
+update message. Update clients and dedicated servers together.
+
+A 2005 match names itself and its record
 revisions in a `battle` descriptor in the signed server hello, and a joining
 client names the match it asks for and the revisions it implements; a client
 that lacks a required revision is refused for that match alone. Every 2005

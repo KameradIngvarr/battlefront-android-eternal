@@ -746,7 +746,8 @@ internal class TouchOverlayView(
         val moveX = nx * mag
         val moveY = -ny * mag
         if (dist <= stickRadius) stickHasBeenInside = true
-        stickOutside = stickHasBeenInside && dist > stickRadius
+        val onFoot = activeSeat == TouchSeat.INFANTRY || activeSeat == TouchSeat.JEDI
+        stickOutside = (onFoot || stickHasBeenInside) && dist > stickRadius
         BfeNative.nativeGameplayMove(moveX, moveY, true, stickOutside)
     }
 

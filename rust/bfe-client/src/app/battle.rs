@@ -245,6 +245,121 @@ impl OnlineAdmission {
     }
 }
 
+/// A join's error when the player leaves the loading screen while it waits on the server
+/// (Escape or the controller's back): the shell is already back at the server list.
+pub(crate) const JOIN_CANCELLED: &str = "The join was cancelled.";
+
+/// Waits `total` in short slices: false as soon as `cancelled` is set.
+fn wait_unless_cancelled(cancelled: &std::sync::atomic::AtomicBool, total: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + total;
+    loop {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+    }
+}
+
+/// A join's preparation over its direct `targets` (`prepare`: `online::info::prepare_for_role`
+/// for one target), each in turn. A server changing battle or restarting may not answer for a
+/// moment: while every target fails that way, try again for up to ten seconds. The first error
+/// from a server that answered explains more than an unreachable address does. A reply naming a
+/// battle this build will not join ends the join: the server's other addresses name the same
+/// battle. A server whose battle is over (end table) names the next battle (`next_of`, told
+/// once to `announced`), and a server loading its next battle answers with the battle before in
+/// its loading state: in both the join waits until that battle runs and joins it (up to 90 s),
+/// rather than load the finished battle and be turned away. `cancelled` (the player left the
+/// loading screen) is checked before every target and through every wait, in 50 ms slices: the
+/// join ends at once with [`JOIN_CANCELLED`].
+pub(crate) fn join_targets<R>(
+    targets: &[String],
+    cancelled: &std::sync::atomic::AtomicBool,
+    mut prepare: impl FnMut(&str) -> Result<R, crate::online::info::PrepareError>,
+    next_of: impl Fn(&R) -> Option<String>,
+    mut announced: impl FnMut(&str),
+) -> Result<(String, R), String> {
+    use crate::online::info::{loading, transient, unreachable, PrepareError};
+    use std::time::{Duration, Instant};
+    let pause = Duration::from_millis(500);
+    let mut started = Instant::now();
+    let mut between: Option<Instant> = None;
+    let mut failure: Option<(bool, String)> = None;
+    'rounds: loop {
+        let mut retry = true;
+        for target in targets {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(JOIN_CANCELLED.into());
+            }
+            match prepare(target) {
+                Ok(ready) => {
+                    if let Some(next) = next_of(&ready) {
+                        let since = *between.get_or_insert_with(|| {
+                            eprintln!("online join: {target} is between battles; waiting for the next one");
+                            announced(&next);
+                            Instant::now()
+                        });
+                        if since.elapsed() < Duration::from_secs(90) {
+                            started = Instant::now();
+                            if !wait_unless_cancelled(cancelled, pause) {
+                                return Err(JOIN_CANCELLED.into());
+                            }
+                            continue 'rounds;
+                        }
+                    }
+                    eprintln!("online join: {target} answered");
+                    return Ok((target.clone(), ready));
+                }
+                Err(PrepareError::Refused(error)) => {
+                    eprintln!("online join: {target}: {error}");
+                    return Err(error);
+                }
+                // A server loading its next battle answers with the battle before: wait for the
+                // next one as for a battle announced next, and say so if it takes too long.
+                Err(PrepareError::Failed(error)) if loading(&error) => {
+                    let since = *between.get_or_insert_with(|| {
+                        eprintln!("online join: {target} is loading its next battle; waiting for it");
+                        Instant::now()
+                    });
+                    if since.elapsed() < Duration::from_secs(90) {
+                        started = Instant::now();
+                        if !wait_unless_cancelled(cancelled, pause) {
+                            return Err(JOIN_CANCELLED.into());
+                        }
+                        continue 'rounds;
+                    }
+                    eprintln!("online join: {target}: {error}");
+                    retry = false;
+                    failure = Some((true, error));
+                }
+                Err(PrepareError::Failed(error)) => {
+                    eprintln!("online join: {target}: {error}");
+                    retry &= transient(&error);
+                    let answered = !unreachable(&error);
+                    if failure.as_ref().is_none_or(|(had, _)| answered && !had) {
+                        failure = Some((answered, error));
+                    }
+                }
+            }
+        }
+        if !retry || started.elapsed() >= Duration::from_secs(10) {
+            break;
+        }
+        if !wait_unless_cancelled(cancelled, pause) {
+            return Err(JOIN_CANCELLED.into());
+        }
+    }
+    let error = failure.map(|(_, e)| e).unwrap_or_default();
+    Err(if transient(&error) {
+        "The server did not answer: it may be changing battle or restarting. Try again in a moment.".to_string()
+    } else {
+        error
+    })
+}
+
 /// The scene of the battle a join plays: a 2004 battle's from the content
 /// root and its query, as released; a 2005 battle's by the 2005 loader from
 /// the 2005 content folder and its content query, reading the files the
@@ -905,7 +1020,7 @@ impl LiveSpawnPort {
         // Populate command posts and their world-space `[x, y, z]` coordinates.
         let mut posts = Vec::new();
         let mut post_ids = Vec::new();
-        for pm in post_meta {
+        for pm in post_meta.iter().filter(|meta| !meta.name.starts_with("space-transport-")) {
             let owner = pm.team;
             posts.push(SpawnPostEntry {
                 name: pm.name.clone(),
@@ -1023,7 +1138,8 @@ impl LiveSpawnPort {
             self.teams[0].reinforcements = teams[1][0].round() as i32;
             self.teams[1].reinforcements = teams[2][0].round() as i32;
         }
-        for (i, pm) in post_meta.iter().enumerate() {
+        self.sync_space_spawn_posts(post_meta);
+        for (i, pm) in post_meta.iter().take_while(|meta| !meta.name.starts_with("space-transport-")).enumerate() {
             if let Some(p) = self.posts.get_mut(i) {
                 p.owner = pm.team;
                 p.position = pm.position;
@@ -1032,6 +1148,23 @@ impl LiveSpawnPort {
                     p.display_name = pm.display_name.to_ascii_uppercase();
                 }
             }
+        }
+    }
+    fn sync_space_spawn_posts(&mut self, post_meta: &[HudPostMeta]) {
+        if let Some(first) = self.posts.iter().position(|post| post.name.starts_with("space-transport-")) {
+            self.posts.truncate(first);
+            self.post_ids.truncate(first);
+        }
+        for meta in post_meta.iter().filter(|meta| meta.active && meta.name.starts_with("space-transport-")) {
+            self.posts.push(SpawnPostEntry {
+                name: meta.name.clone(),
+                display_name: meta.display_name.clone(),
+                position: meta.position,
+                owner: meta.team,
+                eligible: true,
+                vehicles: Vec::new(),
+            });
+            self.post_ids.push(meta.id);
         }
     }
 }
@@ -1072,6 +1205,7 @@ impl SpawnPort for LiveSpawnPort {
         self.posts
             .iter()
             .enumerate()
+            .filter(|(_, post)| !post.name.starts_with("space-transport-") || (post.eligible && post.owner == team))
             .map(|(i, p)| {
                 let mut e = p.clone();
                 e.eligible = p.eligible && if self.spawn_eligibility.valid && self.spawn_eligibility.team == team {
@@ -1671,6 +1805,8 @@ pub struct BattleController {
     pub overlay_was_active: bool,
     /// Last synced `settings.interface.revision` for zero-allocation binding/flight updates.
     pub settings_revision: u64,
+    #[cfg(target_os = "android")]
+    deployment_graphics: Option<u64>,
     /// Whether the window's own state (no interface over the battle) lets this frame draw straight into the window.
     pub direct_allowed: bool,
     /// True when `Shift` or `Ctrl` is held (`overlayChord` guard for `Backquote`).
@@ -2054,12 +2190,15 @@ impl BattleController {
 
     /// Reads and verifies server metadata and content on the loading worker.
     /// GL resource construction and connection presentation happen in open_online.
+    /// `cancelled`: set when the player leaves the loading screen (Escape or the controller's back);
+    /// the join's waits on the server end at once with [`JOIN_CANCELLED`].
     pub fn prepare_online(
         content_dir: &Path,
         launch: MultiplayerLaunch,
         server_address: Option<String>,
         settings: &AppSettingsStore,
         textures:crate::scene::TextureOptions,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
         mut on_map: impl FnMut(GameFamily, &str),
     ) -> Result<OnlineAdmission, String> {
         // A listing that names a game this build cannot play (or two games) is refused before
@@ -2119,22 +2258,11 @@ impl BattleController {
             });
         }
 
-        // Probe `/info` and prepare the authenticated endpoint (`online::info::prepare`), trying
-        // each target in turn. A server changing battle or restarting may not answer for a moment:
-        // while every target fails that way, try again for up to ten seconds. The first error from
-        // a server that answered explains more than an unreachable address does. A reply naming
-        // a battle this build will not join ends the join: the server's other addresses name
-        // the same battle.
-        // A server whose battle is over (end table) names the next battle: wait until it runs
-        // that one and join it, rather than load the finished battle and be turned away.
-        let mut started = std::time::Instant::now();
-        let mut between: Option<std::time::Instant> = None;
-        let mut failure: Option<(bool, String)> = None;
-        let mut admitted = None;
-        'rounds: loop {
-            let mut retry = true;
-            for target in &targets {
-                match crate::online::info::prepare_for_role(
+        let (target, (server_info, mut selection, endpoint)) = join_targets(
+            &targets,
+            &cancelled,
+            |target| {
+                crate::online::info::prepare_for_role(
                     target,
                     content_dir,
                     &id_path,
@@ -2143,57 +2271,16 @@ impl BattleController {
                     launch.listed_identity(),
                     launch.spectate,
                     gate,
-                ) {
-                    Ok(ready) => {
-                        if let Some(next) = &ready.0.next {
-                            let since = *between.get_or_insert_with(|| {
-                                eprintln!("online join: {target} is between battles; waiting for the next one");
-                                if let Ok(next) = crate::online::selection::Selection::announced(&next.query) {
-                                    on_map(next.family, &next.map);
-                                }
-                                std::time::Instant::now()
-                            });
-                            if since.elapsed() < std::time::Duration::from_secs(90) {
-                                started = std::time::Instant::now();
-                                std::thread::sleep(std::time::Duration::from_millis(500));
-                                continue 'rounds;
-                            }
-                        }
-                        eprintln!("online join: {target} answered");
-                        on_map(ready.1.family, &ready.1.map);
-                        admitted = Some((target.clone(), ready));
-                        break 'rounds;
-                    }
-                    Err(crate::online::info::PrepareError::Refused(error)) => {
-                        eprintln!("online join: {target}: {error}");
-                        return Err(error);
-                    }
-                    Err(crate::online::info::PrepareError::Failed(error)) => {
-                        eprintln!("online join: {target}: {error}");
-                        retry &= crate::online::info::transient(&error);
-                        let answered = !crate::online::info::unreachable(&error);
-                        if failure.as_ref().is_none_or(|(had, _)| answered && !had) {
-                            failure = Some((answered, error));
-                        }
-                    }
+                )
+            },
+            |ready| ready.0.next.as_ref().map(|next| next.query.clone()),
+            |next| {
+                if let Ok(next) = crate::online::selection::Selection::announced(next) {
+                    on_map(next.family, &next.map);
                 }
-            }
-            if !retry || started.elapsed() >= std::time::Duration::from_secs(10) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        let (target, (server_info, mut selection, endpoint)) = match admitted {
-            Some(ready) => ready,
-            None => {
-                let error = failure.map(|(_, e)| e).unwrap_or_default();
-                return Err(if crate::online::info::transient(&error) {
-                    "The server did not answer: it may be changing battle or restarting. Try again in a moment.".to_string()
-                } else {
-                    error
-                });
-            }
-        };
+            },
+        )?;
+        on_map(selection.family, &selection.map);
 
         // A battle on a server's mod map reads the player's copy of that mod.
         let root = crate::online::info::session_root(content_dir, &server_info, &selection);
@@ -2486,6 +2573,8 @@ impl BattleController {
             launcher_started: false,
             overlay_was_active: true,
             settings_revision: u64::MAX,
+            #[cfg(target_os = "android")]
+            deployment_graphics: None,
             direct_allowed: false,
             modifiers_shift_or_ctrl: false,
             modifiers_chat: false,
@@ -2979,6 +3068,31 @@ impl BattleController {
             return;
         }
         crate::loading_work::finish(self.apply_settings(settings));
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_deployment_graphics(&mut self, settings: &AppSettingsStore) -> Result<(), String> {
+        let deployment = self.scene.spectator.is_none() && self.spawn_page_shown();
+        let graphics = &settings.interface;
+        let revision = deployment.then_some(graphics.revision);
+        if revision == self.deployment_graphics {
+            return Ok(());
+        }
+        self.sync_input_settings(settings);
+        let base = graphics.get_f64("renderScale");
+        let limit = graphics.get_string("frameLimit").parse().unwrap_or(0.0);
+        let target = graphics.get_string("dynamicResolution").parse().unwrap_or(0.0);
+        let upscaler = graphics.get_string("upscaler");
+        self.scene.set_resolution(if deployment { base.min(0.65) } else { base },
+                                  if deployment { 0.0 } else { target }, limit)?;
+        self.scene.set_post_effects(
+            !deployment && graphics.get_bool("bloom"),
+            !deployment && graphics.get_bool("bloomSwbf2"),
+            !deployment && graphics.get_bool("softFocus"),
+            if deployment { "bilinear" } else { &upscaler },
+        )?;
+        self.deployment_graphics = revision;
+        Ok(())
     }
 
     /// Applies the settings that changed since the last call. Outside loading
@@ -3492,7 +3606,8 @@ impl BattleController {
             facts.team_ours = own == 0 || own == pick.team;
             // A battle that hides its posts (Capture the Flag) places him itself.
             if !o.posts_hidden && !self.spawn_port.posts.is_empty() {
-                facts.post_ours = self.post_open(pick.team, pick.post_idx);
+                facts.post_ours = self.spawn_port.post_ids.iter().position(|&id| id == usize::from(pick.post_reg_id))
+                    .is_some_and(|index| self.post_open(pick.team, index));
                 facts.any_post = (0..self.spawn_port.posts.len()).any(|i| self.post_open(pick.team, i));
             }
         }
@@ -3539,7 +3654,8 @@ impl BattleController {
             }
             spawn_answer::Act::Repost(lost) => {
                 // The post he picked was lost: his team's nearest post to it.
-                let from = self.spawn_port.posts.get(lost.post_idx).map_or([0.0; 3], |p| p.position);
+                let from = self.spawn_port.posts.iter().find(|post| post.name == lost.post_name)
+                    .map_or([0.0; 3], |post| post.position);
                 let distance = |p: [f64; 3]| (p[0] - from[0]).powi(2) + (p[2] - from[2]).powi(2);
                 let Some(index) = (0..self.spawn_port.posts.len())
                     .filter(|&i| self.post_open(lost.team, i))
@@ -3639,16 +3755,33 @@ impl BattleController {
     fn controller_assist(&self) -> Option<(crate::input::controller::assist::Assist, u32)> {
         let pad = &self.input.controller;
         if !pad.tuning.assist || !matches!(pad.seat, Some((_, ControlContext::Infantry | ControlContext::Jedi))) { return None; }
+        self.visible_enemy_assist(pad.moving(), false)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn assist_touch_look(&self, x: f32, y: f32, settings: &AppSettingsStore) -> (f64, f64) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        if self.controller_context() != ControlContext::Infantry {
+            return (x, y);
+        }
+        let Some((assist, _)) = self.visible_enemy_assist(true, true) else { return (x, y) };
+        let scale = settings.interface.mouse_scale().clamp(0.01, 2.0);
+        let sign = if settings.player.shell.invert_y { -1.0 } else { 1.0 };
+        (x * (1.0 - assist.slowdown) + assist.follow[0] / scale,
+         y * (1.0 - assist.slowdown) + assist.follow[1] * sign / scale)
+    }
+
+    fn visible_enemy_assist(&self, moving: bool, instant_only: bool) -> Option<(crate::input::controller::assist::Assist, u32)> {
         let (receiver, replay, local) = match &self.authority {
             BattleAuthority::InstantAction { receiver, replay, .. } => (&**receiver, &**replay, true),
-            BattleAuthority::Online { client, .. } if client.pad_aim_assist => (&*client.receiver, &*client.replay, false),
+            BattleAuthority::Online { client, .. } if !instant_only && client.pad_aim_assist => (&*client.receiver, &*client.replay, false),
             _ => return None,
         };
         let resources = self.scene.online.as_ref()?;
         let (enemy, target) = resources.hud.controller_enemy()?;
         let (origin, facing) = resources.aim_ray(receiver, replay)?;
         receiver.record(enemy.kind, f64::from(enemy.key.0), f64::from(enemy.key.1))?;
-        let assist = crate::input::controller::assist::Assist::for_target(origin, facing, target, pad.moving(), local)?;
+        let assist = crate::input::controller::assist::Assist::for_target(origin, facing, target, moving, local)?;
         resources.shot_aim.borrow().clear_to_unit(origin, target, receiver.own.id as u32, enemy.key.0).then_some((assist, enemy.key.0))
     }
 
@@ -3713,6 +3846,10 @@ impl BattleController {
         }
         let elapsed_dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.frame_seconds += elapsed_dt;
+        #[cfg(target_os = "android")]
+        if let Err(error) = self.sync_deployment_graphics(settings) {
+            eprintln!("deployment graphics: {error}");
+        }
         let frame_timer=self.scene.bridge.r.core.profile.clock();
         self.scene.resolution_frame_begin();
         let dt = dt.clamp(0.0, 0.1);
@@ -4059,6 +4196,7 @@ impl BattleController {
                         flight,
                         view_tick: crate::online::clock::rendered_tick(receiver.clock.shown, receiver.latest),
                         fire_aim,
+                        vehicle_sight: None,
                         flight_mode: receiver.uses_flight_controls(),
                     });
                 }
@@ -4398,7 +4536,7 @@ impl BattleController {
             }
         } else if overlay_active {
             self.sync_ports_cold(&settings.player.profile_name);
-            self.update_and_build_overlays(dt);
+            self.update_and_build_overlays(dt, settings.interface.get_bool("spawnMapPreview"));
         } else {
             self.scene.bridge.hud_model_update();
             self.scene.bridge.hud_model.build(0);
@@ -4431,7 +4569,7 @@ impl BattleController {
         self.scene.vehicle_motion(motion.0,motion.1,dt)?;
         // The pause menu just opened: what the battle is at this moment goes into a bug report,
         // should the player send one, with a small picture of the frame behind the menu.
-        if self.bug.opened(self.pause_menu.open_events) {
+        if !cfg!(target_os = "android") && self.bug.opened(self.pause_menu.open_events) {
             let moment = self.bug_moment();
             self.bug.set_moment(moment);
         }
@@ -4442,7 +4580,7 @@ impl BattleController {
         let pause_visual = self.pause_menu.is_open || pause_blur > 0.005;
         super::bench::apply_view(&mut view);
         self.scene.set_direct(self.direct_allowed && !overlay_active && !pause_visual && !page_spawn && !page_score);
-        let behind=if spawn_full {self.page_battle.backdrop()} else {super::page_battle::Backdrop::Draw};
+        let behind=if spawn_full || (page_spawn && !settings.interface.get_bool("spawnMapPreview")) {self.page_battle.backdrop()} else {super::page_battle::Backdrop::Draw};
         // Instant Action's world stands still behind the pause menu: its
         // filtered frame is drawn once and shown again once the 0.25 s open
         // blur reaches full strength, until something changes it.
@@ -4585,7 +4723,7 @@ impl BattleController {
     /// 3. **`ScoreboardController` (`scoreboard_ctrl.model.is_open()`)**: Builds the base
     ///    combat HUD, updates the scoreboard controller, and composites `draw_under` +
     ///    `draw_over` (`Table`, `Details`, or `Awards` page) onto `hud_model.batch`.
-    fn update_and_build_overlays(&mut self, dt: f64) {
+    fn update_and_build_overlays(&mut self, dt: f64, map_preview: bool) {
         let fh = self.scene.bridge.hud_model.fonts[0].height;
         self.scene.bridge.hud_model.input[H::HEIGHT] = self.height;
         self.scene.bridge.hud_model.input[H::ASPECT] = self.aspect;
@@ -4626,7 +4764,9 @@ impl BattleController {
                 false,
                 &mut self.scene.bridge.hud_model.input,
             );
-            if self.page_battle.spawn {super::page_battle::PageBattle::map_team(&mut self.scene.bridge.hud_model,self.spawn_ctrl.model.team);}
+            if self.page_battle.spawn || self.authority.family() == GameFamily::Swbf1 {
+                super::page_battle::PageBattle::map_team(&mut self.scene.bridge.hud_model, self.spawn_ctrl.model.team);
+            }
             self.scene.bridge.hud_model_update();
             // Put away for the wave: only the page's count (Slint) shows over the battle, no HUD of the page.
             if self.page_battle.spawn && !self.spawn_page_shown() {
@@ -4636,7 +4776,7 @@ impl BattleController {
             if self.page_battle.spawn {
                 let status = super::slint_battle::spawn_battle_status(self);
                 self.page_battle.scale=self.size[0] as f64/self.page_size[0].max(1) as f64;
-                self.page_battle.update(dt,&self.spawn_ctrl.model,&self.spawn_port,self.page_size,&self.pause_page.theme,status.countdown.is_some(),self.player_spawns == 0,self.spawn_ctrl.view.map_proj);
+                self.page_battle.update(dt,&self.spawn_ctrl.model,&self.spawn_port,self.page_size,&self.pause_page.theme,status.countdown.is_some(),self.player_spawns == 0,self.spawn_ctrl.view.map_proj,map_preview);
                 self.page_battle.map_texture(&mut self.scene,&self.spawn_ctrl.view,self.height);
                 self.scene.bridge.hud_model.batch.begin();
                 super::slint_battle::sync_spawn_hotspots(self);
@@ -5638,6 +5778,52 @@ fn apply_change_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // A join waiting on a server that loads its next battle (every reply in the loading state)
+    // ends at once when the player leaves the loading screen (the flag Escape or the controller's
+    // back sets), not at the wait's 90 s bound.
+    #[test]
+    fn a_join_waiting_on_a_server_loading_its_next_battle_ends_at_once_when_left() {
+        use bfe_transport::layout::network_contract as contract;
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let body = serde_json::json!({"id": "ab".repeat(32), "protocol": contract::PROTOCOL, "profile": contract::PROFILE,
+            "simulation": contract::SIMULATION, "content": "c", "query": "?map=nab2", "state": "loading",
+            "next": {"query": "?map=kas2&match=ab", "delayMs": 0}, "loadingMap": "kas2"}).to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let (mut request, mut n) = ([0u8; 1024], 0);
+                while !request[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut request[n..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(got) => n += got,
+                    }
+                }
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let leave = std::sync::Arc::clone(&cancelled);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            leave.store(true, Ordering::Release);
+        });
+        // No library and no identity here: a join that went past the loading reply would fail on them.
+        let root = std::env::temp_dir().join("bfe-join-cancel-absent");
+        let started = std::time::Instant::now();
+        let result = join_targets(
+            &[address],
+            &cancelled,
+            |target| crate::online::info::prepare_for_role(target, &root, &root.join("identity"), "Pilot", None, None, false, bfe_family::Gate::BUILT),
+            |ready| ready.0.next.as_ref().map(|next| next.query.clone()),
+            |_| {},
+        );
+        assert_eq!(result.err().as_deref(), Some(JOIN_CANCELLED));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "left after {:?}", started.elapsed());
+    }
+
     #[test]
     fn controls_follow_the_owned_class_and_occupied_seat() {
         use bfe_presentation::network_layout::net_kind;
@@ -6323,7 +6509,8 @@ mod family_tests {
             };
             let textures = crate::scene::TextureOptions { compressed: false, max_size: 0, capabilities: 0 };
             let root = std::path::Path::new("/nonexistent/content");
-            let prepared = BattleController::prepare_online(root, launch, None, &settings, textures, |_, _| {});
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let prepared = BattleController::prepare_online(root, launch, None, &settings, textures, cancelled, |_, _| {});
             if sits_out {
                 let admission = prepared.unwrap_or_else(|refused| panic!("{refusing}: {refused}"));
                 assert!(admission.sit_out(None).is_ok(), "{refusing}: sat out, with no scene");

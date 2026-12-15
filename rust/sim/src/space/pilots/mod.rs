@@ -131,6 +131,11 @@ pub const PROVISIONAL_HEAVY_FIRE_HULL: f64 = 0.75;
 /// of its hull, and flies clear of their reach first, for at most this long.
 pub const PROVISIONAL_UNDER_GUNS_HULL: f64 = 0.75;
 pub const PROVISIONAL_DISENGAGE_S: f64 = 8.0;
+/// For [`PROVISIONAL_CLEAR_S`] after its launch path a fighter flies no lower than level plus this rise for each unit
+/// of heading, below boost throttle.
+pub const PROVISIONAL_CLEAR_S: f64 = 4.0;
+pub const PROVISIONAL_CLEAR_CLIMB: f64 = 0.1;
+pub const PROVISIONAL_CLEAR_THROTTLE: f64 = 0.85;
 /// A pilot whose class repairs its craft in flight mends a damaged craft (to
 /// the relaunch share) flying away from the enemy's ships instead of flying
 /// home; still under the return share within this distance of its patrol
@@ -309,6 +314,8 @@ struct Bot {
     /// Flying clear of enemy guns before heading home, until this tick.
     disengage_until: u32,
     disengage_dir: [f64; 3],
+    /// Off its launch path: no dive or boost over a hull until this tick.
+    clear_until: u32,
     /// A big hull loss in the latest half second.
     heavy_fire: bool,
     /// The latest hull avoidance (as opposed to a traffic turn) is still on.
@@ -1079,6 +1086,9 @@ impl PilotBots {
             }
             let profile = &space.profiles[f.profile_index];
             let transport = profile.is_command_flyer && profile.spawn_point_count > 0;
+            if transport && parked_on_enemy_deck(&self.routes, &space.bounds, f) {
+                continue;
+            }
             let claims = &self.claims[f.id];
             // A human heading for the craft keeps its pilot seat.
             let pilot_free = f.pilot.is_none() && claims[0] == 0 && self.human_near[f.id].is_infinite();
@@ -1177,7 +1187,9 @@ impl PilotBots {
     fn walk(&mut self, world: &mut World, slot: usize, bot: &mut Bot, u: &Soldier, dt: f64) {
         let Some(space) = world.space() else { return };
         let f = &space.fighters[bot.craft];
-        let still = f.alive && f.generation == bot.craft_gen && f.state == SpaceFlightState::Landed && f.occupant(bot.seat).is_none();
+        let still = f.alive && f.generation == bot.craft_gen && f.state == SpaceFlightState::Landed
+            && f.occupant(bot.seat).is_none()
+            && !(space.profiles[f.profile_index].is_command_flyer && parked_on_enemy_deck(&self.routes, &space.bounds, f));
         let target = board_point(f, &space.profiles[f.profile_index], u.position);
         let body = f.kernel_body;
         // A human heading for this craft and nearer to it than the bot gets
@@ -1629,14 +1641,31 @@ impl PilotBots {
     /// One tick of a bot in its craft's pilot seat.
     fn pilot(&mut self, world: &mut World, slot: usize, bot: &mut Bot, dt: f64) {
         let Some(seat) = bot.receipt else { return };
-        let (f, pv, in_zone, center, repairs) = {
+        let (f, pv, in_zone, center, repairs, hold_transport) = {
             let Some(space) = world.space.as_deref() else { return };
             let fighter = &space.fighters[seat.fighter];
             let profile = &space.profiles[fighter.profile_index];
             // The pilot's class repairs the craft in flight.
             let repairs = fighter.pilot.is_some_and(|p| p.repair_capable) && profile.pilot_skill_repair_scale > 0.0;
-            (fighter.clone_view(), ProfileView::of(profile), space.bounds.landing_zone_at(fighter.position).is_some(), space.bounds.center, repairs)
+            (fighter.clone_view(), ProfileView::of(profile), space.bounds.landing_zone_at(fighter.position).is_some(), space.bounds.center, repairs,
+                profile.is_command_flyer && parked_on_enemy_deck(&self.routes, &space.bounds, fighter))
         };
+        if hold_transport {
+            if bot.phase == PilotPhase::Raid && bot.step < 9 {
+                bot.step = 9;
+                bump(&mut self.census.raids_landed, 1);
+            }
+            if world.space_leave_seat(seat).is_some() {
+                self.release(slot);
+                bot.receipt = None;
+                bot.phase = PilotPhase::Free;
+                bot.since = self.tick;
+                bot.cooldown_until = self.tick.saturating_add(20 * THINK_TICKS);
+            } else if let Some(craft) = world.space.as_mut().and_then(|space| space.fighters.get_mut(seat.fighter)) {
+                craft.pending_input = Default::default();
+            }
+            return;
+        }
         let loadout = self.loadouts[f.profile_index];
         let mut input = SpacePilotInput::default();
         let tick = self.tick;
@@ -1692,6 +1721,11 @@ impl PilotBots {
             bot.hull_check = share;
         }
 
+        // A fighter just off its launch path neither dives nor boosts for a few seconds: its path can end a few tens of
+        // metres over its own ship, and its first fight turn dived at boost speed toward a target beyond and struck the
+        // ship's hull (Mygeeto's CIS craft, 85 to 105 m/s, 20 m above it). Level, the look-ahead sees a raised part of
+        // the hull in time. A rule of ours.
+        let clearing = bot.phase == PilotPhase::Fight && tick < bot.clear_until && f.state == SpaceFlightState::Flying;
         let mut want: Option<[f64; 3]> = None;
         let mut throttle = 0.0;
         match bot.phase {
@@ -1838,6 +1872,9 @@ impl PilotBots {
                     bot.phase = if pv.transport { PilotPhase::Raid } else { PilotPhase::Fight };
                     bot.step = 0;
                     bot.since = tick;
+                    if !pv.transport {
+                        bot.clear_until = tick.saturating_add((PROVISIONAL_CLEAR_S / super::SPACE_FIXED_DT) as u32);
+                    }
                 } else {
                     let node = self.routes.nodes[bot.node as usize];
                     let to = sub(node, f.position);
@@ -2106,6 +2143,14 @@ impl PilotBots {
                 }
             }
             PilotPhase::Free | PilotPhase::Walk | PilotPhase::Gunner | PilotPhase::ToChair | PilotPhase::Chair => {}
+        }
+
+        if clearing {
+            // Level or climbing, below boost: it still turns toward its fight.
+            if let Some(w) = want {
+                want = Some(unit([w[0], v8math::max(w[1], PROVISIONAL_CLEAR_CLIMB), w[2]]));
+            }
+            throttle = v8math::min(throttle, PROVISIONAL_CLEAR_THROTTLE);
         }
 
         // Inside a hangar a craft below its slowest speed hovers at no throttle;
@@ -2540,11 +2585,12 @@ impl PilotBots {
             if let (Some(w), Some(index)) = (secondary, loadout.secondary) {
                 if w.lock_on_range > 0.0 {
                     let in_lock_range = range <= v8math::min(w.lock_on_range, w.target_lock_max_distance);
-                    let held = &space.fighters[f.id].weapon_locks[index];
-                    let ours = held.kind == lock_kind && held.target_index == lock_index && held.target_generation == lock_gen;
-                    lock = in_lock_range && dot(desired, f.forward) > v8math::cos(w.lock_on_angle_deg.to_radians());
-                    if ours && held.locked && !bot.salvo_down {
-                        want_secondary = true;
+                    if let Some(held) = space.fighters[f.id].weapon_locks.get(index) {
+                        let ours = held.kind == lock_kind && held.target_index == lock_index && held.target_generation == lock_gen;
+                        lock = in_lock_range && dot(desired, f.forward) > v8math::cos(w.lock_on_angle_deg.to_radians());
+                        if ours && held.locked && !bot.salvo_down {
+                            want_secondary = true;
+                        }
                     }
                 } else if building {
                     // Unguided ordnance on a ship object goes anywhere in its range.
@@ -2729,10 +2775,7 @@ impl PilotBots {
             let Some(space) = world.space.as_deref() else { return };
             let f = &space.fighters[seat.fighter];
             f.state == SpaceFlightState::Landed && {
-                let enemy_deck = f.landed_zone.and_then(|z| space.bounds.landing_zones.get(z)).is_some_and(|z| {
-                    let team = zone_team(&self.routes, z);
-                    team > 0 && team != f.team
-                });
+                let enemy_deck = parked_on_enemy_deck(&self.routes, &space.bounds, f);
                 let abandoned = f.pilot.is_none() && self.tick.saturating_sub(bot.since) as f64 * super::SPACE_FIXED_DT > 10.0;
                 enemy_deck || abandoned
             }
@@ -2881,6 +2924,16 @@ impl PilotBots {
 
 fn bot_team(world: &World, seat: SpaceSeat) -> i32 {
     world.space().and_then(|s| s.fighters.get(seat.fighter)).map_or(0, |f| f.team)
+}
+
+fn parked_on_enemy_deck(routes: &Routes, bounds: &super::bounds::SpaceBounds, craft: &SpaceFighter) -> bool {
+    craft.state == SpaceFlightState::Landed
+        && craft.landed_zone.and_then(|index| bounds.landing_zones.get(index))
+            .or_else(|| bounds.landing_zone_at(craft.position))
+            .is_some_and(|zone| {
+                let team = zone_team(routes, zone);
+                team > 0 && team != craft.team
+            })
 }
 
 /// The team whose pads lie in a landing zone, read from its nearest exit.

@@ -26,6 +26,7 @@ pub struct Cameras {
     definitions: Vec<usize>,
     remote_defs: Vec<Option<(usize, [f64; 3], f64)>>,
     remote_aim: Option<[f64; 3]>,
+    fixed_vehicle_reticle_y: Option<f64>,
     first_fovs: Vec<f64>,
     eye_heights: Vec<f64>,
     zoom_eyes: Vec<bool>,
@@ -177,6 +178,7 @@ impl Cameras {
             definitions,
             remote_defs,
             remote_aim: None,
+            fixed_vehicle_reticle_y: None,
             first_fovs,
             eye_heights,
             zoom_eyes,
@@ -479,14 +481,33 @@ impl Cameras {
         let swbf2 = receiver.control_family == bfe_family::GameFamily::Swbf2;
         self.owner.set_near_clearance(swbf2);
         self.owner.set_authored_pilot_chase(true);
+        self.owner.set_pilot_chase(hull.map(|(_, profile, _, _)| profile).unwrap_or_default(), swbf2);
         self.owner.set_lens(self.lens);
         self.arms_scale = if self.eye_view && !self.weapon_scales { self.lens.scale(Group::Foot) } else { 1. };
         let mut queries = Queries { collision: self.collision.clone(), world: self.world, ignored };
         self.owner.frame::<V8, _>(&mut queries);
+        self.fixed_vehicle_reticle_y = None;
         if self.owner.output[o::STATUS] == 0. {
+            if self.owner.output[o::MODE] as u32 == bfe_presentation::layout::camera_mode::VEHICLE {
+                self.fixed_vehicle_reticle_y = hull.and_then(|(_, _, classic_y, aircraft_y)| {
+                    if swbf2 {
+                        aircraft_y.map(|chase_y| {
+                            if self.owner.input[f::FIRST_PERSON] != 0. {
+                                super::hud::MOUNTED_RETICLE[1]
+                            } else {
+                                chase_y
+                            }
+                        })
+                    } else if self.owner.input[f::FIRST_PERSON] != 0. {
+                        Some(super::hud::MOUNTED_RETICLE[1])
+                    } else {
+                        Some(classic_y)
+                    }
+                });
+            }
             camera.accept_camera(&self.owner.output);
             if first_person && self.owner.output[o::ENCLOSED] != 0. {
-                hulls.hidden = hull;
+                hulls.hidden = hull.map(|(rig, _, _, _)| rig);
             }
             if first_person && self.owner.output[o::TURRET_ENCLOSED] != 0. {
                 turrets.hidden = turret;
@@ -517,8 +538,30 @@ impl Cameras {
         )
     }
 
-    // PlayerCombat.updateHud projects a mounted direction from the displayed
-    // camera. Ground seats project both axes; a flying pilot keeps x centered.
+    pub(crate) fn vehicle_sight_ray(&self) -> Option<([f64; 3], [f64; 3])> {
+        use bfe_presentation::layout::camera_mode;
+        if self.owner.output[o::MODE] as u32 != camera_mode::VEHICLE {
+            return None;
+        }
+        let (origin, direction) = self.owner.vehicle_sight()?;
+        Some(([origin.x, origin.y, origin.z], [direction.x, direction.y, direction.z]))
+    }
+
+    pub(crate) fn fixed_vehicle_reticle_y(&self) -> Option<f64> {
+        self.fixed_vehicle_reticle_y
+    }
+
+    pub(crate) fn ground_reticle_y(&self, receiver: &Receiver, camera: &crate::scene::MapCamera) -> Option<f64> {
+        let vehicle_seat = receiver.own.mount_kind == k::VEHICLE && receiver.own.mount.is_some();
+        if receiver.control_family != bfe_family::GameFamily::Swbf2 || !vehicle_seat || receiver.in_aircraft() {
+            return None;
+        }
+        let definition = self.definitions.get(receiver.own.class).copied().unwrap_or(usize::MAX);
+        self.owner.standing_reticle_y::<V8>(definition, camera.aspect())
+    }
+
+    // Project the seat's sight through the camera as drawn, including its
+    // collision offset. A pilot's flight reticle keeps its horizontal anchor.
     pub fn mounted_aim(&mut self, camera: &crate::scene::MapCamera) -> Option<super::hud::Aim> {
         use bfe_presentation::layout::camera_mode as mode;
         use bfe_presentation::visual_effects_layout::gunner_frame as g;
@@ -529,11 +572,20 @@ impl Cameras {
         }
         if kind == mode::VEHICLE {
             let pilot = a[f::VEHICLE_FLYING] != 0. && a[f::VEHICLE_SEAT] == 0.;
+            if let Some((origin, direction)) = self.vehicle_sight_ray() {
+                return Some(super::hud::Aim {
+                    point: std::array::from_fn(|k| origin[k] + 1024. * direction[k]),
+                    project_x: !pilot,
+                });
+            }
             let direction = if pilot {
                 let q = &a[f::VEHICLE_FLIGHT_FRAME..f::VEHICLE_FLIGHT_FRAME + 4];
                 let mut direction = Vector3::new(0., 0., 1.);
                 direction.apply_quaternion(&Quaternion::new(q[0], q[1], q[2], q[3]));
                 direction
+            } else if a[f::VEHICLE_FLYING] == 0. {
+                let (_, [x, y, z]) = camera.ray_through(super::hud::MOUNTED_RETICLE);
+                Vector3::new(x, y, z)
             } else {
                 let (yaw, pitch) = (a[f::SEAT_YAW], a[f::SEAT_PITCH]);
                 Vector3::new(
@@ -597,7 +649,7 @@ impl Cameras {
         let direction = &x[g::RETICLE..g::RETICLE + 3];
         Some(super::hud::Aim {
             point: std::array::from_fn(|k| camera.position[k] + 1024. * direction[k]),
-            project_x: false,
+            project_x: true,
         })
     }
 }
@@ -775,6 +827,7 @@ mod mounted_tests {
             definitions: vec![],
             remote_defs: vec![],
             remote_aim: None,
+            fixed_vehicle_reticle_y: None,
             first_fovs: vec![],
             eye_heights: vec![],
             zoom_eyes: vec![],
@@ -845,9 +898,11 @@ mod mounted_tests {
     #[test]
     fn ground_seat_and_flight_pilot_use_their_own_aim_frames() {
         let mut cameras = cameras();
-        let camera = crate::scene::MapCamera::new([1., 2., 3.], [1280, 720]).unwrap();
+        let mut camera = crate::scene::MapCamera::new([1., 2., 3.], [1280, 720]).unwrap();
         cameras.owner.output[o::MODE] = bfe_presentation::layout::camera_mode::VEHICLE as f64;
-        cameras.owner.input[f::SEAT_YAW] = std::f64::consts::FRAC_PI_2;
+        let mut view = *camera.snapshot();
+        view.values[16..32].copy_from_slice(&view_looking_at(camera.position, [2., 2., 3.]));
+        camera.drawn_view(view);
         let ground = cameras.mounted_aim(&camera).unwrap();
         assert!(ground.project_x);
         assert!((ground.point[0] - 1025.).abs() < 1e-9);
@@ -878,7 +933,7 @@ mod mounted_tests {
         let mut expected = Vector3::new(-1., 1., 22.);
         expected.normalize();
         assert!(actual.distance_to(&expected) < 1e-10);
-        assert!(!aim.project_x);
+        assert!(aim.project_x);
     }
 
     #[test]

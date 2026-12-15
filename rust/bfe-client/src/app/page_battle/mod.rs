@@ -235,8 +235,7 @@ impl PageBattle {
         };
         let input = &mut hud.input;
         input[H::VIEWER_TEAM] = team as f64;
-        // The HUD's relation words are 0 neutral, 1 friendly and 2 enemy (radar.rs color_relation); the
-        // map icons are tinted by index, so an enemy post must read 2 to come out red.
+        // Post markers use palette indices, while radar units use signed team relations.
         let relation = |other: f64| {
             if other == 0. {
                 0.
@@ -247,7 +246,8 @@ impl PageBattle {
             }
         };
         for other in 0..MAX_TEAMS {
-            input[TEAMS + other * T::WORDS + T::RELATION] = relation(other as f64);
+            let color = relation(other as f64);
+            input[TEAMS + other * T::WORDS + T::RELATION] = if color == 2. { -1. } else { color };
         }
         for index in 0..(input[H::POSTS] as usize).min(MAX_POSTS) {
             let at = POSTS + index * P::WORDS;
@@ -295,6 +295,7 @@ impl PageBattle {
         countdown: bool,
         first_life: bool,
         projection: MapProjection,
+        map_preview: bool,
     ) {
         self.dt = dt;
         self.undrawn += dt;
@@ -434,7 +435,7 @@ impl PageBattle {
             model.post.as_deref(),
             dt,
         );
-        self.behind = self.kept.choose(self.stage_look(look), dt);
+        self.behind = self.kept.choose(if map_preview { self.stage_look(look) } else { 0 }, dt);
     }
     pub fn pointer(&mut self, p: [f64; 2]) {
         self.cursor = p;
@@ -562,8 +563,9 @@ impl PageBattle {
         ih: f64,
         regions: &mut Vec<([f64; 4], SpawnHitTarget)>,
     ) {
-        for (index, post) in port.posts.iter().enumerate() {
-            if post.owner != model.team {
+        let posts = bfe_battle_ui::spawn::model::SpawnPort::posts(port, model.team);
+        for (index, post) in posts.iter().enumerate() {
+            if !post.eligible {
                 continue;
             }
             let p = self.pin_point(post, projection);

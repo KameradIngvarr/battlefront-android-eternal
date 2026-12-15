@@ -1,5 +1,6 @@
 package com.battlefront.eternal.rust
 
+import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -43,6 +44,8 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     private val touchLayouts by lazy { TouchLayouts(this) }
     private var savedTouchLayouts: Map<TouchSeat, Map<String, TouchPlacement>> = emptyMap()
     private var touchEditor: TouchLayoutEditor? = null
+    private val inputPreferences by lazy { getSharedPreferences("android_input", MODE_PRIVATE) }
+    private var explicitExit = false
     private lateinit var statusView: TextView
     private lateinit var importButton: Button
     private lateinit var importLogButton: Button
@@ -100,6 +103,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         configureEdgeToEdgeWindow()
 
         initSummary = BfeNative.nativeInit(filesDir.absolutePath)
+        BfeNative.nativeSetTouchAimAssist(inputPreferences.getBoolean("touch_aim_assist", false))
         importLogAvailable = importLogFile.isFile
         importLogNeedsAttention = importLogAvailable && runCatching {
             importLogFile.useLines { it.lastOrNull()?.endsWith(" Import finished") != true }
@@ -388,11 +392,29 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
                     openPackPicker.launch(arrayOf("*/*"))
                 }
             }
-            BfeNative.UI_REQ_QUIT -> finish()
+            BfeNative.UI_REQ_QUIT -> {
+                explicitExit = true
+                finishAndRemoveTask()
+            }
             BfeNative.UI_REQ_TOUCH_LAYOUT -> showTouchEditor(seat)
+            BfeNative.UI_REQ_TOUCH_AIM -> showTouchAimSettings()
         }
     }
 
+    private fun showTouchAimSettings() {
+        val checked = if (inputPreferences.getBoolean("touch_aim_assist", false)) 1 else 0
+        AlertDialog.Builder(this)
+            .setTitle("Touch aim assist · Instant Action")
+            .setSingleChoiceItems(arrayOf("Off", "On"), checked) { dialog, selected ->
+                val enabled = selected == 1
+                inputPreferences.edit().putBoolean("touch_aim_assist", enabled).apply()
+                BfeNative.nativeSetTouchAimAssist(enabled)
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .setOnDismissListener { immersive() }
+            .show()
+    }
     private fun startImport(uris: List<Uri>) {
         if (importing || uris.isEmpty()) return
         importing = true
@@ -536,6 +558,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         ioExecutor.shutdownNow()
         super.onDestroy()
+        if (explicitExit) android.os.Process.killProcess(android.os.Process.myPid())
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

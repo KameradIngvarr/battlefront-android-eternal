@@ -228,6 +228,26 @@ impl Choices {
         Some([p.facts.position[0],p.facts.position[1],p.facts.position[2],yaw])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_landed_transport_can_only_be_selected_by_its_team() {
+        let mut choices = Choices::new(0, 1, 1);
+        let name = StrId(7);
+        choices.rows.push(Candidate {
+            key: Key::Transport(Ref::new(0, 1)),
+            name,
+            facts: SpawnFacts { active: true, owner: 1.0, spawn_path: true, ..SpawnFacts::default() },
+            point: Some([0.; 4]),
+        });
+        assert_eq!(choices.choose(1.0, Some(name), |_, _| -1.0, || 0.0), Some(0));
+        assert_eq!(choices.choose(2.0, Some(name), |_, _| -1.0, || 0.0), None);
+        assert_eq!(choices.choose(2.0, Some(name), |_, _| 1.0, || 0.0), None);
+    }
+}
 fn distance(a:[f64;3],b:[f64;3])->f64 {let (x,y,z)=(a[0]-b[0],a[1]-b[1],a[2]-b[2]);(x*x+y*y+z*z) as f32 as f64}
 
 #[cfg(test)]

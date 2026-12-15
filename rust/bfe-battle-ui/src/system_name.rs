@@ -153,6 +153,8 @@ fn detect() -> &'static str {
         "WINDOWS"
     } else if cfg!(target_os = "macos") {
         "MACOS"
+    } else if cfg!(target_os = "android") {
+        "ANDROID"
     } else {
         detect_linux()
     }

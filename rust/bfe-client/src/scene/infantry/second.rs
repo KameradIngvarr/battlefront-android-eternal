@@ -442,9 +442,12 @@ impl Scene {
                         project_x: false,
                     })
             });
-            resources
-                .hud
-                .aim(&mut self.bridge, camera.snapshot(), reticle, &resources.hulls);
+            let fixed_y = resources.fixed_vehicle_reticle_y(receiver);
+            let vehicle_y = fixed_y.or_else(|| resources.cameras.ground_reticle_y(receiver, camera));
+            let centered = fixed_y.is_some() || (mounted.is_some() && receiver.own.remote.is_none());
+            resources.hud.aim(
+                &mut self.bridge, camera.snapshot(), reticle, &resources.hulls, centered, vehicle_y,
+            );
             if let Some((frame, alpha)) = receiver
                 .space
                 .as_ref()

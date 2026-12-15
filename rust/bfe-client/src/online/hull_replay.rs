@@ -124,12 +124,17 @@ impl Fleet {
             w.order.push(kernel);
             w.version += 1;
             let name = defs.names.text(class.name);
+            let camera_sections = super::hulls::swbf2_unit_pairs(content, name).and_then(|pairs| {
+                let seats = class.record.get("seats")?.as_array()?.len();
+                bfe_content::vehicle_swbf2::walker_camera_sections(&pairs, seats)
+            });
             let source = HullSource {
                 name,
                 def: &class.record,
                 template: t,
                 slot: index,
                 slot_matrix: &matrix,
+                camera_sections: camera_sections.as_deref(),
                 swbf2: content.content.battle.family == bfe_family::GameFamily::Swbf2,
             };
             let (mut hull, _) = build(&source, index, Ref::new(index as u32, 0), index as u32);

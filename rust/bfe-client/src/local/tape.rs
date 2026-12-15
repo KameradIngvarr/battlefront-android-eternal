@@ -63,6 +63,7 @@ pub fn encode(message: &WorldMessage, out: &mut impl Write) -> io::Result<Option
             flight,
             view_tick,
             fire_aim,
+            vehicle_sight,
             flight_mode,
         } => {
             let mut words = [0.; WORDS];
@@ -81,10 +82,18 @@ pub fn encode(message: &WorldMessage, out: &mut impl Write) -> io::Result<Option
                 fire_aim.is_some(),
                 infantry.is_some(),
                 pilot.is_some(),
+                vehicle_sight.is_some(),
             ])])?;
             if let Some(aim) = fire_aim {
                 for v in aim {
                     out.write_all(&v.to_le_bytes())?;
+                }
+            }
+            if let Some(sight) = vehicle_sight {
+                for value in [sight.mount.0 as f64, sight.mount.1 as f64, sight.mount.2 as f64]
+                    .into_iter().chain(sight.origin).chain(sight.direction)
+                {
+                    out.write_all(&value.to_le_bytes())?;
                 }
             }
             if let Some(c) = infantry {
@@ -204,6 +213,13 @@ pub fn decode(kind: u8, mut input: &[u8]) -> io::Result<WorldMessage> {
             } else {
                 None
             };
+            let vehicle_sight = if bit(mode, 4) {
+                Some(bfe_sim::vehicles::module::CameraSight {
+                    mount: (scalar(source)? as u32, scalar(source)? as u32, scalar(source)? as usize),
+                    origin: [scalar(source)?, scalar(source)?, scalar(source)?],
+                    direction: [scalar(source)?, scalar(source)?, scalar(source)?],
+                })
+            } else { None };
             let infantry = if bit(mode, 2) {
                 let [v, melee_held, melee_pressed] = read(source)?;
                 Some(Controls {
@@ -273,6 +289,7 @@ pub fn decode(kind: u8, mut input: &[u8]) -> io::Result<WorldMessage> {
                 flight: ClientFlightCommand::take(flight, &[]),
                 view_tick,
                 fire_aim,
+                vehicle_sight,
                 flight_mode: bit(mode, 0),
                 infantry,
                 pilot,

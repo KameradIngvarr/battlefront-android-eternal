@@ -219,6 +219,8 @@ pub struct RigInput {
     pub source_height:f64,
     #[serde(default)]
     pub source_animal:bool,
+    #[serde(default)]
+    pub preserve_turret_bind: bool,
     /// The rig's bones, by index.
     pub bones: Vec<BoneInput>,
     /// The root's Euler order: true for 'YXZ'.
@@ -288,6 +290,7 @@ struct Seat {
     turret: Option<NodeId>,
     /// Its up at rest.
     up: Vector3,
+    turret_bind: Option<Quaternion>,
     yaw_factor: f64,
     pitch_factor: f64,
     /// Each weapon's aimers, as indexes into the rig's.
@@ -580,9 +583,14 @@ impl Vehicles {
                     muzzles.push(Muzzle { barrel, rest: Vector3::new(m.rest[0], m.rest[1], m.rest[2]), recoil: m.recoil });
                 }
             }
+            let turret = node(s.turret);
+            let turret_bind = turret.filter(|_| d.preserve_turret_bind).map(|turret| {
+                tree.get_world_quaternion(turret, &mut Quaternion::default())
+            });
             seats.push(Seat {
                 rider:s.rider,
-                turret: node(s.turret),
+                turret,
+                turret_bind,
                 up: Vector3::new(s.up[0], s.up[1], s.up[2]),
                 yaw_factor: s.yaw_factor,
                 pitch_factor: s.pitch_factor,
@@ -1072,6 +1080,14 @@ fn pose_alive(r: &mut Rig, slot: usize, clips: &[Clip], x: &[f64], sin: &[f64], 
     // player's and each crewed one); the rest leave their aimers as the
     // host holds them.
     let base = r.in_seats();
+    // Finish the shared turret transforms before aiming any weapon mounted on them.
+    // The AT-AT pilot's weapons can share the head with a later gunner seat.
+    for s in 0..r.seats.len() {
+        let seat = &sin[base + s * si::STRIDE..];
+        if seat[si::POSE] != 0.0 {
+            pose_seat_turret(r, s, seat[si::AIM_YAW], seat[si::PITCH]);
+        }
+    }
     for s in 0..r.seats.len() {
         let seat = &sin[base + s * si::STRIDE..];
         if seat[si::POSE] != 0.0 {
@@ -1247,29 +1263,40 @@ fn lift_legs(r: &mut Rig, clips: &[Clip], out: &[f64]) {
 
 /// poseSeat: a held seat's turret swung to its aim, and its aimers turned
 /// toward its target at their rates (a turn only with time, dt > 0).
-fn pose_seat(r: &mut Rig, s: usize, sin: &[f64], dt: f64, out: &mut [f64]) {
-    let seat_at = r.in_seats() + s * si::STRIDE;
-    let seat = &sin[seat_at..seat_at + si::STRIDE];
-    // The seat's aim and the point its guns turn to (seat.target).
-    let (aim_yaw, pitch) = (seat[si::AIM_YAW], seat[si::PITCH]);
-    let target = (seat[si::TARGET] != 0.0).then(|| v3(&seat[si::TARGET_POINT..]));
+fn pose_seat_turret(r: &mut Rig, s: usize, aim_yaw: f64, pitch: f64) {
     let root = r.root;
     let turret = r.seats[s].turret;
     // The turret node: the aim from the hull's heading by the turn factors,
     // in its parent's frame, keeping its own up (lookBasis).
     if let Some(turret) = turret {
-        let root_yaw = r.tree.node_mut(root).rotation().y;
+        let root_q = r.tree.node(root).quaternion;
+        let mut forward = Vector3::new(0.0, 0.0, 1.0);
+        forward.apply_quaternion(&root_q);
+        let root_yaw = math::atan2(forward.x, forward.z);
         let sp = &r.seats[s];
-        let q2 = look_basis(&aim_vector(sp.yaw_factor * angle(aim_yaw - root_yaw), sp.pitch_factor * pitch), &sp.up);
+        let direction = aim_vector(sp.yaw_factor * angle(aim_yaw - root_yaw), sp.pitch_factor * pitch);
+        let mut q2 = look_basis(&direction, &sp.up);
+        if let Some(bind) = sp.turret_bind {
+            // Steer the authored head basis by the change from straight-ahead aim.
+            let mut neutral = look_basis(&Vector3::new(0., 0., 1.), &sp.up);
+            q2.multiply(neutral.invert()).multiply(&bind);
+        }
         let parent = r.tree.node(turret).parent.expect("a turret's parent");
         let mut q = Quaternion::default();
         r.tree.get_world_quaternion(parent, &mut q);
         q.invert();
-        let root_q = r.tree.node(root).quaternion;
         q.multiply(&root_q).multiply(&q2);
         r.tree.node_mut(turret).copy_quaternion(&q);
         r.tree.update_matrix_world(turret, true);
     }
+}
+
+fn pose_seat(r: &mut Rig, s: usize, sin: &[f64], dt: f64, out: &mut [f64]) {
+    let seat_at = r.in_seats() + s * si::STRIDE;
+    let seat = &sin[seat_at..seat_at + si::STRIDE];
+    let (aim_yaw, pitch) = (seat[si::AIM_YAW], seat[si::PITCH]);
+    let target = (seat[si::TARGET] != 0.0).then(|| v3(&seat[si::TARGET_POINT..]));
+    let turret = r.seats[s].turret;
     // Whether someone holds a seat (Vehicle.held), for the aimers another
     // seat turns as its turret.
     let (seats, seat_base) = (r.seats.len(), r.in_seats());

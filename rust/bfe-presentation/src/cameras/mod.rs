@@ -231,6 +231,31 @@ impl Phase {
         self.authored_pilot_chase = enabled;
         self.vehicle.authored_pilot_chase = enabled;
     }
+
+    pub fn vehicle_sight(&self) -> Option<(Vector3, Vector3)> {
+        self.vehicle.sight
+    }
+
+    /// The unzoomed standing infantry reticle with a clear third-person view.
+    pub fn standing_reticle_y<T: Math>(&self, definition: usize, aspect: f64) -> Option<f64> {
+        let def = self.content.definitions.get(definition).unwrap_or(&self.fallback);
+        let section = def.sections[0];
+        let rotation = euler::<T>(-section.tilt, PI, 0.0, false);
+        let eye = add(soldier::v(section.center), rotate(soldier::v(section.offset), rotation));
+        let origin = Vector3::default();
+        let aim = crate::aim::Basis::new::<T>(origin, 0.0, 0.0, 0, false);
+        let mut inverse = rotation;
+        inverse.invert();
+        let point = rotate(sub(plus(aim.origin, aim.direction, 1024.0), eye), inverse);
+        let height = self.lens.half_tan(T::tan(def.third / 2.0), aspect, aspect, lens::Group::Foot);
+        let depth = -point.z * height;
+        (depth.is_finite() && depth > 0.0 && point.y.is_finite()).then(|| 0.5 - 0.5 * point.y / depth)
+    }
+
+    pub fn set_pilot_chase(&mut self, profile: vehicle::PilotChase, swbf2: bool) {
+        self.vehicle.pilot_chase = profile;
+        self.vehicle.swbf2 = swbf2;
+    }
     // Cold preview/test lifecycle reset, with all linear buffers retained.
     // This mirrors recreating the old camera controllers on a fresh scene.
     // Resource ids remain stable because cold content has not been replaced.

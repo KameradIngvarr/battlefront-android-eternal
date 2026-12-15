@@ -751,11 +751,21 @@ pub fn system_version() -> String {
 
 /// Prepares and sends `report` to `endpoint`, and saves it when it does not go. Reads files and
 /// waits on the network: never call it from the thread that draws.
+#[cfg(not(target_os = "android"))]
 pub fn deliver(report: &Report, endpoint: &str, timeout: Duration) -> Outcome {
     let prepared = prepare(report, &Scrubber::from_env(), &system_version());
     match send(&prepared, endpoint, timeout) {
         Ok(files) => Outcome::Sent { files },
         Err((reason, detail)) => Outcome::Failed { reason, detail, saved: save(&prepared, &report.save_dir) },
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn deliver(_: &Report, _: &str, _: Duration) -> Outcome {
+    Outcome::Failed {
+        reason: "Bug reports are disabled on Android".into(),
+        detail: String::new(),
+        saved: None,
     }
 }
 

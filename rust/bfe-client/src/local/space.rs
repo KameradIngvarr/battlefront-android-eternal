@@ -196,6 +196,7 @@ pub(crate) struct Hull {
     pub trick: bfe_sim::space::flight::SpaceTrick,
     pub velocity: [f64; 3],
     pub state: SpaceFlightState,
+    pub mobile_spawn: bool,
     pub weapon_count: u8,
     pub weapons: [HullWeapon; 5],
 }
@@ -720,6 +721,7 @@ impl Frame {
                 trick: f.trick,
                 velocity: f.velocity,
                 state: f.state,
+                mobile_spawn: f.can_spawn_infantry(),
                 weapon_count: weapon_count as u8,
                 weapons,
             });

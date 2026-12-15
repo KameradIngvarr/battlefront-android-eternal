@@ -554,7 +554,7 @@ pub const PRESET_FOLLOWERS: [&str; 2] = ["exhaustEffects", "rocketEffects"];
 /// The field of view settings, which a profile writes only once the player changes them.
 pub const FIELD_OF_VIEW_KEYS: [&str; 4] = ["fieldOfView", "vehicleFieldOfView", "flightFieldOfView", "weaponFieldOfView"];
 
-pub const DEFAULTS: [SettingDefault; 72] = [
+pub const DEFAULTS: [SettingDefault; 73] = [
     // Simulation rate (`"60"` Hz fixed tick) and video preset / pacing / upscaling.
     // 1. Fixed 60 Hz gameplay simulation tick rate.
     SettingDefault::s("physicsRate", "60"),
@@ -670,6 +670,7 @@ pub const DEFAULTS: [SettingDefault; 72] = [
     SettingDefault::b("turretTurnAssist", true),
     // 41. Top-right FPS and frame-timing stats line visibility.
     SettingDefault::b("showStats", true),
+    SettingDefault::b("spawnMapPreview", true),
     // Profile name (`PROFILE MANAGEMENT`) and front-end visual theme (`"bf1"`, `"bf2"`, `"eternal"`).
     // 42. Profile display name (`PROFILE MANAGEMENT`).
     SettingDefault::s("playerName", "PLAYER 1"),

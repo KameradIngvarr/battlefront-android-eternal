@@ -637,7 +637,7 @@ impl OptionSpec {
 }
 
 /// All 57 option specifications in exact `src/menus/options.js` order.
-pub const OPTIONS: [OptionSpec; 70] = [
+pub const OPTIONS: [OptionSpec; 71] = [
     // 1..6: Starfighter & key bindings
     // 1. `flightFirstPerson`: starfighter cockpit camera preference (`game` page, live toggle).
     // Default: `false` (3rd-person chase camera); toggles cockpit view in starfighters.
@@ -778,6 +778,7 @@ pub const OPTIONS: [OptionSpec; 70] = [
         ApplyMode::Fixed,
         Some("60 HZ"),
     ),
+    OptionSpec::toggle("spawnMapPreview", "video", "SPAWN MAP BACKGROUND", None, ApplyMode::Live, None),
     // 14..44: Video options
     // 14. `performancePreset`: master quality preset (`custom`, `minimum`, `performance`, `balanced`, `quality`).
     // Default: `"custom"`; cascades across all 27 `PRESET_KEYS` when a named preset is chosen.
@@ -1471,7 +1472,7 @@ pub const OPTIONS: [OptionSpec; 70] = [
 ];
 
 /// Keys in [`OPTIONS`] (`OPTION_KEYS`), in exact table order.
-pub const OPTION_KEYS: [&str; 70] = [
+pub const OPTION_KEYS: [&str; 71] = [
     // 1..6: Starfighter camera, key binding maps, and flight controls.
     "flightFirstPerson",
     "keyBindings",
@@ -1487,6 +1488,7 @@ pub const OPTION_KEYS: [&str; 70] = [
     "battleSize",
     "showStats",
     "physicsRate",
+    "spawnMapPreview",
     // 14..26: Video quality preset, frame pacing, upscaling, shadows, textures, water, and distance.
     "performancePreset",
     "displayMode",

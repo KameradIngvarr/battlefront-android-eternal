@@ -732,6 +732,7 @@ struct Craft {
     /// then the rig's parts are drawn instead of `model`.
     rig: Option<CraftRig>,
     camera: CraftCameraSpec,
+    pilot_reticle_y: f64,
     /// The guided rocket a seat of this craft steers: its class's own camera
     /// and MaxSpeed. While it flies the player's view follows it.
     rocket: Option<(CraftCameraSpec, f64, DeathCamSpec)>,
@@ -946,6 +947,7 @@ pub(crate) struct Fleet {
     foot_view: bool,
     /// The gun's forward axis while the player sits in a turret chair: the reticle's aim.
     chair_aim: Option<Vector3>,
+    pub(crate) aircraft_reticle_y: Option<f64>,
     /// `BFE_DEV_SWBF2_CAMERA_TRACE`: one line per drawn frame while seated in a
     /// craft, the frame's step, the craft's drawn frame and the camera.
     trace: Option<std::io::BufWriter<std::fs::File>>,
@@ -1067,6 +1069,7 @@ impl Fleet {
                 model,
                 rig,
                 camera,
+                pilot_reticle_y: crate::online::hud::swbf2_pilot_reticle_y(&class.name),
                 rocket: rocket_camera(unit_def),
             });
         }
@@ -1096,6 +1099,7 @@ impl Fleet {
             death_cam: None,
             foot_view: false,
             chair_aim: None,
+            aircraft_reticle_y: None,
             trace: std::env::var_os("BFE_DEV_SWBF2_CAMERA_TRACE")
                 .and_then(|path| std::fs::File::create(path).ok())
                 .map(std::io::BufWriter::new),
@@ -1248,6 +1252,7 @@ impl Fleet {
         self.drawn.clear();
         self.bone_matrices.clear();
         self.chair_aim = None;
+        self.aircraft_reticle_y = None;
         let Some((frame, alpha)) = history.sample(shown) else {
             self.chase.reset();
             self.foot_view = false;
@@ -1290,6 +1295,11 @@ impl Fleet {
             let lift = 1.0 - (hull.previous.gear + alpha * (hull.current.gear - hull.previous.gear));
             if frame.mount == Some(hull.id) || predicted.is_some() {
                 mounted_found = true;
+                self.aircraft_reticle_y = Some(if frame.mount_seat == 0 {
+                    craft.pilot_reticle_y
+                } else {
+                    crate::online::hud::MOUNTED_RETICLE[1]
+                });
                 let bank = hull.previous.bank + alpha * (hull.current.bank - hull.previous.bank);
                 let mut bank_q = Quaternion::default();
                 bank_q.set_from_axis_angle(&Vector3::new(0.0, 0.0, 1.0), bank);
@@ -1430,6 +1440,10 @@ impl Fleet {
                     &mut cast,
                 );
                 self.chase.aim = Some((out.aim_dir, out.project_x));
+                if self.chase.first_person {
+                    // The cockpit looks along its sight axis with no chase tilt.
+                    self.aircraft_reticle_y = Some(crate::online::hud::MOUNTED_RETICLE[1]);
+                }
                 if let Some(trace) = &mut self.trace {
                     use std::io::Write;
                     let axis = |v: [f64; 3], q: Quaternion| rotate(Vector3::new(v[0], v[1], v[2]), q);
@@ -2004,6 +2018,17 @@ mod tests {
         let p169 = projection_from_hfov(&lens, 48.0 * DEG, 16.0 / 9.0, 0.3, 1000.0);
         assert!((p43[5] - p169[5]).abs() < 1e-12);
         assert!(((p169[5] / p169[0]) - (16.0 / 9.0)).abs() < 1e-12);
+
+        let mut inverse = out.rotation;
+        inverse.invert();
+        let sight = rotate(out.aim_dir, inverse);
+        for aspect in [4.0 / 3.0, 16.0 / 9.0, 20.0 / 9.0] {
+            let projection = projection_from_hfov(&lens, out.hfov, aspect, out.near, 2000.0);
+            let x = 0.5 + 0.5 * sight.x * projection[0] / -sight.z;
+            let y = 0.5 - 0.5 * sight.y * projection[5] / -sight.z;
+            let [center_x, center_y] = crate::online::hud::MOUNTED_RETICLE;
+            assert!((x - center_x).abs() < 1e-12 && (y - center_y).abs() < 1e-12);
+        }
     }
 
     #[test]

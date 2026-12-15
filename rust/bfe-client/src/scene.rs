@@ -203,6 +203,19 @@ impl MapCamera {
         [self.yaw - std::f64::consts::PI, self.pitch]
     }
     pub fn snapshot(&self)->&View{&self.view}
+
+    /// Derive both ends of the ray from the matrices used to draw the view.
+    /// The HUD uses normalized viewport coordinates with Y down.
+    pub(crate) fn ray_through(&self, [x, y]: [f64; 2]) -> ([f64; 3], [f64; 3]) {
+        let mut projection = Matrix4::default();
+        projection.elements.copy_from_slice(&self.view.values[..16]);
+        let mut world = Matrix4::default();
+        world.elements.copy_from_slice(&self.view.values[16..32]);
+        world.invert();
+        let mut direction = Vector3::new(2. * x - 1., 1. - 2. * y, 0.);
+        direction.apply_matrix4(projection.invert()).transform_direction(&world);
+        ([world.elements[12], world.elements[13], world.elements[14]], [direction.x, direction.y, direction.z])
+    }
     /// This frame's drawn view only: moved up by `lift` metres (down when negative), its angles kept, so that it
     /// follows a drawn body the simulation is ahead of (a jump's take-off holds the body on the ground for a few
     /// frames, as the 2005 game draws it). What the camera phase eases from next frame is the view it placed:
@@ -3181,14 +3194,16 @@ impl Scene {
             });
             // Seated, the target search looks from the camera along the
             // seat's view; on foot, from the gun along its aim.
-            let ray = match mounted {
+            let ray = resources.cameras.vehicle_sight_ray().or_else(|| match mounted {
                 Some(aim) => Some((camera.position, std::array::from_fn(|k| aim.point[k] - camera.position[k]))),
                 None => resources.aim_ray(receiver, replay),
-            };
+            });
             resources.hud.target(&mut self.bridge, receiver, replay, ray);
             let reticle = mounted.or_else(||
                 resources.reticle_point(receiver, replay).map(|point| crate::online::hud::Aim { point, project_x: false }));
-            resources.hud.aim(&mut self.bridge, camera.snapshot(), reticle, &resources.hulls);
+            let fixed_y = resources.fixed_vehicle_reticle_y(receiver);
+            let vehicle_y = fixed_y.or_else(|| resources.cameras.ground_reticle_y(receiver, camera));
+            resources.hud.aim(&mut self.bridge, camera.snapshot(), reticle, &resources.hulls, fixed_y.is_some(), vehicle_y);
             if let Some((frame, alpha)) = receiver.space.as_ref().and_then(|s| s.sample(receiver.clock.shown)) {
                 frame.draw_lock(alpha, camera.snapshot(), &mut self.bridge);
             }
@@ -4981,6 +4996,26 @@ mod camera_tests {
         assert!(camera.effective_first_person());
         assert!(camera.toggle_perspective());
         assert!(!camera.effective_first_person());
+    }
+
+    #[test]
+    fn camera_ray_projects_back_to_the_requested_hud_pixel() {
+        let eye = Vector3::new(4., 8., -12.);
+        let target = Vector3::new(15., 2., 20.);
+        let mut camera = MapCamera::new([90., 80., 70.], [2400, 1080]).unwrap();
+        let mut view = Matrix4::default();
+        view.look_at(&eye, &target, &Vector3::new(0., 1., 0.)).set_position_v3(&eye).invert();
+        camera.view.values[16..32].copy_from_slice(&view.elements);
+        let projection = Matrix4 { elements: camera.view.values[..16].try_into().unwrap() };
+        for anchor in [crate::online::hud::MOUNTED_RETICLE, [0.43, 0.57]] {
+            let (origin, [x, y, z]) = camera.ray_through(anchor);
+            assert!(Vector3::new(origin[0], origin[1], origin[2]).distance_to(&eye) < 1e-9);
+            let mut position = eye;
+            position.add_scaled_vector(&Vector3::new(x, y, z), 20.);
+            position.apply_matrix4(&view).apply_matrix4(&projection);
+            assert!((0.5 + 0.5 * position.x - anchor[0]).abs() < 1e-9);
+            assert!((0.5 - 0.5 * position.y - anchor[1]).abs() < 1e-9);
+        }
     }
 
     #[test]

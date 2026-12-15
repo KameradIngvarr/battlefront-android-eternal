@@ -118,6 +118,7 @@ pub enum WorldMessage {
         view_tick: f64,
         // The converged aim sampled for this command's fire presses.
         fire_aim: Option<[f64; 2]>,
+        vehicle_sight: Option<bfe_sim::vehicles::module::CameraSight>,
         // Whether the command was packed with flight controls.
         flight_mode: bool,
     },
@@ -955,12 +956,12 @@ fn run_world_loop<E: Engine>(mut runtime: Box<Runtime<E>>, shared: Arc<SharedSta
             } else { None };
             let Some(msg) = msg else { break };
             let done = match msg {
-                WorldMessage::Step { command, look, flight, view_tick, fire_aim, flight_mode, infantry, pilot } => {
+                WorldMessage::Step { command, look, flight, view_tick, fire_aim, vehicle_sight, flight_mode, infantry, pilot } => {
                     shared.commands_taken.fetch_add(1, Ordering::Relaxed);
                     if command.tick <= runtime.tick() {
                         shared.commands_late.fetch_add(1, Ordering::Relaxed);
                     }
-                    let done = runtime.submit(&command, &look, &flight, view_tick, fire_aim, flight_mode).and_then(|()| {
+                    let done = runtime.submit_with_sight(&command, &look, &flight, view_tick, fire_aim, flight_mode, vehicle_sight).and_then(|()| {
                         if let Some(input) = infantry { runtime.infantry_input(command.sequence, input) } else { Ok(()) }
                     }).and_then(|()| {
                         if let Some(input) = pilot { runtime.pilot_input(command.sequence, input) } else { Ok(()) }

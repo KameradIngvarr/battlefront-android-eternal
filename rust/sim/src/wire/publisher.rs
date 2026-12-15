@@ -1,5 +1,6 @@
 //! One snapshot-host publication: capture, eligibility, baseline choice,
 //! cosmetic delivery and own packets run before the transport sees any spans.
+use super::audience::{Audience, Projection};
 use crate::{gen::*, store::block::Block};
 use super::{codec::{self, Result, Writer}, host::Host, own_ring, delivery, PositionBounds, Runtime};
 
@@ -8,6 +9,8 @@ use super::{codec::{self, Result, Writer}, host::Host, own_ring, delivery, Posit
 // journals grow at a publication boundary. Packet bytes and UTF-16 edge
 // statuses share spans, without one f64 word for each byte.
 const CLIENTS: usize = 256;
+/// An own datagram's header and its sections' flags byte (`codec::own_header`, `own_sections`).
+const OWN_HEADER: usize = 21;
 const ARENA: usize = 128 * 1024;
 const OUTPUT_WORDS: usize = 4096;
 
@@ -28,20 +31,25 @@ pub struct Correction<'a> { pub id: f64, pub generation: f64, pub schema: f64, p
 pub struct OwnFacts { pub client: u32, pub epoch: f64, pub tick: f64, pub complete: bool, pub correction: Option<(f64, u8)> }
 /// A manned 2005 turret's `(turret_id, [ask_yaw, ask_pitch])` for its gunner's own datagram.
 pub type TurretAsk = (f64, [f64; 2]);
-/// Own correction paired with an optional manned 2005 turret's asked aim.
-pub struct OwnCapture<'a> { pub correction: Correction<'a>, pub turret_ask: Option<TurretAsk> }
+/// A 2005 saber hero's `(soldier id, life, combo state)` for his own datagram (record kind 38).
+pub type HeroCombo = (f64, f64, super::own_melee::OwnMelee);
+/// Own correction paired with an optional manned 2005 turret's asked aim and an optional saber
+/// hero's own combo state (never both: a hero in a seat has no combo state).
+pub struct OwnCapture<'a> { pub correction: Correction<'a>, pub turret_ask: Option<TurretAsk>, pub hero_combo: Option<HeroCombo> }
 /// The source owns canonical records. Implementations supply only retained
 /// borrows; neither an actor facade nor a host callback is invoked here.
 pub trait World {
     fn validate(&self) -> Result<()> { Ok(()) }
     fn capture(&mut self, tick: f64, epoch: f64, runtime: &mut Runtime) -> Result<()>;
     fn actor(&self, peer: u32) -> Actor;
+    fn audience(&self, _peer: u32, _actor: Actor, _measure: bool) -> Audience { Audience::default() }
     fn summaries(&mut self, peer: u32, epoch: f64, fields: &mut Fields) -> Result<()>;
     fn own(&mut self, peer: u32, epoch: f64) -> Result<Correction<'_>>;
     /// Own correction together with a manned 2005 turret's `(turret_id, [ask_yaw, ask_pitch])`
-    /// when the player is manning one; `None` for 2004, bots and unmounted players.
+    /// when the player is manning one, and a living, unseated saber hero's own combo state;
+    /// `None` for 2004, bots, unmounted players and soldiers without a combo.
     fn own_with_ask(&mut self, peer: u32, epoch: f64) -> Result<OwnCapture<'_>> {
-        Ok(OwnCapture { correction: self.own(peer, epoch)?, turret_ask: None })
+        Ok(OwnCapture { correction: self.own(peer, epoch)?, turret_ask: None, hero_combo: None })
     }
     fn events(&mut self, events: &mut super::journal::Events);
     fn created(&self) -> &[WireDynamicFact] { &[] }
@@ -49,15 +57,16 @@ pub trait World {
     fn status(&self, id: crate::store::StrId) -> &[u16];
     fn edges(&self,_handle:usize)->Option<&super::edges::Host> {None}
 }
-/// Own summaries hold up to three protocol fields (spawn, personal record and a
-/// manned 2005 turret's asked aim). Their nested byte allocations return to
-/// this client when the next staggered capture replaces them.
+/// Own summaries hold up to four protocol fields (spawn, personal record, a
+/// manned 2005 turret's asked aim and a saber hero's own combo state). Their
+/// nested byte allocations return to this client when the next staggered
+/// capture replaces them.
 pub struct Fields { pub values: Vec<WireField>, spare: Vec<WireField> }
 impl Default for Fields {
-    // ownSummaryFields keeps the spawn, personal-record and gunner turret-aim schemas.
+    // ownSummaryFields keeps the spawn, personal-record, gunner turret-aim and hero combo schemas.
     // Separate free and live banks let a replacement reuse every byte vector.
     // A failed copy returns its bank before the next publication retries.
-    fn default() -> Self { Self { values: Vec::with_capacity(3), spare: (0..3).map(|_| WireField { payload: Vec::with_capacity(900), ..Default::default() }).collect() } }
+    fn default() -> Self { Self { values: Vec::with_capacity(4), spare: (0..4).map(|_| WireField { payload: Vec::with_capacity(900), ..Default::default() }).collect() } }
 }
 impl Fields {
     pub fn clear(&mut self) { self.spare.extend(self.values.drain(..)); }
@@ -88,6 +97,18 @@ impl Fields {
         self.values.push(field);
         Ok(())
     }
+    /// A saber hero's own combo state (kind 38), keyed by his soldier id and life: the same
+    /// bytes while the state runs, so the codec sends it only until a change is acknowledged.
+    pub fn push_hero_combo(&mut self, (id, life, combo): HeroCombo) -> Result<()> {
+        let mut field = self.spare.pop().ok_or("own summary capacity exceeded")?;
+        if super::own_melee::MAX_LEN > field.payload.capacity() { self.spare.push(field); return Err("summary exceeds bounds"); }
+        field.id = id;
+        field.schema = super::own_melee::SCHEMA;
+        field.generation = life;
+        combo.encode_into(&mut field.payload);
+        self.values.push(field);
+        Ok(())
+    }
 }
 pub struct Personal {
     // The transport client id and the source's qualified peer id have
@@ -110,9 +131,9 @@ impl Personal {
 #[derive(Clone, Copy)]
 struct Recipient { at: usize, full: bool, actor: Actor }
 struct Candidate { tick: f64, holders: [u64; 4] }
-struct Group { value: WirePublishedGroup, joined: bool }
+struct Group { projection: Projection, value: WirePublishedGroup, joined: bool }
 impl Default for Group {
-    fn default() -> Self { Self { value: WirePublishedGroup { clients: Vec::with_capacity(CLIENTS), parts: Vec::with_capacity(256), ..Default::default() }, joined: false } }
+    fn default() -> Self { Self { projection: Projection::default(), value: WirePublishedGroup { clients: Vec::with_capacity(CLIENTS), parts: Vec::with_capacity(256), ..Default::default() }, joined: false } }
 }
 /// All result bytes belong to this publisher until its next call. The host
 /// copies spans into transport-owned buffers after the native borrow ends.
@@ -121,7 +142,12 @@ pub struct Publisher {
     // Encoded groups are cached before a client's own preparation finishes.
     // A failed own builder can leave a cache entry, but only a later join
     // makes that group visible to transport. group_order records those joins.
-    groups: [Group; 4], group_count: usize, group_order: Vec<usize>,
+    pub(crate) dedicated: bool,
+    group_bytes: usize,
+    pub(crate) distance_pilot: Option<bool>,
+    pub(crate) distant_candidates: u32,
+    pub(crate) suppressed: u32,
+    groups: Vec<Group>, group_count: usize, group_order: Vec<usize>,
     recipients: Vec<Recipient>, candidates: Vec<Candidate>, chosen: Vec<f64>, costs: [f64; CLIENTS],
     edge_spare: Vec<WirePublishedEdges>, reliable_spare: Vec<WirePublishedReliable>,
     pub events: super::journal::Events, last_encodes: u32,
@@ -144,7 +170,8 @@ impl Publisher {
         let mut block = Block::default(); block.words.reserve(OUTPUT_WORDS + WirePublicationOutput::WORDS + 5); block.heap.reserve(OUTPUT_WORDS);
         Self { output: WirePublicationOutput { own: Vec::with_capacity(512), acks: Vec::with_capacity(CLIENTS), edges: Vec::with_capacity(CLIENTS),
                 created: Vec::with_capacity(128), retired: Vec::with_capacity(4096), records: Vec::with_capacity(64), reliable: Vec::with_capacity(CLIENTS), faults: Vec::with_capacity(CLIENTS + 1), ..Default::default() },
-            block, bytes: Vec::with_capacity(arena), groups: std::array::from_fn(|_| Group::default()), group_count: 0, group_order: Vec::with_capacity(4),
+            block, bytes: Vec::with_capacity(arena), groups: (0..4).map(|_| Group::default()).collect(), group_count: 0, group_order: Vec::with_capacity(CLIENTS),
+            dedicated: false, group_bytes: capacity.parts * codec::MAX_DATAGRAM, distance_pilot: None, distant_candidates: 0, suppressed: 0,
             recipients: Vec::with_capacity(CLIENTS), candidates: Vec::with_capacity(CLIENTS * 8), chosen: Vec::with_capacity(3), costs: [1024.; CLIENTS],
             edge_spare: (0..32).map(|_| WirePublishedEdges { received: Vec::with_capacity(32), results: Vec::with_capacity(32), ..Default::default() }).collect(),
             reliable_spare: (0..32).map(|_| WirePublishedReliable { records: Vec::with_capacity(64), ..Default::default() }).collect(), events: super::journal::Events::with_bounds(bounds), last_encodes: 0, own_facts: Vec::with_capacity(CLIENTS) }
@@ -184,6 +211,9 @@ impl Publisher {
     }
     pub fn admit(&mut self, clients: usize) {
         self.events.reserve(clients);
+        // Different audiences can share a baseline without sharing the encoded bytes.
+        let needed = clients.clamp(4, CLIENTS);
+        if needed > self.groups.len() { self.groups.resize_with(needed, Group::default); }
         // Edge and reliable banks follow actual admissions. A 32-peer battle
         // does not need the nested storage for all 256 protocol connections.
         while self.edge_spare.len() + self.output.edges.len() < clients.min(CLIENTS) {
@@ -193,6 +223,7 @@ impl Publisher {
             self.reliable_spare.push(WirePublishedReliable { records: Vec::with_capacity(64), ..Default::default() });
         }
         let bytes = ARENA.max(clients.min(CLIENTS) * 2400 + 48 * 1024);
+        let bytes = bytes.max(needed * self.group_bytes + clients.min(CLIENTS) * 2400);
         self.bytes.reserve(bytes.saturating_sub(self.bytes.len()));
     }
     // Metadata rows with nested lists return to their original free banks.
@@ -243,10 +274,11 @@ impl Publisher {
     // partsFor encodes each selected baseline once. Copying its datagrams
     // into the publication arena lets the encoder reuse scratch for the next
     // baseline without changing bytes already assigned to another client.
-    fn group(&mut self, runtime: &mut Runtime, tick: f64, epoch: f64, base: f64, interval: f64) -> Result<usize> {
-        if let Some(at) = self.groups[..self.group_count].iter().position(|g| g.value.baseline == base) { return Ok(at); }
-        let parts = runtime.encode(tick, epoch, base, interval)?;
+    fn group(&mut self, runtime: &mut Runtime, tick: f64, epoch: f64, base: f64, interval: f64, projection: Projection) -> Result<usize> {
+        if let Some(at) = self.groups[..self.group_count].iter().position(|g| g.value.baseline == base && g.projection == projection) { return Ok(at); }
+        let parts = runtime.encode_for(tick, epoch, base, interval, Some(projection))?;
         let at = self.group_count; let group = self.groups.get_mut(at).ok_or("publication baseline capacity exceeded")?;
+        group.projection = projection;
         group.value.baseline = base;
         for part in parts { group.value.parts.push(append(&mut self.bytes, part)?); group.value.bytes += part.len() as f64; }
         self.group_count += 1; Ok(at)
@@ -338,7 +370,34 @@ impl Publisher {
             // while joining the visible group follows successful event packing.
             // A later own-packet failure keeps charges for earlier sends.
             let result = (|| -> Result<()> {
-                let group = if recipient.full { Some(self.group(runtime, tick, host.epoch, base, host.interval)?) } else { None };
+                let p = c.publication.as_ref().unwrap();
+                let mut current = world.audience(p.peer, recipient.actor, self.distance_pilot.is_some() && recipient.full);
+                if self.distance_pilot.is_some() {
+                    self.distant_candidates = self.distant_candidates.saturating_add(current.count());
+                    if self.distance_pilot == Some(true) { self.suppressed = self.suppressed.saturating_add(current.count()); }
+                    else { current.reveal_units(); }
+                }
+                current.dedicated = self.dedicated;
+                if self.dedicated {
+                    if let Some((id, life)) = recipient.actor.unit {
+                        if runtime.latest().is_some_and(|s| s.world.iter().any(|field| field.schema == 6.
+                            && field.id == 100000. + id && field.generation == life
+                            && field.payload.get(20).is_some_and(|len| *len > 0))) {
+                            current.repair = Some(id as u32);
+                        }
+                    }
+                }
+                // Normalize views with no outstanding offer to keep public encodes shared.
+                if let Some(slot) = current.offer {
+                    if !runtime.latest().is_some_and(|s| s.world.iter().any(|f| f.schema == f64::from(super::mission::HERO_OFFER_SCHEMA) && f.id == f64::from(slot))) {
+                        current.offer = None;
+                    }
+                }
+                let baseline = if base == 0. { Audience::default() }
+                    else { p.ring.audience(base, host.epoch).ok_or("missing recipient baseline")? };
+                let group = if recipient.full {
+                    Some(self.group(runtime, tick, host.epoch, base, host.interval, Projection { current, baseline })?)
+                } else { None };
                 if recipient.full && base == 0. { c.metrics[6] += 1.; }
                 let p = c.publication.as_mut().unwrap();
                 if !p.cached || tick >= c.summaries_due || p.spawn_protected != recipient.actor.spawn_protected {
@@ -348,11 +407,11 @@ impl Publisher {
                 // An awaiting player can publish spawn choices before a body
                 // exists. Keep those summaries, but never fabricate a physics
                 // checkpoint for a bodiless actor.
-                let (correction, turret_ask) = if recipient.actor.spectator || recipient.actor.unit.is_none() {
-                    (None, None)
+                let (correction, turret_ask, hero_combo) = if recipient.actor.spectator || recipient.actor.unit.is_none() {
+                    (None, None, None)
                 } else {
                     let captured = world.own_with_ask(p.peer, host.epoch)?;
-                    (Some(captured.correction), captured.turret_ask)
+                    (Some(captured.correction), captured.turret_ask, captured.hero_combo)
                 };
                 // A manned 2005 turret's asked aim travels only in its gunner's own datagram,
                 // refreshed every publication tick (never cached across ticks and never in BNS1).
@@ -360,20 +419,36 @@ impl Publisher {
                 if let Some((turret_id, ask)) = turret_ask {
                     p.fields.push_turret_ask(turret_id, tick, ask)?;
                 }
+                // So does a saber hero's own combo state, taken with the correction it belongs to.
+                p.fields.remove_schema(super::own_melee::SCHEMA);
+                if let Some(combo) = hero_combo {
+                    p.fields.push_hero_combo(combo)?;
+                }
                 // prepareOwn stores exactly the new personal field set, while
                 // a missing correction inherits its chosen baseline's body.
                 // It commits before cosmetic packing, as the prior host did.
-                let prepared = p.ring.write(tick, host.epoch, base, correction.as_ref().map(|c| c.payload), &p.fields.values)?;
-                let (own, previous) = p.ring.prepared(&prepared);
-                // The receiver reads the life from the correction's record and
-                // the team from its payload's header.
-                let mut facts = OwnFacts { client: c.id, epoch: host.epoch, tick, complete: group.is_some(),
-                    correction: correction.as_ref().map(|c| (c.generation, own.payload.as_deref()
-                        .and_then(|b| crate::prediction::corrections::decode_own_player_header(b).ok()).map_or(0, |h| h.team))) };
-                p.correction.0.clear();
-                if let Some(correction) = correction { codec::own_correction_into(&mut p.correction, correction.id, correction.generation, correction.schema,
-                    own.payload.as_deref().unwrap(), previous.and_then(|b| b.payload.as_deref()))?; }
-                codec::world_section_into(&mut p.summaries, &own.summaries, previous.map_or(&[], |b| &b.summaries))?;
+                // The hero combo record is optional: when the datagram would not fit with it, the tick is stored
+                // and sent again without it (his client reconciles that tick from the shared display), and his
+                // correction is never left out for it.
+                let mut facts = loop {
+                    let prepared = p.ring.write(tick, host.epoch, base, correction.as_ref().map(|c| c.payload), &p.fields.values)?;
+                    let (own, previous) = p.ring.prepared(&prepared);
+                    // The receiver reads the life from the correction's record and
+                    // the team from its payload's header.
+                    let facts = OwnFacts { client: c.id, epoch: host.epoch, tick, complete: group.is_some(),
+                        correction: correction.as_ref().map(|c| (c.generation, own.payload.as_deref()
+                            .and_then(|b| crate::prediction::corrections::decode_own_player_header(b).ok()).map_or(0, |h| h.team))) };
+                    p.correction.0.clear();
+                    if let Some(correction) = correction.as_ref() { codec::own_correction_into(&mut p.correction, correction.id, correction.generation, correction.schema,
+                        own.payload.as_deref().unwrap(), previous.and_then(|b| b.payload.as_deref()))?; }
+                    codec::world_section_into(&mut p.summaries, &own.summaries, previous.map_or(&[], |b| &b.summaries))?;
+                    let sections = if p.correction.0.is_empty() { 0 } else { 2 + p.correction.0.len() } + 2 + p.summaries.0.len();
+                    let with_record = p.fields.values.iter().any(|f| f.schema == super::own_melee::SCHEMA);
+                    if !with_record || OWN_HEADER + sections <= codec::MAX_DATAGRAM {
+                        break facts;
+                    }
+                    p.fields.remove_schema(super::own_melee::SCHEMA);
+                };
                 let has_correction = !p.correction.0.is_empty();
                 if !has_correction { facts.correction = None; }
                 // ownDatagramBudget excludes the potential cosmetic length
@@ -404,6 +479,7 @@ impl Publisher {
                     c.metrics[1] += 1.; c.metrics[2] += p.packet.0.len() as f64;
                     super::host::charge(&mut c.sent, &mut c.sent_bytes, at, p.packet.0.len() as f64);
                 }
+                if recipient.full { p.ring.complete(tick, host.epoch, current); }
                 self.own_facts.push(facts);
                 c.metrics[3] = p.outbox.dropped; c.metrics[4] = p.outbox.owed_dropped; c.metrics[5] = p.outbox.resent;
                 if recipient.full { c.metrics[0] += 1.; }

@@ -69,6 +69,7 @@ struct Part {
     row: [f64; draw::REC_STRIDE],
     node: usize,
     enclosed: bool,
+    joints: Vec<usize>,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct TurretMuzzle {
@@ -400,6 +401,11 @@ impl Turrets {
                 .collect::<Vec<_>>();
             let mut recipes = Vec::new();
             for (part, node, enclosed) in parts {
+                let mut joints: Vec<_> = part.joints.iter().zip(&part.weights)
+                    .filter_map(|(&joint, &weight)| (weight > 0.0).then_some(usize::from(joint)))
+                    .collect();
+                joints.sort_unstable();
+                joints.dedup();
                 let part = bfe_content_native::placed::Part {
                     instance: part.instance,
                     attachment: part.attachment.clone(),
@@ -421,7 +427,7 @@ impl Turrets {
                 };
                 let admission = crate::static_scene::moving_props(bridge, content, textures, Placements { parts: vec![part], deferred: 0 }, shadow_cascades)?;
                 for row in admission.records {
-                    recipes.push(Part { row, node, enclosed });
+                    recipes.push(Part { row, node, enclosed, joints: joints.clone() });
                 }
             }
             // Camera owns obstruction and easing. Resource admission supplies
@@ -716,6 +722,31 @@ impl Turrets {
                 row[draw::REC_MOTION_ID]=17179869184.+t.id;row[draw::REC_MOTION_GENERATION]=t.generation;row[draw::REC_MOTION_PART]=part_index as f64;
                 row[draw::REC_WORLD..draw::REC_WORLD + 16].copy_from_slice(world);
                 row[draw::REC_BIND_INVERSE..draw::REC_BIND_INVERSE + 16].copy_from_slice(&inverse.elements);
+                if row[draw::REC_KIND] == 1.0 || row[draw::REC_KIND] == draw::KIND_BLENDED {
+                    // The renderer culls in the record's object space. A skinned
+                    // barrel may be far outside its bind sphere after the drum turns.
+                    let at = draw::REC_SPHERE;
+                    let center = [row[at], row[at + 1], row[at + 2]];
+                    let radius = row[at + 3];
+                    let mut lo = [f64::INFINITY; 3];
+                    let mut hi = [f64::NEG_INFINITY; 3];
+                    for &joint in part.joints.iter().filter(|&&joint| joint < count) {
+                        let skin = Matrix4 { elements: std::array::from_fn(|i| f64::from(t.skin[joint * 16 + i])) };
+                        let mut transform = inverse;
+                        transform.multiply(&skin);
+                        let (posed, extent) = bfe_render::math::sphere_to_world(&transform.elements, &center, radius);
+                        for axis in 0..3 {
+                            lo[axis] = lo[axis].min(posed[axis] - extent);
+                            hi[axis] = hi[axis].max(posed[axis] + extent);
+                        }
+                    }
+                    if lo[0].is_finite() && hi[0].is_finite() {
+                        for axis in 0..3 {
+                            row[at + axis] = (lo[axis] + hi[axis]) * 0.5;
+                        }
+                        row[at + 3] = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).hypot(hi[2] - lo[2]) * 0.5;
+                    }
+                }
                 row[draw::REC_BONES] = count as f64;
                 row[draw::REC_BONE_AT] = bones as f64;
                 bridge.r.core.bones[bones * 16..(bones + count) * 16].copy_from_slice(&t.skin);

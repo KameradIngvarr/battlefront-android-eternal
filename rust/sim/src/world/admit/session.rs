@@ -113,6 +113,7 @@ impl RegistryInput {
             });
         }
         for i in 0..array(battle.vehicle_def.as_ref().and_then(|v| v.get("spawns"))).len() { out.posts.push(format!("transport-{i}")); }
+        out.posts.extend(bfe_content::registry::space_transport_post_names(battle));
         Ok(out)
     }
 }

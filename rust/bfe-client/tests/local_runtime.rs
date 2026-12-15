@@ -1198,6 +1198,7 @@ fn threaded_world_steps_at_60hz_without_blocking_or_allocating_on_render_thread(
             flight: ClientFlightCommand::default(),
             view_tick: 42.5,
             fire_aim: Some([0.2,-0.03]),
+            vehicle_sight: None,
             flight_mode: false,
         });
         let _ = world

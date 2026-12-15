@@ -21,6 +21,68 @@ pub struct Seat {
     pub rates: [f64; 6],
     pub aim: f64,
 }
+
+impl Seat {
+    /// Fixed chase HUD anchor baked from the seat's default 4:3 framing.
+    pub fn classic_reticle_y<T: Math>(&self) -> f64 {
+        let half_height = T::tan(self.third / 2.0) / super::lens::REFERENCE_ASPECT;
+        let y = 0.5 - 0.5 * T::tan(self.tilt) / half_height;
+        if y.is_finite() && half_height > 0.0 { y.clamp(0.0, 1.0) } else { 0.5 }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct PilotChase {
+    pub fast_fov: f64,
+    pub slow_offset: V,
+    pub fast_offset: V,
+    pub speed_range: [f64; 2],
+}
+
+impl PilotChase {
+    fn fraction(&self, velocity: V, direction: V) -> f64 {
+        let [start, end] = self.speed_range;
+        if self.fast_fov > 0.0 && end > start {
+            clamp((velocity.dot(&direction) - start) / (end - start), 0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn fov(&self, normal: f64, fraction: f64) -> f64 {
+        if self.fast_fov > 0.0 { normal + (self.fast_fov - normal) * fraction } else { normal }
+    }
+
+    fn offset(&self, normal: V, fraction: f64) -> V {
+        let offset = mix_vectors(self.slow_offset, self.fast_offset, fraction);
+        if offset.length_sq() > 0.0 { offset } else { normal }
+    }
+}
+
+/// Rest pose of the chase camera before interpolation or wall pull-in.
+pub fn chase_pose<T: Math>(frame: &M, direction: V, center: V, tilt: f64) -> (V, Q) {
+    let turn = look_basis(scale(direction, -1.0), column(frame, 1));
+    let tilt = axis::<T>(V::new(1.0, 0.0, 0.0), -tilt);
+    (transformed(center, frame), mul(turn, tilt))
+}
+
+/// Carry the ideal camera's ray forward to the seat eye's depth.
+pub fn chase_sight(pivot: V, turn: Q, offset: V, eye: V, direction: V) -> (V, V) {
+    let rest = add(pivot, rotate(offset, turn));
+    (plus(rest, direction, sub(eye, rest).dot(&direction)), direction)
+}
+
+fn pilot_pull<C: Cast>(input: &Input, frame: &M, turn: Q, world: &mut C) -> V {
+    let base = transformed(V::new(0.0, 1.5, 0.0), frame);
+    let top = input.bounds[4];
+    if !top.is_finite() || top <= 0.0 {
+        return base;
+    }
+    let height = top * if input.walking { 0.8 } else { 0.9 };
+    let raised = transformed(V::new(0.0, height, 0.0), frame);
+    let rise = sub(raised, base);
+    plus(base, rise, clearance(world, base, rise, turn, 0.08, false))
+}
 // VehicleCamera's inputs distinguish several frames that can share a hull.
 // Position is authority or displayed position on the caller's own clock.
 // The seat frame leaves a repulsor pilot's lean and vertical bob out.
@@ -70,6 +132,16 @@ pub struct Input {
     pub bike: bool,
     pub view: Seat,
 }
+
+fn seat_direction<T: Math>(input: &Input, authored: bool) -> V {
+    let direction = input.preview.unwrap_or(input.direction);
+    if authored && !input.flying && !input.walking && input.seat == 0 {
+        let horizontal = T::hypot2(direction.x, direction.z);
+        V::new(T::sin(input.yaw) * horizontal, direction.y, T::cos(input.yaw) * horizontal)
+    } else {
+        direction
+    }
+}
 #[derive(Default)]
 pub struct Vehicle {
     pub set: bool,
@@ -81,6 +153,7 @@ pub struct Vehicle {
     pub fov: f64,
     pub enclosed: bool,
     pub look_at: V,
+    pub sight: Option<(V, V)>,
     last_health: Option<f64>,
     hit_shake: f64,
     blend_time: Option<f64>,
@@ -88,9 +161,11 @@ pub struct Vehicle {
     blend_q: Q,
     blend_fov: f64,
     /// When true, ground vehicle and walker pilots use each class's authored
-    /// TrackCenter, TrackOffset, TiltValue and FOV via `Vehicle::seat` locked
-    /// to the sloped hull frame instead of the fallback chase boom.
+    /// TrackCenter, TrackOffset, TiltValue and FOV via `Vehicle::seat`
+    /// instead of the fallback chase boom.
     pub authored_pilot_chase: bool,
+    pub pilot_chase: PilotChase,
+    pub swbf2: bool,
     /// How the horizontal angle becomes the drawn one (`lens.rs`); the released rule by default.
     pub lens: super::lens::Lens,
 }
@@ -119,6 +194,7 @@ impl Vehicle {
         if input.reset {
             self.set = false
         }
+        self.sight = None;
         if input.flying && input.seat == 0 {
             self.flight::<T, C>(input, cam, dt, world);
             return;
@@ -159,6 +235,10 @@ impl Vehicle {
             }) * DEG
         } else if input.first {
             input.view.first
+        } else if !input.first && input.seat == 0 && !input.walking {
+            let heading = V::new(T::sin(input.yaw), 0.0, T::cos(input.yaw));
+            let fraction = self.pilot_chase.fraction(input.velocity, heading);
+            self.pilot_chase.fov(input.view.third, fraction)
         } else {
             input.view.third
         };
@@ -175,7 +255,7 @@ impl Vehicle {
         let group = if input.flying { Group::Flight } else { Group::Vehicle };
         cam.fov = self.lens.vertical::<T>(self.fov, cam.aspect, fov_aspect, group);
         if input.first {
-            self.eye(input, cam)
+            self.eye::<T>(input, cam)
         } else if mode == 0 {
             self.chase::<T, C>(input, cam, dt, fresh, world)
         } else {
@@ -195,7 +275,7 @@ impl Vehicle {
     // Its strict 15 cm margins keep a saddle outside the hidden hull case.
     // Heading comes from aim or preview, while up remains the subject's up.
     // This path snaps at once; only flight cockpit transitions blend a pose.
-    fn eye(&mut self, i: &Input, cam: &mut Camera) {
+    fn eye<T: Math>(&mut self, i: &Input, cam: &mut Camera) {
         let frame = if i.eye_hull { &i.hull } else { &i.frame };
         let up = column(frame, 1);
         cam.p = if let Some(eye) = i.eye_node {
@@ -217,7 +297,9 @@ impl Vehicle {
                 && local.y < b[4] - 0.15
                 && local.z > b[2] + 0.15
                 && local.z < b[5] - 0.15);
-        cam.q = look_basis(scale(i.preview.unwrap_or(i.direction), -1.0), up);
+        let direction = seat_direction::<T>(i, self.authored_pilot_chase);
+        cam.q = look_basis(scale(direction, -1.0), up);
+        self.sight = Some((cam.p, direction));
     }
     // Where it rests: behind the heading (half the nose's pitch) and above.
     // The walls: the boom from the hull's centre to the camera.
@@ -324,20 +406,16 @@ impl Vehicle {
         fresh: bool,
         world: &mut C,
     ) {
-        let track_frame = if self.authored_pilot_chase && i.seat == 0 {
+        let track_frame = if self.authored_pilot_chase && i.seat == 0 && i.walking {
             &i.hull
         } else {
             &i.frame
         };
-        let up = column(track_frame, 1);
-        let want = mul(
-            look_basis(
-                scale(i.preview.unwrap_or(i.direction), -1.0),
-                up,
-            ),
-            axis::<T>(V::new(1.0, 0.0, 0.0), -i.view.tilt),
-        );
-        let pivot = transformed(i.view.center, track_frame);
+        let direction = seat_direction::<T>(i, self.authored_pilot_chase);
+        let (pivot, want) = chase_pose::<T>(track_frame, direction, i.view.center, i.view.tilt);
+        let eye_frame = if i.eye_hull { &i.hull } else { &i.frame };
+        let eye = transformed(i.view.eye, eye_frame);
+        self.sight = Some(chase_sight(pivot, want, i.view.offset, eye, direction));
         let snap = fresh || cam.p.distance_to(&pivot) > 80.0;
         cam.q = if snap || i.human {
             want
@@ -345,7 +423,11 @@ impl Vehicle {
             slerp::<T>(cam.q, want, 1.0 - T::exp(-i.view.aim * dt))
         };
         cam.up = rotate(UP, cam.q);
-        let origin = transformed(V::new(0.0, 1.5, 0.0), track_frame);
+        let origin = if self.authored_pilot_chase && i.seat == 0 {
+            pilot_pull(i, track_frame, cam.q, world)
+        } else {
+            transformed(V::new(0.0, 1.5, 0.0), track_frame)
+        };
         self.follow::<T, C>(i.view, cam, origin, pivot, snap, dt, world);
     }
     // Ports VehicleCamera.follow's obstruction and per-axis release.
@@ -370,13 +452,14 @@ impl Vehicle {
         let target = add(rotate(seat.offset, cam.q), pivot);
         let boom = sub(target, origin);
         let clear = clearance(world, origin, boom, cam.q, 0.08, false);
-        if snap || clear < self.reach {
+        let retract = clear < self.reach;
+        if snap || retract {
             self.reach = clear
         } else {
             self.reach += (clear - self.reach) * (1.0 - T::exp(-6.0 * dt));
         }
         let target = plus(origin, boom, self.reach);
-        if snap {
+        if snap || retract {
             cam.p = target
         } else {
             ease_axes::<T>(cam, target, seat.rates, dt);
@@ -438,11 +521,14 @@ impl Vehicle {
         self.last_health = Some(i.health);
         self.hit_shake = (self.hit_shake - dt).max(0.0);
         self.speed_effect = 0.0;
+        let direction = rotate(V::new(0.0, 0.0, 1.0), i.flight_frame);
+        let fraction = self.pilot_chase.fraction(i.velocity, direction);
         if i.first {
             let up = rotate(UP, i.drawn);
             cam.up = up;
             cam.p = add(rotate(i.view.eye, i.drawn), i.position);
             cam.q = mul(i.drawn, axis::<T>(UP, PI));
+            self.sight = Some((cam.p, direction));
             self.enclosed = true;
             cam.near = 0.03;
             if self.hit_shake != 0.0 {
@@ -456,26 +542,30 @@ impl Vehicle {
             cam.near = 0.1;
             let mut frame = M::default();
             frame.compose(&i.position, &i.flight_frame, &V::new(1.0, 1.0, 1.0));
-            let want = mul(
-                look_basis(
-                    rotate(V::new(0.0, 0.0, -1.0), i.flight_frame),
-                    rotate(UP, i.flight_frame),
-                ),
-                axis::<T>(V::new(1.0, 0.0, 0.0), -i.view.tilt),
-            );
-            let pivot = transformed(i.view.center, &frame);
+            let mut view = i.view;
+            view.offset = self.pilot_chase.offset(view.offset, fraction);
+            if self.swbf2 {
+                view.tilt = 0.087_665;
+            }
+            let (pivot, want) = chase_pose::<T>(&frame, direction, view.center, view.tilt);
+            let eye = transformed(view.eye, &frame);
+            self.sight = Some(chase_sight(pivot, want, view.offset, eye, direction));
             let snap = fresh || cam.p.distance_to(&pivot) > 80.0;
-            cam.q = if snap {
+            cam.q = if snap || self.swbf2 {
                 want
             } else {
                 slerp::<T>(cam.q, want, 1.0 - T::exp(-i.view.aim * dt))
             };
             cam.up = rotate(UP, cam.q);
-            let origin = transformed(V::new(0.0, 1.5, 0.0), &frame);
-            self.follow::<T, C>(i.view, cam, origin, pivot, snap, dt, world);
+            let origin = if self.authored_pilot_chase {
+                pilot_pull(i, &frame, cam.q, world)
+            } else {
+                transformed(V::new(0.0, 1.5, 0.0), &frame)
+            };
+            self.follow::<T, C>(view, cam, origin, pivot, snap, dt, world);
             self.look_at = pivot;
         }
-        let across = if i.first { i.view.first } else { i.view.third };
+        let across = if i.first { i.view.first } else { self.pilot_chase.fov(i.view.third, fraction) };
         let fov_aspect = if self.authored_pilot_chase {
             cam.aspect.min(4.0 / 3.0)
         } else {
@@ -617,6 +707,32 @@ mod tests {
         }
     }
 
+    struct WallBehind;
+    impl Cast for WallBehind {
+        fn cast(&mut self, origin: V, direction: V, far: f64, _static_only: bool) -> Option<f64> {
+            let distance = (-2.0 - origin.z) / direction.z;
+            (direction.z < 0.0 && (0.0..=far).contains(&distance)).then_some(distance)
+        }
+    }
+
+    #[test]
+    fn chase_sight_starts_at_eye_depth_even_when_a_wall_pulls_the_camera_in() {
+        let mut vehicle = Vehicle::new();
+        vehicle.authored_pilot_chase = true;
+        let mut camera = base_camera();
+        let mut input = pilot_input(false, seat_spec([0., 2., 0.], [0., 1., 8.], 5.));
+        vehicle.frame::<V8, _>(&input, &mut camera, 1.0 / 60.0, &mut OpenWorld);
+        let open = camera.p;
+        let (origin, direction) = vehicle.sight.unwrap();
+        assert!((sub(origin, transformed(input.view.eye, &input.hull)).dot(&direction)).abs() < 1e-9);
+        assert!(plus(open, direction, sub(origin, open).dot(&direction)).distance_to(&origin) < 1e-9);
+
+        input.reset = false;
+        vehicle.frame::<V8, _>(&input, &mut camera, 1.0 / 60.0, &mut WallBehind);
+        assert!(open.z < -7.0 && camera.p.z > -2.0);
+        assert_eq!(vehicle.sight, Some((origin, direction)));
+    }
+
     fn base_camera() -> Camera {
         Camera {
             p: V::new(0.0, 0.0, 0.0),
@@ -729,29 +845,25 @@ mod tests {
         assert!((fwd.y - -t5.sin()).abs() < 1e-9);
         assert!((fwd.z - t5.cos()).abs() < 1e-9);
 
-        // Downhill slope (12 deg nose-down hull, zero roll): TrackCenter rides with the pitched hull so
-        // the camera lifts over the rear gun shield while staying upright with no side roll.
+        // The hover chase follows heading without inheriting hull pitch.
         let slope = 12.0 * DEG;
         let mut sloped = pilot_input(false, hover);
         let hull_q = axis::<V8>(V::new(1.0, 0.0, 0.0), slope);
         sloped.hull.compose(&V::new(0.0, 0.0, 0.0), &hull_q, &V::new(1.0, 1.0, 1.0));
         v.frame::<V8, _>(&sloped, &mut cam, 1.0 / 60.0, &mut world);
-        let piv_y = 2.0 * slope.cos() + 5.0 * slope.sin();
-        let piv_z = 2.0 * slope.sin() - 5.0 * slope.cos();
-        assert!((cam.p.y - (piv_y + 0.5 * t5.cos() + 5.0 * t5.sin())).abs() < 1e-9);
-        assert!((cam.p.z - (piv_z + 0.5 * t5.sin() - 5.0 * t5.cos())).abs() < 1e-9);
-        assert!(cam.p.y > 3.9, "sloped hover camera should lift cleanly above gun shield: y={}", cam.p.y);
+        assert!((cam.p.y - (2.0 + 0.5 * t5.cos() + 5.0 * t5.sin())).abs() < 1e-9);
+        assert!((cam.p.z - (-5.0 + 0.5 * t5.sin() - 5.0 * t5.cos())).abs() < 1e-9);
         let right = rotate(V::new(1.0, 0.0, 0.0), cam.q);
         assert!(right.y.abs() < 1e-9, "pure pitch slope has zero horizon roll");
 
-        // Side slope (10 deg hull roll): camera horizon tilts with the hull's up vector.
+        // A hover's spring motion doesn't tilt the camera horizon.
         let roll = 10.0 * DEG;
         let mut banked = pilot_input(false, hover);
         let bank_q = axis::<V8>(V::new(0.0, 0.0, 1.0), roll);
         banked.hull.compose(&V::new(0.0, 0.0, 0.0), &bank_q, &V::new(1.0, 1.0, 1.0));
         v.frame::<V8, _>(&banked, &mut cam, 1.0 / 60.0, &mut world);
         let banked_up = rotate(UP, cam.q);
-        assert!((banked_up.x - -roll.sin() * t5.cos()).abs() < 1e-6, "camera up tilts with hull roll: {:?}", banked_up);
+        assert!(banked_up.x.abs() < 1e-9);
 
         // Walker pilot on a slope: TrackCenter and camera up also follow the sloped hull.
         let walker_spec = seat_spec([0.0, 10.0, -3.0], [0.0, 0.0, 5.0], 6.0);

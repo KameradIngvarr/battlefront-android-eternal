@@ -1,12 +1,14 @@
 //! Cold seatView records become typed resource facts before admission ends.
 //! Cameras and network preview retain all numerical behavior. Frame packing
 //! never searches authored JSON or resolves a property name for a live seat.
-use bfe_presentation::{cameras::vehicle::Seat, layout::camera_frame as f, network_layout::net_preview_frame as p};
+use bfe_presentation::{cameras::{math::V8, vehicle::{PilotChase, Seat}}, layout::camera_frame as f, network_layout::net_preview_frame as p};
 use serde_json::Value;
 use three::Vector3;
 #[derive(Clone, Copy)]
 pub struct View {
     camera: Seat,
+    pub pilot_chase: PilotChase,
+    pub classic_reticle_y: f64,
     pivot: [f64; 3],
     up: [f64; 3],
     pub turret: bool,
@@ -31,16 +33,24 @@ impl View {
     // This conversion changes representation only, including missing vectors
     // and optional arcs; it does not choose another camera or default policy.
     pub fn new(row: &Value) -> Self {
+        let camera = Seat {
+            eye: v(&row["eye"]),
+            center: v(&row["center"]),
+            offset: v(&row["offset"]),
+            tilt: row["tilt"].as_f64().unwrap_or(0.),
+            first: row["firstFov"].as_f64().unwrap_or(0.),
+            third: row["thirdFov"].as_f64().unwrap_or(0.),
+            rates: std::array::from_fn(|i| row["moveTension"][i].as_f64().unwrap_or(0.)),
+            aim: row["aimTension"].as_f64().unwrap_or(0.),
+        };
         Self {
-            camera: Seat {
-                eye: v(&row["eye"]),
-                center: v(&row["center"]),
-                offset: v(&row["offset"]),
-                tilt: row["tilt"].as_f64().unwrap_or(0.),
-                first: row["firstFov"].as_f64().unwrap_or(0.),
-                third: row["thirdFov"].as_f64().unwrap_or(0.),
-                rates: std::array::from_fn(|i| row["moveTension"][i].as_f64().unwrap_or(0.)),
-                aim: row["aimTension"].as_f64().unwrap_or(0.),
+            classic_reticle_y: camera.classic_reticle_y::<V8>(),
+            camera,
+            pilot_chase: PilotChase {
+                fast_fov: row["fastFov"].as_f64().unwrap_or(0.),
+                slow_offset: v(&row["slowOffset"]),
+                fast_offset: v(&row["fastOffset"]),
+                ..PilotChase::default()
             },
             pivot: vector(&row["pivot"]),
             up: vector(&row["up"]),

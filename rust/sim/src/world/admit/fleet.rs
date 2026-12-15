@@ -29,6 +29,15 @@ fn error(message: impl Into<String>) -> AdmitError {
     AdmitError::Content { stage: Stage::Fleet, message: message.into() }
 }
 
+fn walker_camera_sections(battle: &bfe_content::battle::Battle, name: &str, def: &Value, swbf2: bool) -> Option<Vec<Value>> {
+    if !swbf2 || !matches!(base_of(def).as_str(), "walker" | "commandwalker") {
+        return None;
+    }
+    let seats = def.get("seats")?.as_array()?.len();
+    let pairs = bfe_content::vehicle_swbf2::unit_property_pairs(battle, name)?;
+    bfe_content::vehicle_swbf2::walker_camera_sections(&pairs, seats)
+}
+
 /// A hull constructSpawns made: its place in Vehicles.vehicles, its pad,
 /// its class, its store row, its kernel body and whether Vehicle.spawn set
 /// it down (an overlapping pad leaves it dormant).
@@ -390,7 +399,8 @@ fn construct_vehicles(world: &mut World, cx: &mut Cx, data: &Value, kernel: usiz
                 let index = made.len();
                 let id = world.sim.store.vehicle.insert(Vehicle::default());
                 let swbf2 = world.movement.family() == bfe_family::GameFamily::Swbf2;
-                let (hull, extra) = build(&HullSource { name: &name, def, template, slot: pad, slot_matrix: &desc.matrix, swbf2 }, index, id, body);
+                let camera = walker_camera_sections(&content.battle, &name, def, swbf2);
+                let (hull, extra) = build(&HullSource { name: &name, def, template, slot: pad, slot_matrix: &desc.matrix, camera_sections: camera.as_deref(), swbf2 }, index, id, body);
                 world.sim.store.vehicles.vehicles.push(id);
                 hulls.push(hull);
                 extras.push(extra);
@@ -657,7 +667,8 @@ fn prepare_variants(world: &mut World, cx: &mut Cx, rows: &mut Rows, data: &Valu
         let index = made.len();
         let id = world.sim.store.vehicle.insert(Vehicle::default());
         let swbf2 = world.movement.family() == bfe_family::GameFamily::Swbf2;
-        let (built, extra) = build(&HullSource { name: &hull.name, def, template, slot: hull.pad, slot_matrix: &desc.matrix, swbf2 }, index, id, body);
+        let camera = walker_camera_sections(&content.battle, &hull.name, def, swbf2);
+        let (built, extra) = build(&HullSource { name: &hull.name, def, template, slot: hull.pad, slot_matrix: &desc.matrix, camera_sections: camera.as_deref(), swbf2 }, index, id, body);
         let mut m = Made { index, pad: hull.pad, name: hull.name.clone(), hull: id, body, body_ref: Ref::default(), spawned: false, prepared: true, target: 0, template: at, collider: None };
         // The row names its body object: the pool numbers it at its import.
         m.body_ref = Ref::new(cx.ids.body_pool, 1);

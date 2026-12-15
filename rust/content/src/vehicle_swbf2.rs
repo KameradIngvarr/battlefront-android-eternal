@@ -87,6 +87,53 @@ const KNOWN: &[&str] = &[
     "AnimationName", "AnimationSpeed",
 ];
 
+const WALKER_CAMERA_KEYS: &[&str] = &[
+    "EyePointOffset", "TrackCenter", "TrackOffset", "TiltValue", "FirstPersonFOV", "ThirdPersonFOV",
+    "ForceMode", "AimTension", "MoveTension", "MoveTensionX", "MoveTensionY", "MoveTensionZ",
+];
+
+pub fn walker_camera_key(key: &str) -> Option<&'static str> {
+    WALKER_CAMERA_KEYS.iter().copied()
+        .find(|name| key.eq_ignore_ascii_case(name) || key.eq_ignore_ascii_case(&fnv(name)))
+}
+
+/// Multi-seat walkers author camera fields in WALKERSECTION order. A seat
+/// with no fields in its own section must use the camera's defaults.
+pub fn walker_camera_sections(pairs: &[(String, String)], seats: usize) -> Option<Vec<Value>> {
+    if seats < 2 {
+        return None;
+    }
+    let mut sections = vec![Vec::new(); seats];
+    let mut seat = 0;
+    let mut turrets = 0;
+    let chunk_hash = fnv("ChunkSection");
+    for (key, value) in pairs {
+        if key.eq_ignore_ascii_case("ChunkSection") || key.eq_ignore_ascii_case(&chunk_hash) {
+            break;
+        }
+        if key.eq_ignore_ascii_case("WalkerSection") {
+            if value.eq_ignore_ascii_case("BODY") {
+                seat = 0;
+            } else {
+                turrets += 1;
+                seat = turrets;
+            }
+        } else if let Some((section, key)) = sections.get_mut(seat).zip(walker_camera_key(key)) {
+            section.push((key, text(value)));
+        }
+    }
+    (turrets > 0).then(|| sections.into_iter().map(obj).collect())
+}
+
+pub fn unit_property_pairs(battle: &Battle, class: &str) -> Option<Vec<(String, String)>> {
+    let unit = battle.sides.iter().find_map(|side| {
+        side.units.as_object()?.entries()
+            .find(|(name, _)| name.eq_ignore_ascii_case(class))
+            .map(|(_, def)| def)
+    })?;
+    Some(pairs_of(unit))
+}
+
 /// The name a property key stands for: the file's own name, or the known name a hash is of.
 fn resolve(key: &str) -> String {
     // The two hashes of the section marker whose name the files never spell.
@@ -341,6 +388,17 @@ fn seats(properties: &[(String, String)]) -> Vec<SeatRec> {
         }
     }
     for seat in &mut seats {
+        // The AT-AT names its shared head pivot as a seat-level aimer.
+        if !seat.settings.has("TurretNodeName")
+            && seat.settings.get("VehicleType").and_then(Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("ATAT"))
+        {
+            if let Some(head) = seat.aimers.iter().filter_map(|a| a.node.as_deref())
+                .find(|node| node.eq_ignore_ascii_case("aimer_head"))
+            {
+                seat.settings.set(Rc::from("TurretNodeName"), text(head));
+            }
+        }
         for aimer in seat.aimers.iter_mut().chain(seat.weapons.iter_mut().flat_map(|w| w.aimers.iter_mut())) {
             aimer.own_unnamed_barrels();
         }
@@ -677,14 +735,35 @@ fn walker_fx(properties: &[(String, String)], clips: Option<&Clips>, animation_s
     obj(entries)
 }
 
+/// The nodes a walker's guns turn and slide (each section's TurretNodeName, AimerNodeName and
+/// BarrelNodeName), lower-cased: its chunks' keys are not its own.
+fn aimed_nodes(properties: &[(String, String)]) -> Vec<String> {
+    properties
+        .iter()
+        .map(|(k, v)| (resolve(k), v))
+        .take_while(|(k, _)| !k.eq_ignore_ascii_case("ChunkSection"))
+        .filter(|(k, v)| matches!(k.as_str(), "TurretNodeName" | "AimerNodeName" | "BarrelNodeName") && !v.trim().is_empty())
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .collect()
+}
+
 /// The bank's clips of a walker bound to its rig, written as the hull pipeline's animation record
-/// (each clip's floats appended to `floats`).
-fn walker_animation(bank_name: &str, bank: &Bank, bones: &[String], floats: &mut Vec<f32>) -> Option<(Clips, Value)> {
+/// (each clip's floats appended to `floats`). The clips leave out the nodes the guns turn and slide
+/// (`aimed`): those start from the model's own rest pose, and only the aim and the recoil move them,
+/// as the 2005 game draws them. A walker's clips do not always fit its model there: the AT-TE's
+/// keep its main cannon's barrel node metres from the turret it sits on, and the AT-AT's key its
+/// head and chin guns half a turn round.
+fn walker_animation(bank_name: &str, bank: &Bank, bones: &[String], aimed: &[String], floats: &mut Vec<f32>) -> Option<(Clips, Value)> {
     let names: HashMap<String, Vec<String>> =
         WALKER_ACTIONS.iter().map(|name| (zero_hash::crc_hex(name), vec![(*name).to_string()])).collect();
-    let (clips, stats) = load_clips_by_crc(&bank.meta, &bank.floats, &[bank_name.to_string()], bones, &names).ok()?;
+    let (mut clips, stats) = load_clips_by_crc(&bank.meta, &bank.floats, &[bank_name.to_string()], bones, &names).ok()?;
     if stats.banks.is_empty() {
         return None;
+    }
+    for track in clips.list.iter_mut().flat_map(|clip| clip.tracks.iter_mut()) {
+        if *track >= 0.0 && bones.get(*track as usize).is_some_and(|bone| aimed.contains(bone)) {
+            *track = -1.0;
+        }
     }
     let mut written: Vec<(Rc<str>, Value)> = Vec::new();
     let mut fps = 30.0;
@@ -845,7 +924,7 @@ fn class_record(
         let pack_model = pack.collision_model_for(name)?;
         let bones: Vec<String> = pack_model.skeleton.iter().map(|j| j.name.to_ascii_lowercase()).collect();
         let bank_name = body.settings.get("AnimationName").and_then(Value::as_str).unwrap_or(&model).to_ascii_lowercase();
-        let clips = bank.and_then(|b| walker_animation(&bank_name, b, &bones, floats));
+        let clips = bank.and_then(|b| walker_animation(&bank_name, b, &bones, &aimed_nodes(&pairs), floats));
         let speed = body.settings.get("AnimationSpeed").and_then(Value::as_str).and_then(leading_number).unwrap_or(1.0);
         fx = walker_fx(&pairs, clips.as_ref().map(|(c, _)| c), speed, pack_model);
         animation = clips.map(|(_, meta)| meta);
@@ -1145,6 +1224,29 @@ mod tests {
         assert_eq!(seats.len(), 3);
         assert_eq!(seats[0].settings.get("MaxHealth").and_then(Value::as_str), Some("4321"));
         assert_eq!(seats[2].settings.get("MaxHealth").and_then(Value::as_str), Some("123"));
+    }
+
+    #[test]
+    fn at_at_seat_uses_the_head_pivot_and_keeps_its_weapon_aimers() {
+        let seats = seats(&pairs(&[
+            ("WALKERSECTION", "BODY"),
+            ("VehicleType", "ATAT"),
+            ("AimerNodeName", "aimer_head"),
+            ("PitchTurnFactor", "0.5"),
+            ("YawTurnFactor", "0.5"),
+            ("WeaponSection", "1"),
+            ("WeaponName", "head_cannon"),
+            ("AimerNodeName", "aimer_Lgun"),
+            ("FirePointName", "hp_fire_Lgun"),
+        ]));
+        let pilot = &seats[0];
+        assert_eq!(pilot.settings.get("TurretNodeName").and_then(Value::as_str), Some("aimer_head"));
+        assert_eq!(pilot.settings.get("YawTurnFactor").and_then(Value::as_str), Some("0.5"));
+        assert_eq!(pilot.settings.get("PitchTurnFactor").and_then(Value::as_str), Some("0.5"));
+        assert_eq!(pilot.aimers[0].node.as_deref(), Some("aimer_head"));
+        let gun = &pilot.weapons[0].aimers[0];
+        assert_eq!(gun.node.as_deref(), Some("aimer_Lgun"));
+        assert_eq!(gun.fire_point.as_deref(), Some("hp_fire_Lgun"));
     }
 
     #[test]
@@ -1450,6 +1552,41 @@ mod tests {
         assert_eq!(dying.get("finalOffset").unwrap().as_array().unwrap().iter().filter_map(Value::as_f64).collect::<Vec<_>>(), [0.0, 2.5, 0.5]);
         // Without a death clip it is gone at once, as every other hull is.
         assert!(walker_fx(&props, None, 1.0, &model).get("dying").is_none());
+    }
+
+    #[test]
+    fn a_walkers_clips_leave_the_nodes_its_guns_turn_and_slide_to_the_aim() {
+        let props = pairs(&[
+            ("WALKERSECTION", "BODY"),
+            ("AimerNodeName", "Zed_Nose_Gun"),
+            ("WALKERSECTION", "TURRET1"),
+            ("TurretNodeName", "zed_dome_y"),
+            ("AimerNodeName", "zed_dome_x"),
+            ("BarrelNodeName", "zed_dome_barrel"),
+            ("CHUNKSECTION", "CHUNK1"),
+            ("AimerNodeName", "zed_chunk_bone"),
+        ]);
+        let aimed = aimed_nodes(&props);
+        assert_eq!(aimed, ["zed_nose_gun", "zed_dome_y", "zed_dome_x", "zed_dome_barrel"]);
+        let bones: Vec<String> =
+            ["zed_root", "zed_dome_y", "zed_dome_x", "zed_dome_barrel", "zed_nose_gun", "zed_leg", "zed_chunk_bone"].map(String::from).to_vec();
+        let tracks: Vec<String> = bones.iter().map(|b| format!("\"{}\"", zero_hash::crc_hex(b))).collect();
+        let meta = crate::json::parse(&format!(
+            r#"{{"fps":30,"banks":{{"zed_walker":{{"clips":[{{"crc":"{}","frames":1,"offset":0,"flags":0,"tracks":[{}]}}]}}}}}}"#,
+            zero_hash::crc_hex("idle"),
+            tracks.join(",")
+        ))
+        .unwrap();
+        let bank = Bank { meta, floats: Rc::from(vec![0.5f32; bones.len() * 7]) };
+        let mut floats = Vec::new();
+        let (clips, record) = walker_animation("zed_walker", &bank, &bones, &aimed, &mut floats).expect("the walker's bank");
+        // The root, the leg and a chunk's bone keep their keys; the turret, its aimer, its barrel and
+        // the nose gun are left to the aim.
+        let kept = [0.0, -1.0, -1.0, -1.0, -1.0, 5.0, 6.0];
+        assert_eq!(clips.get("idle").unwrap().tracks, kept);
+        let written: Vec<f64> = record.get("clips").and_then(|c| c.get("idle")).and_then(|c| c.get("tracks")).and_then(Value::as_array).unwrap().iter().filter_map(Value::as_f64).collect();
+        assert_eq!(written, kept);
+        assert_eq!(floats.len(), bones.len() * 7);
     }
 
     #[test]

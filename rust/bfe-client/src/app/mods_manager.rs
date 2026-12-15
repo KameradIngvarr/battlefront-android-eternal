@@ -2090,11 +2090,19 @@ mod tests {
             replaces: replaces.iter().map(|t| ModReplacement { kind: ModKind::Side, target: t.to_string() }).collect(),
             problems: Vec::new(),
             requires: Vec::new(),
+            provides: Vec::new(),
             prepared_hash: None,
+            content_sha256: None,
             prepared_generation: None,
             prepared_bytes: 0.0,
+            prepared_stale: false,
+            kept_prepared: None,
             local_picture: None,
             installed_at: None,
+            options: Vec::new(),
+            parts: Vec::new(),
+            package_parts: Vec::new(),
+            package_version: None,
         }
     }
 

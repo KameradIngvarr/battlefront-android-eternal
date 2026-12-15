@@ -546,11 +546,19 @@ impl ModContext {
                 replaces: inspection.replaces.clone(),
                 problems: inspection.warnings.clone(),
                 requires: meta.requires.clone(),
+                provides: Vec::new(),
                 prepared_hash: None,
+                content_sha256: None,
                 prepared_generation: None,
                 prepared_bytes: 0.0,
+                prepared_stale: false,
+                kept_prepared: None,
                 local_picture: None,
                 installed_at: Some(iso_timestamp(SystemTime::now())),
+                options: Vec::new(),
+                parts: Vec::new(),
+                package_parts: Vec::new(),
+                package_version: None,
             };
             on_progress(&ModInstallProgress::new(&mod_id, ModInstallPhase::Finishing, "Saving the mod's record", MOD_RECORD_FILE)
                 .bytes(inspection.total_bytes, inspection.total_bytes, started));
@@ -773,7 +781,7 @@ impl ModContext {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
-        prune_overlay_cache(&self.mods_dir);
+        prune_overlay_cache(&self.mods_dir, SystemTime::now());
         write_mod_record(&mod_dir, &record)?;
         let mut done = ModInstallProgress::new(mod_id, ModInstallPhase::Done, "Ready to play", &record.name);
         done.fraction = 1.0;
@@ -811,7 +819,7 @@ impl ModContext {
             // With the last mod gone the state file goes too (save_state writes nothing then).
             self.save_state(&state)?;
         }
-        prune_overlay_cache(&self.mods_dir);
+        prune_overlay_cache(&self.mods_dir, SystemTime::now());
         Ok(())
     }
 
@@ -1993,11 +2001,19 @@ echo '@@{"event":"finished"}'
                 .collect(),
             problems: Vec::new(),
             requires: Vec::new(),
+            provides: Vec::new(),
             prepared_hash: None,
+            content_sha256: None,
             prepared_generation: None,
             prepared_bytes: 0.0,
+            prepared_stale: false,
+            kept_prepared: None,
             local_picture: None,
             installed_at: None,
+            options: Vec::new(),
+            parts: Vec::new(),
+            package_parts: Vec::new(),
+            package_version: None,
         };
         let make = |record: ModRecord, prepared_ready: bool| InstalledMod {
             impact: record.impact(),

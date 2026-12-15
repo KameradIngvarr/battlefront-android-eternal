@@ -182,6 +182,7 @@ struct FighterWireState {
     team: u8,
     state: SpaceFlightState,
     thrusting: bool,
+    mobile_spawn: bool,
     pose: Pose,
     velocity: [f64; 3],
     health: f64,
@@ -447,6 +448,13 @@ impl OnlineSpace {
         (unit_slot as usize) < self.seated.len() && self.seated[unit_slot as usize]
     }
 
+    /// Each live craft as the latest record has it: its slot, profile, whether it rests landed, place and rotation.
+    pub(crate) fn live_craft(&self) -> impl Iterator<Item = (usize, usize, bool, [f64; 3], [f64; 4])> + '_ {
+        self.fighters.iter().enumerate().filter_map(|(slot, craft)| {
+            craft.as_ref().map(|c| (slot, c.profile, c.state == SpaceFlightState::Landed, c.pose.position, c.pose.rotation))
+        })
+    }
+
     /// Processes one validated Space world field (`0x0211`, `0x0213`, `0x0214`, `0x0215`)
     /// with zero heap allocations on steady updates.
     /// Returns `Ok(true)` if door states were updated and should be published into `DoorFrames`.
@@ -540,6 +548,7 @@ impl OnlineSpace {
                                 team: snap.team,
                                 state,
                                 thrusting: snap.thrusting || snap.boosting,
+                                mobile_spawn: snap.mobile_spawn,
                                 pose: Pose {
                                     position: pos,
                                     rotation: rot,
@@ -1042,6 +1051,7 @@ impl OnlineSpace {
                 thrusting: f.thrusting,
                 velocity: f.velocity,
                 state: f.state,
+                mobile_spawn: f.mobile_spawn && f.state == SpaceFlightState::Landed && f.health > 0.,
                 // Boost speed, trick, bank, gear and the pilot flag are not on the wire.
                 ..Default::default()
             });
@@ -2584,6 +2594,7 @@ mod tests {
             team: 2,
             state: SpaceFlightState::Flying,
             thrusting: true,
+            mobile_spawn: false,
             pose: Pose::default(),
             velocity: [0.; 3],
             health: 250.0,

@@ -338,7 +338,13 @@ pub fn post_names(c: &Content) -> Vec<Option<Value>> {
     for i in 0..slots {
         out.push(Some(Value::str(&format!("transport-{i}"))));
     }
+    out.extend(space_transport_post_names(b).map(|name| Some(Value::str(&name))));
     out
+}
+
+pub fn space_transport_post_names(battle: &crate::battle::Battle) -> impl Iterator<Item = String> {
+    let slots = if battle.family == crate::GameFamily::Swbf2 && battle.swbf2.as_ref().is_some_and(|data| !data.map_admission.has_terrain) { 128 } else { 0 };
+    (0..slots).map(|slot| format!("space-transport-{slot}"))
 }
 
 /// createEntityRegistry(data, { posts }): the content tables.

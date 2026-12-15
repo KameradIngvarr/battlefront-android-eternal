@@ -196,10 +196,12 @@ impl Live {
                 entry.eligible = true;
             }
         }
-        for (post, meta) in port.posts.iter_mut().zip(&hud.post_meta) {
+        for (post, meta) in port.posts.iter_mut().zip(&hud.post_meta).take_while(|(_, meta)| !meta.name.starts_with("space-transport-")) {
             post.owner = hud.post_capture(&meta.name).map_or(meta.team, |row| row.0 as u8);
+            post.position = meta.position;
             post.eligible = meta.active && !observed.posts_hidden;
         }
+        port.sync_space_spawn_posts(&hud.post_meta);
         port.mission.deploy_wait = observed
             .wave
             .filter(|_| !observed.deploy_ready)
@@ -276,7 +278,7 @@ impl Live {
         // (post_names), never its mission label.
         port.posts.clear();
         port.post_ids.clear();
-        for meta in &hud.post_meta {
+        for meta in hud.post_meta.iter().filter(|meta| !meta.name.starts_with("space-transport-")) {
             port.posts.push(SpawnPostEntry {
                 name: meta.name.clone(),
                 display_name: meta.display_name.clone(),

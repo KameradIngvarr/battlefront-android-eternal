@@ -190,7 +190,9 @@ impl HudModel {
             let team = self.input[o + U::TEAM];
             let rel = if team == 0. {
                 0.
-            } else if team != self.input[H::VIEWER_TEAM] && self.team_fact(self.input[o + U::TEAM], T::LOCALS) != 0. {
+            } else if team == self.input[H::VIEWER_TEAM] {
+                1.
+            } else if self.team_fact(team, T::LOCALS) != 0. {
                 3.
             } else if self.team_fact(self.input[o + U::TEAM], T::RELATION) > 0. {
                 1.

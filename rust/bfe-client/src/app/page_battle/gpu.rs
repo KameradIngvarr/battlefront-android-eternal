@@ -540,6 +540,12 @@ impl Gpu {
             l[L::OPACITY] = opacity * strength;
             appearance.simple(bridge, &mut count, &m, &rig.inverse, &rig.projection, &l);
         }
+        // Keep the platform readable without the translucent beam and floating
+        // motes around the preview on mobile GPUs.
+        if cfg!(target_os = "android") {
+            Self::submit(bridge, count);
+            return;
+        }
         let mut l = self.column.look;
         l[L::COLOR..L::COLOR + 3].copy_from_slice(&tint);
         l[L::TIME] = rig.time;

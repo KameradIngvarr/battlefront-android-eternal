@@ -767,6 +767,7 @@ fn hud_text_uses_its_own_font_at_the_games_size_and_counters_read_points_over_ta
     }
     let mut view = super::screens_tests::view();
     view.aim.visible = false;
+    view.team = view.teams[0].id;
     view.teams[0].score = 1;
     view.teams[0].target = Some(8);
     view.teams[1].show_score = false;
@@ -782,7 +783,7 @@ fn hud_text_uses_its_own_font_at_the_games_size_and_counters_read_points_over_ta
     let step = ((7. * super::paint::TEXT_SCALE + 0.5).floor() + super::paint::TEXT_SPACING) as f32;
     assert!((slash - one - step).abs() < 1e-3, "{one} {slash}");
     assert!((eight - slash - step).abs() < 1e-3);
-    assert!((tint[0] - 20. / 255.).abs() < 1e-4 && (tint[2] - 60. / 255.).abs() < 1e-4);
+    assert!((tint[0] - 1. / 255.).abs() < 1e-4 && (tint[2] - 213. / 255.).abs() < 1e-4);
 }
 
 /// The 2005 definition's jetpack bar: a group turned 270 degrees at the left edge, a grey fill
@@ -1005,7 +1006,7 @@ fn the_players_own_reinforcements_count_on_the_left_in_blue_whatever_the_team_nu
         team.reinforcements = Some(count);
     }
     let blue = [1. / 255., 86. / 255., 213. / 255.];
-    let red = [150. / 255., 30. / 255., 30. / 255.];
+    let red = [223. / 255., 32. / 255., 32. / 255.];
     for (own, left, right) in [(view.teams[0].id, '7', '3'), (view.teams[1].id, '3', '7')] {
         view.team = own;
         let mut surface = OwnedUiSurface::default();

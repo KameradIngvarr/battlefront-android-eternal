@@ -28,6 +28,7 @@ object BfeNative {
     const val UI_REQ_IMPORT_PACK = 1
     const val UI_REQ_QUIT = 2
     const val UI_REQ_TOUCH_LAYOUT = 3
+    const val UI_REQ_TOUCH_AIM = 4
 
     external fun nativeInit(filesDir: String): String
     external fun nativeImportPack(packPath: String, destDir: String): String
@@ -44,6 +45,7 @@ object BfeNative {
     external fun nativeBackPressed(): Boolean
     external fun nativeGameplayMove(moveX: Float, moveY: Float, stickHeld: Boolean, outside: Boolean)
     external fun nativeIsTouchSprinting(): Boolean
+    external fun nativeSetTouchAimAssist(enabled: Boolean)
     external fun nativeGameplayLook(dx: Float, dy: Float)
     external fun nativeGameplayAction(actionCode: Int, down: Boolean)
     external fun nativeIsInGameplay(): Boolean

@@ -32,6 +32,7 @@ pub mod store_world;
 pub mod melee;
 pub mod thrown;
 pub mod turret_aim;
+pub mod own_melee;
 pub mod store_summaries;
 pub mod store_own;
 pub mod retained;
@@ -44,3 +45,4 @@ pub(crate) mod publish_module;
 pub(crate) mod store_source;
 #[cfg(test)]
 mod position_tests;
+pub mod audience;

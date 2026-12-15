@@ -41,6 +41,7 @@ impl World {
             // so their rows stay deferred and encode against what it last
             // consumed, like every command made inside the tick.
             self.tick.running=true;
+            self.fleet.advance_vehicle_sight(input.tick);
             crate::players::step::run(self,input);
             // The host delivers these notices with the clock of the tick before,
             // as it did when it ran the players itself.

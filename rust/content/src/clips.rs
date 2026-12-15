@@ -154,6 +154,26 @@ pub fn keep_last_tracks(clips: &mut Clips) {
     }
 }
 
+/// Prepare a vehicle's clips for the runtime rig. The AT-AT bank stores the
+/// head and its gun assemblies in axes different from the model's bind pose.
+pub fn prepare_vehicle_tracks(model: &str, names: &[String], clips: &mut Clips) {
+    keep_last_tracks(clips);
+    let model = model.to_ascii_lowercase();
+    if !["atat", "at-at", "at_at"].iter().any(|name| model.contains(name)) {
+        return;
+    }
+    const AIM_JOINTS: [&str; 5] = ["aimer_head", "aimer_lgun", "aimer_rgun", "barrel_lcannon", "barrel_rcannon"];
+    for clip in &mut clips.list {
+        for track in &mut clip.tracks {
+            if *track >= 0.0 && names.get(*track as usize).is_some_and(|name| {
+                AIM_JOINTS.iter().any(|joint| name.eq_ignore_ascii_case(joint))
+            }) {
+                *track = -1.0;
+            }
+        }
+    }
+}
+
 /// Statistics from binding 2005 animation bank tracks onto a skeleton by bone CRC.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CrcBindStats {
@@ -520,6 +540,15 @@ pub fn merge_clips(base: &Clips, overlay: &Clips) -> Clips {
 mod tests {
     use super::*;
     use crate::json::parse;
+
+    #[test]
+    fn at_at_walk_cycle_leaves_head_and_guns_in_their_aiming_basis() {
+        let meta = parse(r#"{"fps":30,"clips":{"idle":{"tracks":[0,1,2,3],"frames":1,"offset":0,"travel":[0,0,0]}}}"#).unwrap();
+        let names = ["bone_root", "AIMER_HEAD", "barrel_Lcannon", "bone_fl_foot"].map(str::to_owned);
+        let mut clips = load_clips(&meta, &Rc::from(vec![0.0; 28]), Some(&names)).unwrap();
+        prepare_vehicle_tracks("imp_walk_atat", &names, &mut clips);
+        assert_eq!(clips.get("idle").unwrap().tracks, [0.0, -1.0, -1.0, 3.0]);
+    }
 
     #[test]
     fn crc_binding_is_order_independent_and_preserves_duplicates() {

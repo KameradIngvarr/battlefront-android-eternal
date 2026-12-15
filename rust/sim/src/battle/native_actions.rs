@@ -130,6 +130,9 @@ impl<F:Lifecycle,H:HumanDriver> Services for Actions<'_, '_,F,H> {
     fn settle_spawn(&mut self,at:[f64;3])->[f64;3] {
         settle_spawn_in(self.w, at)
     }
+    fn spawn_shut_in(&mut self,at:[f64;3])->bool {
+        crate::ai::owned::walk::spawn_shut_in(self.w, at)
+    }
     fn droideka_class(&mut self,class:Option<StrId>)->bool {
         class.and_then(|c|f3::class_body_in(self.w,c)).is_some_and(|b|matches!(b,f3::ClassBody::Droideka{..}))
     }
@@ -418,9 +421,74 @@ pub(crate) fn unbury_spawn(at: [f64; 3], settled: [f64; 3]) -> [f64; 3] {
     if settled[1] - at[1] > BURIED { settled } else { at }
 }
 
+/// Keep clear authored points. For a blocked point, look for standing room
+/// on the same deck before committing the spawn.
+pub(crate) fn clear_spawn_in(w: &mut Root, at: [f64; 3], yaw: f64) -> Option<[f64; 3]> {
+    use crate::movement::soldier::{standing_parts, STAND_SLACK};
+    let world = f3::collision_world_in(&w.units);
+    if world >= w.collision.state.worlds.len() {
+        return Some(at);
+    }
+    let mask = bfe_content::collision::mask::SOLDIER;
+    let clear = |w: &mut Root, feet| {
+        standing_parts(feet, yaw).into_iter().all(|(center, radius)| {
+            !crate::collision::spheres::overlaps_fixed_masked(
+                &mut w.collision.state, world, center, radius - STAND_SLACK, mask,
+            )
+        })
+    };
+    if clear(w, at) {
+        return Some(at);
+    }
+    const D: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    let directions = [[1., 0.], [-1., 0.], [0., 1.], [0., -1.], [D, D], [-D, D], [D, -D], [-D, -D]];
+    for distance in [0.35, 0.7, 1.1, 1.6, 2.2, 3.0] {
+        for [x, z] in directions {
+            let top = [at[0] + x * distance, at[1] + 0.7, at[2] + z * distance];
+            let Some(depth) = crate::units::native::fixed_cast_in(
+                w, world, top, [0., -1., 0.], 1.5, mask, false,
+            ) else { continue };
+            let feet = [top[0], top[1] - depth, top[2]];
+            if clear(w, feet) {
+                return Some(feet);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod settle_tests {
     use super::settle_spawn;
+
+    #[test]
+    fn a_spawn_in_a_wall_moves_to_clear_ground_on_the_same_deck() {
+        use bfe_content::install::CollisionKernel;
+        for deck in [true, false] {
+            let mut world = crate::world::owner::World::new();
+            let vertices = [
+                0., 0., -4., 0., 3., -4., 0., 3., 4., 0., 0., 4.,
+                -4., 0., -4., 4., 0., -4., 4., 0., 4., -4., 0., 4.,
+            ];
+            let faces = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+            let indices = if deck { &faces[..] } else { &faces[..6] };
+            let bvh = bfe_content::bvh::build(bfe_content::bvh::Positions::F32(&vertices), indices);
+            let pos = world.collision.positions(&vertices);
+            let tree = world.collision.tree(pos, indices, &bvh);
+            let collision = world.collision.world_new(tree, -1, -1);
+            crate::units::f3::f3_init_in(&mut world, collision, f64::NAN, 0);
+            let unchanged = [2., 0., 0.];
+            assert_eq!(super::clear_spawn_in(&mut world, unchanged, 0.), Some(unchanged));
+            let repaired = super::clear_spawn_in(&mut world, [0.; 3], 0.);
+            if deck {
+                let repaired = repaired.expect("clear ground near the wall");
+                assert!(repaired[0].abs() >= 0.35 && repaired[1].abs() < 1e-6);
+                assert_eq!(super::clear_spawn_in(&mut world, repaired, 0.), Some(repaired));
+            } else {
+                assert_eq!(repaired, None);
+            }
+        }
+    }
 
     #[test]
     fn a_spawn_point_under_the_terrain_in_the_open_comes_up_onto_it() {

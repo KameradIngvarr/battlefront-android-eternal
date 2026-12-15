@@ -383,7 +383,12 @@ impl Engine for Native {
                 self.actions.human.push(IaHuman { command, valid: true });
             }
         }
+        let sight = input.vehicle_sight.map(|sight| (input.tick, sight));
         self.submit(input, |context, arguments, op| arguments.run(context, op))?;
+        if let Some((tick, sight)) = sight {
+            self.context.value.owned(|world| world.queue_vehicle_sight(self.handles.player as usize, tick, sight))
+                .map_err(|error| error.to_string())?;
+        }
         self.last_input_sequence = sequence;
         Ok(())
     }

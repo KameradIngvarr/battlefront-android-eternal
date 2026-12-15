@@ -984,6 +984,9 @@ pub(crate) fn connection_spawn(w: &mut Root, character:crate::store::Ref<Charact
     } else {
         super::native_actions::unbury_spawn_in(w,[point[0],point[1],point[2]])
     };
+    let position = if placed.is_some() { position } else {
+        super::native_actions::clear_spawn_in(w, position, point[3])?
+    };
     let was_alive=previous.and_then(|r|w.sim.store.unit.get(r)).is_some_and(|u|u.alive);
     let unit=super::f4_factory::player(w,&F4PlayerRequest{character:Some(character),body:previous,class_name:class,
         post:Some(name),position,yaw:point[3],local:false},world.services.services.reborrow())?;

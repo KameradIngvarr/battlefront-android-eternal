@@ -97,7 +97,7 @@ impl Default for Eligibility { fn default() -> Self { Self { valid: false, posts
 // EntityWorldCapture owns immutable protocol maps alongside reusable rows.
 // Foreign facts have fixed capacities independent of the current roster.
 // Only cold admission can replace definition maps or grow weapon defaults.
-pub struct Source { ordnance_ids: Vec<u32>, dynamic_faults: [StrId; 7], projectiles: super::store_projectiles::Capture, own_stagger: super::stagger::Stagger, eligibility: [Eligibility; 8], eligibility_key: Option<(f64, f64, bool)>, own: super::store_own::Capture, own_turret_ask: Option<(f64, [f64; 2])>, flight_names: [StrId; 14], pub capture: store_capture::Capture, states: [StrId; 3], world: super::store_world::Units, summaries: super::store_summaries::Summaries, stage: super::stagger::Stagger, peers: Vec<crate::gen::WireStorePeer>, input: Vec<f64>, fields: super::store_world::WorldFields, melee: super::melee::Fields, names: [StrId; 5], thrown: super::thrown::Fields,
+pub struct Source { ordnance_ids: Vec<u32>, dynamic_faults: [StrId; 7], projectiles: super::store_projectiles::Capture, own_stagger: super::stagger::Stagger, eligibility: [Eligibility; 8], eligibility_key: Option<(f64, f64, bool)>, own: super::store_own::Capture, own_turret_ask: Option<(f64, [f64; 2])>, own_hero_combo: Option<super::publisher::HeroCombo>, flight_names: [StrId; 14], pub capture: store_capture::Capture, states: [StrId; 3], world: super::store_world::Units, summaries: super::store_summaries::Summaries, stage: super::stagger::Stagger, peers: Vec<crate::gen::WireStorePeer>, input: Vec<f64>, fields: super::store_world::WorldFields, melee: super::melee::Fields, names: [StrId; 5], thrown: super::thrown::Fields,
     /// What a scripted network battle's mission says at the publication being
     /// captured; none in every other battle.
     pub(crate) mission: Option<Box<super::mission::Bank>>,
@@ -195,16 +195,13 @@ impl Source {
             for &r in &store.vehicles.vehicles {
                 let Some(v) = store.vehicle.get(r).filter(|v| v.alive && v.flight_class == Some(crate::gen::FlightClass::Transport)
                     && v.flight_state == Some(crate::gen::FlightState::Landed) && jsrt::num_truthy(v.team.unwrap_or(0.))) else { continue };
-                // transportPosts tests the exit floor before team filtering.
-                // Preserve that observation even when this team's relation
-                // later excludes the craft from its spawn choices.
                 let mut at = three::Vector3::new(v.bounds_max[0] + 2., 1., 0.);
                 at.apply_quaternion(&three::Quaternion::new(v.quaternion[0], v.quaternion[1], v.quaternion[2], v.quaternion[3]));
                 at.add(&three::Vector3::new(v.position[0], v.position[1], v.position[2]));
                 let floor = crate::units::native::ordnance_cast_parts_in(w.collision,w.movement,w.fleet,crate::units::f3::collision_world_in(w.units), [at.x, at.y, at.z], [0., -1., 0.],
                     12., Some(v.body), true, false);
                 if floor.is_none_or(|hit| hit.normal[1] < 0.8) { continue; }
-                if allowed(w.units,v.team.unwrap_or(0.), team, true, 0., false) {
+                if v.team == Some(team) {
                     append(&mut entry.posts, self.capture.transport_post_id(v.slot_index).ok_or("summary registry prerequisite missing")?)?;
                 }
             }
@@ -259,8 +256,15 @@ impl Source {
                 let floor = crate::units::native::ordnance_cast_parts_in(w.collision,w.movement,w.fleet,crate::units::f3::collision_world_in(w.units), [at.x, at.y, at.z], [0., -1., 0.],
                     12., Some(v.body), true, false);
                 if floor.is_none_or(|hit| hit.normal[1] < 0.8) { continue; }
-                if allowed(w.units,v.team.unwrap_or(0.), team, true, 0., false) {
+                if v.team == Some(team) {
                     append(&mut entry.posts, self.capture.transport_post_id(v.slot_index).ok_or("summary registry prerequisite missing")?)?;
+                }
+            }
+            if let Some(space) = w.space {
+                for craft in space.fighters.iter().filter(|craft| craft.team as f64 == team && craft.can_spawn_infantry()) {
+                    if let Some(id) = self.capture.space_transport_post_id(craft.id) {
+                        append(&mut entry.posts, id)?;
+                    }
                 }
             }
             // A 2005 mission's limits on how many of a class may live are what
@@ -326,6 +330,7 @@ impl Source {
     // Its unit may differ from the previous publication after spawn or death.
     // Reset mount/recon scratch before choosing this client's current mode.
     fn own(&mut self, w: &Read<'_>, id: u32, epoch: f64) -> super::codec::Result<(f64, f64)> {
+        self.own_hero_combo = None;
         match w.movement.family() {
             bfe_family::GameFamily::Swbf1 => self.released_own(w, id, epoch),
             bfe_family::GameFamily::Swbf2 => self.swbf2_own(w, id, epoch),
@@ -418,7 +423,7 @@ impl Source {
         }
         use crate::gen::*;
         let header = WireWorldFacts::WORDS;
-        let (_, words) = facts(&self.input[..header], &self.input[header..]).ok_or("invalid canonical world facts")?;
+        let (tick, words) = facts(&self.input[..header], &self.input[header..]).ok_or("invalid canonical world facts")?;
         self.link_discarded_actions(w, id, words).ok_or("own input prerequisite missing")?;
         let foreign = self.mailbox(w,id)?.publication.clone();
         let peer = self.peers.iter().find(|p| p.id == id).ok_or("own spectator correction not implemented")?;
@@ -430,6 +435,9 @@ impl Source {
         if self.capture.class_id(unit.class_name) == 0. { return Err("player class prerequisite missing"); }
         let defs = &crate::combat::module::defs_ref(&w.combat).weapons;
         self.own.mounted.value.clear(); self.own.remote.value.clear(); self.own_turret_ask = None;
+        // A living, unseated saber hero's combo state at this publication's tick, for his own datagram.
+        self.own_hero_combo = w.units.infantry.as_ref().and_then(|i| i.hero_combo(store, reference.slot as usize, tick))
+            .map(|(life, combo)| (super::melee::ID_BASE + f64::from(reference.slot), life, combo));
         let mut vehicle = None;
         if let Some(lease) = unit.seat {
             let lease = store.seat_lease.get(lease).filter(|l| !l.released && l.unit == Some(reference) && l.generation == unit.generation)
@@ -525,7 +533,7 @@ pub(crate) fn wire_store_source_create_in(w: &mut crate::world::owner::World) ->
     // Intern those names cold, including the empty message and trick names.
     // No first-seen flight status may allocate during publication.
     let flight_names = ["", "barrel", "loop", "immelmann", "Locking", "Locked", "Takeoff path blocked", "Landing path blocked", "Too fast", "No landing zone", "Press SPACE to land", "Flight ceiling", "Leaving battlefield", ""].map(|n| w.sim.strings.intern_str(n));
-    owner.sources.insert(Source { ordnance_ids, dynamic_faults: ["invalid projectile sample", "invalid projectile integer", "invalid projectile channel", "invalid projectile type/orientation", "combat capture capacity exceeded", "dynamic projectile capture capacity exceeded", "combat definition absent from matched registry"].map(|s| w.sim.strings.intern_str(s)), projectiles: Default::default(), own_stagger: super::stagger::Stagger::own(), eligibility: std::array::from_fn(|_| Eligibility::default()), eligibility_key: None, own, own_turret_ask: None, flight_names, capture, states: [setup.unbuilt, setup.built, setup.destroyed], world: Default::default(), summaries: Default::default(), stage: super::stagger::Stagger::new(), peers: setup.peers, input: vec![0.; crate::gen::WireWorldFacts::WORDS + 256 * crate::gen::WirePublicationLink::WORDS], fields: Default::default(), melee: Default::default(), thrown: Default::default(),
+    owner.sources.insert(Source { ordnance_ids, dynamic_faults: ["invalid projectile sample", "invalid projectile integer", "invalid projectile channel", "invalid projectile type/orientation", "combat capture capacity exceeded", "dynamic projectile capture capacity exceeded", "combat definition absent from matched registry"].map(|s| w.sim.strings.intern_str(s)), projectiles: Default::default(), own_stagger: super::stagger::Stagger::own(), eligibility: std::array::from_fn(|_| Eligibility::default()), eligibility_key: None, own, own_turret_ask: None, own_hero_combo: None, flight_names, capture, states: [setup.unbuilt, setup.built, setup.destroyed], world: Default::default(), summaries: Default::default(), stage: super::stagger::Stagger::new(), peers: setup.peers, input: vec![0.; crate::gen::WireWorldFacts::WORDS + 256 * crate::gen::WirePublicationLink::WORDS], fields: Default::default(), melee: Default::default(), thrown: Default::default(),
         names: [setup.unbuilt, setup.built, setup.destroyed, w.sim.strings.intern_str("waiting"), w.sim.strings.intern_str("active")], mission: None, space: None }).unwrap_or(0)
 
 }
@@ -781,6 +789,37 @@ impl super::publisher::World for PublicationWorld<'_> {
             ack: self.source.mailbox(&self.w,peer.id).map_or(0.,|m|m.state.ack), ack_tick: self.source.mailbox(&self.w,peer.id).map_or(0.,|m|m.state.ack_tick), discarded_input: self.source.mailbox(&self.w,peer.id).map_or(0.,|m|m.state.discarded),
             discarded_actions }
     }
+    fn audience(&self, peer: u32, actor: super::publisher::Actor, measure: bool) -> super::audience::Audience {
+        use crate::gen::{Member, UnitBody};
+        let mut view = super::audience::Audience::default();
+        if !actor.present || actor.spectator { return view; }
+        let store = &self.w.sim.store;
+        if self.source.mission.is_some() {
+            // A roster index is neither a transport peer nor a body slot. Resolve the
+            // current qualified connection, including a human waiting to deploy.
+            view.offer = self.source.peers.iter().find(|p| p.id == peer)
+                .and_then(|p| p.character.as_ref())
+                .and_then(|h| crate::battle::f4_connections::wire_character_in(self.w.battle, store, h))
+                .and_then(|r| store.battle.characters.iter().position(|c| *c == r))
+                .and_then(|at| u16::try_from(at).ok());
+        }
+        if !measure || self.w.movement.family() != bfe_family::GameFamily::Swbf1 { return view; }
+        let (Some((id, life)), Some(at)) = (actor.unit, actor.position) else { return view };
+        let Some(me) = store.unit.reference(id as u32).and_then(|r| store.unit.get(r)) else { return view };
+        if me.generation != life || !me.alive || me.seat.is_some() || me.combat.has_remotes { return view; }
+        // Experimental infantry-only range policy. A map must be qualified for
+        // sightlines, radar and scripted cues before the operator enables it.
+        for member in &store.units.list {
+            let Member::Unit(r) = member else { continue };
+            let Some(other) = store.unit.get(*r) else { continue };
+            if other.removed || other.hero || other.seat.is_some() || other.team == me.team
+                || !matches!(me.team, 1. | 2.) || !matches!(other.team, 1. | 2.) { continue; }
+            let pos = match &other.soldier { UnitBody::Soldier(s) => s.position, UnitBody::Droideka(d) => d.position };
+            let (dx, dz) = (pos[0] - at[0], pos[2] - at[2]);
+            if dx * dx + dz * dz > 600. * 600. { view.hide(r.slot); }
+        }
+        view
+    }
     fn summaries(&mut self, peer: u32, epoch: f64, fields: &mut super::publisher::Fields) -> super::codec::Result<()> {
         self.source.own_summaries(&mut self.w,peer,epoch)?;
         fields.clear(); for field in self.source.own_stagger.entries.iter().filter_map(|e| e.field.as_ref()) { fields.push(field)?; } Ok(())
@@ -791,10 +830,11 @@ impl super::publisher::World for PublicationWorld<'_> {
     }
     fn own_with_ask(&mut self, peer: u32, epoch: f64) -> super::codec::Result<super::publisher::OwnCapture<'_>> {
         let (id, generation) = self.source.own(&self.w, peer, epoch)?;
-        let turret_ask = self.source.own_turret_ask;
+        let (turret_ask, hero_combo) = (self.source.own_turret_ask, self.source.own_hero_combo);
         Ok(super::publisher::OwnCapture {
             correction: super::publisher::Correction { id, generation, schema: 11., payload: &self.source.own.payload.value },
             turret_ask,
+            hero_combo,
         })
     }
     // CombatCapture.drain runs only after shared capture succeeds.

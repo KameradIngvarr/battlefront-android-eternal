@@ -314,6 +314,14 @@ pub(crate) fn registry_descriptor(registry: &bfe_content::registry::EntityRegist
     serde_json::json!({"contentEpoch":1,"combatDefinitions":registry.base_combat().iter().map(|(p,_)|p).collect::<Vec<_>>(),"classes":table(&registry.classes),"weapons":table(registry.base_weapons()),"posts":table(&registry.posts),"inputCodes":crate::input_family::WireInputs::new(family).codes(),"bindingProfiles":[[0,{}]]})
 }
 impl Replicas {
+    pub(crate) fn fixed_vehicle_reticle_y(&self, receiver: &Receiver) -> Option<f64> {
+        if receiver.space.is_some() {
+            self.space_fleet.as_ref().and_then(|fleet| fleet.aircraft_reticle_y)
+        } else {
+            self.cameras.fixed_vehicle_reticle_y()
+        }
+    }
+
     pub(crate) fn reserve_space_fleet(&mut self, slots: usize) {
         if let Some(fleet) = &mut self.space_fleet { fleet.reserve(slots); }
         if let Some(effects) = &mut self.space_effects { effects.reserve_fleet(slots); }

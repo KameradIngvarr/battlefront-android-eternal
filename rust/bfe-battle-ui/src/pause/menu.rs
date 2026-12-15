@@ -225,7 +225,7 @@ pub const BUG_SEND: usize = 1;
 pub const BUG_CANCEL: usize = 2;
 
 /// The row RESUME GAME stands on: the menu opens with it lit, under the bug report row.
-pub const RESUME_ROW: usize = 1;
+pub const RESUME_ROW: usize = if cfg!(target_os = "android") { 0 } else { 1 };
 
 impl PauseScreenState {
     /// Screen identifier matching `MenuScreen.id`.
@@ -458,6 +458,7 @@ impl PauseMenu {
     /// localized via `surface`. The bug report row is this program's own, in every language.
     pub fn visible_rows(&self, surface: &dyn BattleUiSurface) -> Vec<(PauseRowId, String)> {
         let mut out = Vec::with_capacity(8);
+        #[cfg(not(target_os = "android"))]
         out.push((PauseRowId::BugReport, "SUBMIT BUG REPORT".to_string()));
         out.push((
             PauseRowId::Resume,

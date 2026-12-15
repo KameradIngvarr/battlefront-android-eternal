@@ -9,6 +9,69 @@ use crate::{
     world::owner::World,
 };
 
+#[derive(Clone, Copy)]
+pub(super) struct TransportChoice {
+    name: StrId,
+    slot: usize,
+    generation: u32,
+}
+
+/// Resolve the queued transport at the wave, since it can move, take off or be destroyed.
+pub(crate) fn transport_spawn(w: &mut World, character: Ref<Character>) -> Option<(StrId, [f64; 3], f64)> {
+    let choice = w.battle.connections.as_ref()?.rows.get(character.slot as usize)?.as_ref()?.space_transport?;
+    let team = w.sim.store.character.get(character)?.team;
+    let space = w.space()?;
+    let craft = space.fighters.get(choice.slot)?;
+    if craft.generation != choice.generation || craft.team as f64 != team || !craft.can_spawn_infantry() {
+        return None;
+    }
+    transport_spawn_at(w, character, choice.slot)
+        .map(|(feet, yaw)| (choice.name, feet, yaw))
+}
+
+/// Bots share the infantry wave and use safe exits at any landed friendly transport.
+pub(crate) fn bot_transport_spawn(w: &mut World, character: Ref<Character>) -> Option<(StrId, [f64; 3], f64)> {
+    let team = w.sim.store.character.get(character)?.team;
+    let slots: Vec<_> = w.space()?.fighters.iter()
+        .filter(|craft| f64::from(craft.team) == team && craft.can_spawn_infantry())
+        .map(|craft| craft.id)
+        .collect();
+    if slots.is_empty() {
+        return None;
+    }
+    for &slot in slots.iter().cycle().skip(character.slot as usize % slots.len()).take(slots.len()) {
+        if let Some((feet, yaw)) = transport_spawn_at(w, character, slot) {
+            let name = w.sim.strings.intern_str(&format!("space-transport-{slot}"));
+            return Some((name, feet, yaw));
+        }
+    }
+    None
+}
+
+fn transport_spawn_at(w: &mut World, character: Ref<Character>, slot: usize) -> Option<([f64; 3], f64)> {
+    let space = w.space()?;
+    let craft = space.fighters.get(slot)?;
+    let profile = &space.profiles[craft.profile_index];
+    let forward = craft.forward();
+    let yaw = v8math::atan2(forward[0], forward[2]);
+    let offset_count = profile.spawn_point_count.min(32);
+    // Rotate the first choice by character so a wave can use several exits.
+    let points: Vec<_> = (0..offset_count)
+        .filter_map(|i| craft.mobile_spawn_point(profile, character.slot.wrapping_add(i) % offset_count))
+        .collect();
+    let collision = crate::units::f3::collision_world_in(&w.units);
+    for [x, y, z] in points {
+        let top = [x, y + 2.0, z];
+        let Some(depth) = crate::units::native::fixed_cast_in(
+            w, collision, top, [0., -1., 0.], 8.0, bfe_content::collision::mask::SOLDIER, false,
+        ) else { continue };
+        if let Some(feet) = crate::battle::native_actions::clear_spawn_in(w, [x, top[1] - depth, z], yaw) {
+            return Some((feet, yaw));
+        }
+    }
+    None
+}
+
 /// Hands `player`'s deployments to the mission. He must be admitted and not
 /// deployed; the body he was admitted with stays his connection's identity
 /// until the mission gives him one. He takes the spawn wave of the place he
@@ -148,6 +211,9 @@ pub(crate) fn cancel(w: &mut World, character: Ref<Character>) -> bool {
         return false;
     };
     if let Some(spawn) = c.spawn.as_mut() { spawn.ready = false; }
+    if let Some(entry) = w.battle.connections.as_mut().and_then(|rows| rows.rows.get_mut(character.slot as usize)?.as_mut()) {
+        entry.space_transport = None;
+    }
     true
 }
 
@@ -190,6 +256,22 @@ pub(super) fn request(
     // Not ready when his wave came, he comes with the next one on his team's clock.
     let missed = w.event_rules().and_then(|rules| rules.waves.as_ref())
         .is_some_and(|waves| waves.missed(&w.sim.store, w.sim.store.character.get(character).expect("the player's character")));
+    let mut transport = None;
+    let post = match post {
+        Some(name) if w.space().is_some() => {
+            let text = String::from_utf16_lossy(w.sim.strings.units(name));
+            if let Some(slot) = text.strip_prefix("space-transport-").and_then(|slot| slot.parse::<usize>().ok()) {
+                let Some(craft) = w.space().and_then(|space| space.fighters.get(slot))
+                    .filter(|craft| craft.team as f64 == c.team && craft.can_spawn_infantry())
+                else { return false };
+                transport = Some(TransportChoice { name, slot, generation: craft.generation });
+                None
+            } else {
+                Some(name)
+            }
+        }
+        other => other,
+    };
     let store = &mut w.sim.store;
     let c = store.character.get(character).expect("the player's character");
     let again = spawning::chosen_human(c);
@@ -241,6 +323,7 @@ pub(super) fn request(
         if let Some(spawn) = store.character.get_mut(character).and_then(|c| c.spawn.as_mut()) { spawn.wave = Some(next); }
     }
     entry.view.class_name = Some(class);
+    entry.space_transport = transport;
     // The ordinary class he had before stays his to fall back on (spawning::mission::Waves::earlier).
     if let Some(earlier) = earlier {
         if let Some(waves) = crate::battle::f4_tail::event_rules_mut(w).and_then(|rules| rules.waves.as_mut()) {
@@ -264,6 +347,7 @@ pub(crate) fn spawned(
     let Some(player) = entry.mission else {
         return;
     };
+    entry.space_transport = None;
     entry.view.unit = Some(unit);
     entry.view.class_name = Some(class);
     entry.view.post = Some(post);
@@ -326,6 +410,7 @@ mod tests {
             ordinal: 1.0,
             view: F4ConnectionView { class_name: Some(scout), ..Default::default() },
             mission: Some(1),
+            space_transport: None,
         };
         // A free class remains available even at its bot quota. Naming no class repeats the last choice.
         assert_eq!(w.mission_class_has_room(1, "scout"), Some(true));
@@ -420,7 +505,7 @@ mod tests {
         });
         w.sim.store.spawning.teams[1].characters.extend([bot_guard, human]);
         queue_of(&mut w.sim.store.spawning, gate_post)[3] = 1.0;
-        let entry = || Entry { handle: F4Handle::default(), ordinal: 1.0, view: F4ConnectionView { class_name: Some(scout), ..Default::default() }, mission: Some(1) };
+        let entry = || Entry { handle: F4Handle::default(), ordinal: 1.0, view: F4ConnectionView { class_name: Some(scout), ..Default::default() }, mission: Some(1), space_transport: None };
         w.battle.connections.as_mut().unwrap().rows[human.slot as usize] = Some(entry());
         let mut entry = entry();
 
@@ -517,7 +602,7 @@ mod tests {
         });
         w.sim.store.spawning.characters.push(human);
         w.sim.store.spawning.teams[1].characters.push(human);
-        let entry = || Entry { handle: F4Handle::default(), ordinal: 1.0, view: F4ConnectionView { class_name: Some(scout), ..Default::default() }, mission: Some(1) };
+        let entry = || Entry { handle: F4Handle::default(), ordinal: 1.0, view: F4ConnectionView { class_name: Some(scout), ..Default::default() }, mission: Some(1), space_transport: None };
         w.battle.connections.as_mut().unwrap().rows[human.slot as usize] = Some(entry());
         let mut entry = entry();
         w.battle.hero_award = Some(crate::battle::rules::hero_award::HeroAward::new(Default::default(), 1));

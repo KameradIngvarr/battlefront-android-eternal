@@ -57,85 +57,25 @@ fn array<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, String> {
     serde_json::from_value(v.clone()).map_err(|e| e.to_string())
 }
 
-const WALKER_CAMERA_KEYS: &[&str] = &[
-    "EyePointOffset",
-    "TrackCenter",
-    "TrackOffset",
-    "TiltValue",
-    "FirstPersonFOV",
-    "ThirdPersonFOV",
-    "ForceMode",
-    "AimTension",
-    "MoveTension",
-    "MoveTensionX",
-    "MoveTensionY",
-    "MoveTensionZ",
-];
-
-fn walker_camera_key(key: &str) -> Option<&'static str> {
-    WALKER_CAMERA_KEYS
-        .iter()
-        .copied()
-        .find(|name| key.eq_ignore_ascii_case(name) || key.eq_ignore_ascii_case(&bfe_content::odf::fnv(name)))
-}
-
-/// Overlay 2005 walker `WALKERSECTION` camera keys onto the client's camera-construction JSON
-/// without changing the shared simulation seat records.
+/// Keep the camera on the same ordered sections as the simulation sight.
 fn overlay_swbf2_walker_cameras(pairs: &[(String, String)], class_json: &mut Value) {
+    use bfe_content::vehicle_swbf2::{walker_camera_key, walker_camera_sections};
     let Some(seats) = class_json.get_mut("seats").and_then(Value::as_array_mut) else { return };
-    if seats.len() < 2 {
-        return;
-    }
-    let chunk_hash = bfe_content::odf::fnv("ChunkSection");
-    let mut section: usize = 0;
-    let mut turrets: usize = 0;
-    let mut seen_walker = false;
-    let mut per_seat: Vec<Vec<(&'static str, String)>> = vec![Vec::new(); seats.len()];
-    for (key, value) in pairs {
-        if key.eq_ignore_ascii_case("ChunkSection") || key.eq_ignore_ascii_case(&chunk_hash) {
-            break;
-        }
-        if key.eq_ignore_ascii_case("WalkerSection") {
-            seen_walker = true;
-            if value.eq_ignore_ascii_case("BODY") {
-                section = 0;
-            } else {
-                turrets += 1;
-                section = turrets;
-            }
-            continue;
-        }
-        if section >= per_seat.len() {
-            continue;
-        }
-        if let Some(canonical) = walker_camera_key(key) {
-            per_seat[section].push((canonical, value.clone()));
-        }
-    }
-    if !seen_walker || turrets == 0 {
-        return;
-    }
-    for (idx, keys) in per_seat.into_iter().enumerate() {
-        let Some(settings) = seats[idx].get_mut("settings").and_then(Value::as_object_mut) else { continue };
-        settings.retain(|k, _| walker_camera_key(k).is_none());
-        for (name, val) in keys {
-            settings.insert(name.to_string(), Value::String(val));
+    let Some(sections) = walker_camera_sections(pairs, seats.len()) else { return };
+    for (seat, section) in seats.iter_mut().zip(sections) {
+        let Some(settings) = seat.get_mut("settings").and_then(Value::as_object_mut) else { continue };
+        settings.retain(|key, _| walker_camera_key(key).is_none());
+        if let Value::Object(fields) = authored_json(&section) {
+            settings.extend(fields);
         }
     }
 }
 
-fn swbf2_unit_pairs(content: &BattleContent, class_name: &str) -> Option<Vec<(String, String)>> {
+pub(super) fn swbf2_unit_pairs(content: &BattleContent, class: &str) -> Option<Vec<(String, String)>> {
     if content.family != bfe_family::GameFamily::Swbf2 {
         return None;
     }
-    let unit = content.content.battle.sides.iter().find_map(|side| {
-        side.units
-            .as_object()?
-            .entries()
-            .find(|(name, _)| name.eq_ignore_ascii_case(class_name))
-            .map(|(_, def)| def)
-    })?;
-    Some(bfe_content::map::read_property_pairs(unit.get("properties")))
+    bfe_content::vehicle_swbf2::unit_property_pairs(&content.content.battle, class)
 }
 
 #[cfg(test)]
@@ -237,15 +177,18 @@ struct Model {
     // Each seat's turret node (its sounds' place) and top turn rate, rad/s.
     turret_seats: Vec<(Option<usize>, f64)>,
     rows: Vec<[f64; draw::REC_STRIDE]>,
+    posed_bounds_joints: Vec<Vec<usize>>,
     inverses: Vec<Matrix4>,
     walk_length: f64,
     views: Vec<super::seat_view::View>,
     bounds: [f64; 6],
     contact: Option<(std::rc::Rc<[f32]>, Box<[u32]>)>,
     flying: bool,
+    swbf2_pilot_reticle_y: Option<f64>,
     walking: bool,
     bike: bool,
     max_speed: f64,
+    camera_speed_range: [f64; 2],
     camera_blend: f64,
     seats: usize,
     tow_node: Option<usize>,
@@ -259,6 +202,7 @@ struct Model {
     // StompEffect group and each foot's bone.
     feet: Option<(Value, Option<usize>, Vec<usize>)>,
 }
+
 struct Slot {
     rig: usize,
     model: usize,
@@ -367,6 +311,7 @@ impl Hulls {
             // rounding and the distinction between the static and root bones.
             let inverses: Vec<[f64; 16]> = array(&records["inverses"])?;
             let mut placements = Placements { parts: vec![], deferred: 0 };
+            let mut posed_bounds_joints = Vec::new();
             for b in batches.as_array().ok_or("invalid vehicle batch records")? {
                 placements.parts.push(Part {
                     instance: 0,
@@ -387,6 +332,16 @@ impl Hulls {
                     center: array(&b["center"])?,
                     radius: array(&b["radius"])?,
                 });
+            }
+            if class.record.get("base").and_then(bfe_content::Value::as_str) == Some("commandwalker") {
+                for part in &placements.parts {
+                    let mut joints: Vec<_> = part.joints.iter().zip(&part.weights)
+                        .filter_map(|(&joint, &weight)| (weight > 0.).then_some(joint as usize))
+                        .collect();
+                    joints.sort_unstable();
+                    joints.dedup();
+                    posed_bounds_joints.push(joints);
+                }
             }
             if crate::loading_work::checkpoint().await {
                 bridge.r.core.state.reset();
@@ -445,7 +400,7 @@ impl Hulls {
             }
             let wheels: Vec<_> =
                 records["wheels"].as_array().unwrap().iter().map(|w| json!([w["bone"].as_i64().unwrap_or(0) - 1, w["axis"]])).collect();
-            let mut descriptor = json!({"bones":&bones,"yxz":!flying,"hasPose":t.clips.is_some()&&!flying,"poseRoot":records["poseRoot"].as_i64().unwrap_or(-1),"flying":flying,"creature":walking&&animal,"gearRoot":nodes[1..1+bone_count].iter().position(|b|b["name"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("dummyroot"))).map_or(-1,|n|n as i64),"flight":null,"legs":null,"seats":seats,"wheels":wheels,"nodes":rest,"deathSpan":0,"sourceHeight":hi[1]-lo[1],"sourceAnimal":animal});
+            let mut descriptor = json!({"preserveTurretBind":bfe_sim::vehicles::pose::is_at_at(defs.names.text(class.name)),"bones":&bones,"yxz":!flying,"hasPose":t.clips.is_some()&&!flying,"poseRoot":records["poseRoot"].as_i64().unwrap_or(-1),"flying":flying,"creature":walking&&animal,"gearRoot":nodes[1..1+bone_count].iter().position(|b|b["name"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("dummyroot"))).map_or(-1,|n|n as i64),"flight":null,"legs":null,"seats":seats,"wheels":wheels,"nodes":rest,"deathSpan":0,"sourceHeight":hi[1]-lo[1],"sourceAnimal":animal});
             if flying {
                 let config = bfe_sim::flight::Config::for_family(&class.record, content.content.battle.family);
                 descriptor["flight"] = json!({"takeoffTime":config.takeoff_time,"landingTime":config.landing_time,"takeoffHeight":config.takeoff_height,"landedHeight":config.landed_height,"gearFoot":t.gear_foot});
@@ -539,6 +494,9 @@ impl Hulls {
             }
             descriptors.push(descriptor);
             models.push(Model {
+                swbf2_pilot_reticle_y: (flying && content.content.battle.family == bfe_family::GameFamily::Swbf2)
+                    .then(|| super::hud::swbf2_pilot_reticle_y(defs.names.text(class.name))),
+                posed_bounds_joints,
                 turret_seats: records["seats"].as_array().unwrap().iter()
                     .map(|s| (s["view"]["turret"].as_u64().map(|n| n as usize), s["view"]["turnRate"].as_f64().unwrap_or(2.)))
                     .collect(),
@@ -555,6 +513,14 @@ impl Hulls {
                 walking,
                 bike: defs.names.text(class.name).contains("speederbike"),
                 max_speed: motion.speed,
+                camera_speed_range: if flying {
+                    let flight = bfe_sim::flight::config::Config::for_family(&class.record, content.family);
+                    [0., flight.max_speed.max(flight.boost_speed)]
+                } else {
+                    let boost = class.record.get("boost").and_then(|v| v.get("speed"))
+                        .and_then(bfe_content::Value::as_f64).unwrap_or(motion.speed);
+                    [motion.speed, boost]
+                },
                 camera_blend: if flying {
                     bfe_sim::flight::config::Tuning::of(bfe_sim::flight::config::flight_class(defs.names.text(class.name))).camera_blend_time
                 } else {
@@ -643,7 +609,7 @@ impl Hulls {
     // by Vehicles. Camera obstruction, easing, enclosure and field of view
     // remain in that owner. A seat lookup must match both id and generation;
     // resource slot reuse cannot keep another occupant's eye frame.
-    pub fn camera(&self, id: f64, generation: f64, seat: usize, x: &mut [f64]) -> Option<usize> {
+    pub fn camera(&self, id: f64, generation: f64, seat: usize, x: &mut [f64]) -> Option<(usize, bfe_presentation::cameras::vehicle::PilotChase, f64, Option<f64>)> {
         use bfe_presentation::layout::camera_frame as f;
         let slot = *self.bound.get(&(id as u32, generation as u32))?;
         let slot = &self.slots[slot];
@@ -689,7 +655,12 @@ impl Hulls {
         x[f::SEAT_YAW] = self.owner.stream_in[at + bfe_presentation::layout::vehicle_seat_input::AIM_YAW];
         x[f::SEAT_PITCH] = self.owner.stream_in[at + bfe_presentation::layout::vehicle_seat_input::PITCH];
         view.seat(x);
-        Some(slot.rig)
+        let mut profile = view.pilot_chase;
+        profile.speed_range = m.camera_speed_range;
+        let aircraft_y = m.swbf2_pilot_reticle_y.map(|pilot_y| {
+            if seat == 0 { pilot_y } else { super::hud::MOUNTED_RETICLE[1] }
+        });
+        Some((slot.rig, profile, view.classic_reticle_y, aircraft_y))
     }
     pub fn seat_force_mode(&self, id: f64, generation: f64, seat: usize) -> u8 {
         let Some(&slot) = self.bound.get(&(id as u32, generation as u32)) else { return 0; };
@@ -1279,6 +1250,22 @@ impl Hulls {
                 inverse.elements.copy_from_slice(root);
                 inverse.invert();
                 row[draw::REC_BIND_INVERSE..draw::REC_BIND_INVERSE + 16].copy_from_slice(&inverse.elements);
+                if let Some(joints) = m.posed_bounds_joints.get(part) {
+                    // A moving head can leave its mesh's bind-pose culling sphere.
+                    let at = draw::REC_SPHERE;
+                    let center = [row[at], row[at + 1], row[at + 2]];
+                    let radius = row[at + 3];
+                    let mut extent: f64 = radius;
+                    for &joint in joints.iter().filter(|&&joint| joint < count) {
+                        let skin = Matrix4 { elements: std::array::from_fn(|i| f64::from(s.skin[joint * 16 + i])) };
+                        let mut transform = inverse;
+                        transform.multiply(&skin);
+                        let (posed, size) = bfe_render::math::sphere_to_world(&transform.elements, &center, radius);
+                        let displacement = (posed[0] - center[0]).hypot(posed[1] - center[1]).hypot(posed[2] - center[2]);
+                        extent = extent.max(displacement + size);
+                    }
+                    row[at + 3] = extent;
+                }
                 row[draw::REC_BONES] = count as f64;
                 row[draw::REC_BONE_AT] = bones as f64;
                 bridge.r.core.bones[bones * 16..(bones + count) * 16].copy_from_slice(&s.skin);

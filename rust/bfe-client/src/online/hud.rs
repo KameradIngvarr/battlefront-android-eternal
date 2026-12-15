@@ -276,7 +276,7 @@ struct Post{id:usize,row:[f64;P::WORDS],label:String,
     building: bool,
     seen: Option<(u8, bool)>,
     // A command vehicle's post follows its published pad and current life.
-    mobile: Option<(usize, Vec<(usize, String)>)>,
+    mobile: Option<(usize, Vec<(usize, String, bool)>)>,
 }
 impl Post {
     // The capture region holds this point, while the post is in the battle
@@ -926,10 +926,13 @@ impl Prepared {
             for (_, name) in variants.entries() {
                 let Some(name) = name.as_str() else { continue };
                 let Some(class) = defs.vehicles.iter().find(|v| defs.names.text(v.name) == name) else { continue };
-                if !matches!(class.record.get("base").and_then(bfe_content::Value::as_str), Some("commandwalker" | "commandhover")) { continue; }
+                let base = class.record.get("base").and_then(bfe_content::Value::as_str);
+                let transport = matches!(base, Some("flyer" | "commandflyer"))
+                    && bfe_sim::flight::config::flight_class(name) == bfe_sim::gen::FlightClass::Transport;
+                if !transport && !matches!(base, Some("commandwalker" | "commandhover")) { continue; }
                 let Some(id) = class.registry_id else { continue };
                 let label = class.record.get("label").and_then(bfe_content::Value::as_str).unwrap_or(name).to_string();
-                classes.push((id as usize, label));
+                classes.push((id as usize, label, transport));
             }
             if classes.is_empty() { continue; }
             let name = format!("transport-{slot}");
@@ -943,6 +946,10 @@ impl Prepared {
             result.post_meta.push(HudPostMeta { id, name, display_name: label.clone(), position: [0.; 3], team: 0, active: false, switch_radius: 0., spawnable: true });
             result.posts.push(Post { id, row, map: label.clone(), label, region: None, counts: [[0.; PC::WORDS]; 8], count: 0,
                 building: false, seen: None, mobile: Some((slot, classes)) });
+        }
+        for name in bfe_content::registry::space_transport_post_names(&content.content.battle) {
+            let Some(id) = defs.registry.posts.iter().position(|post| *post == name).map(|index| index + 1) else { continue };
+            result.post_meta.push(HudPostMeta { id, name, display_name: "GUNSHIP".into(), position: [0.; 3], team: 0, active: false, switch_radius: 0., spawnable: true });
         }
         let definitions = defs
             .weapons
@@ -1713,13 +1720,14 @@ impl Hud {
             if let Some((slot, classes)) = &post.mobile {
                 let hull = receiver.active().find(|row| row[r::KIND] == k::VEHICLE as f64
                     && row[r::SLOT] == *slot as f64 && row[r::HEALTH] > 0. && row[r::STATE] != 6.
-                    && classes.iter().any(|(id, _)| *id == row[r::CLASS_ID] as usize));
+                    && classes.iter().any(|(id, _, flyer)| *id == row[r::CLASS_ID] as usize
+                        && (!flyer || row[r::STATE] == bfe_sim::gen::FlightState::Landed as u8 as f64)));
                 post.row[P::ACTIVE] = hull.is_some() as u8 as f64;
                 if let Some(hull) = hull {
                     post.row[P::TEAM] = hull[r::TEAM];
                     post.row[P::X] = hull[r::POSITION];
                     post.row[P::Z] = hull[r::POSITION + 2];
-                    let label = &classes.iter().find(|(id, _)| *id == hull[r::CLASS_ID] as usize).unwrap().1;
+                    let label = &classes.iter().find(|(id, _, _)| *id == hull[r::CLASS_ID] as usize).unwrap().1;
                     if post.label != *label {
                         post.label.clone_from(label);
                         post.map.clone_from(label);
@@ -1734,6 +1742,19 @@ impl Hud {
             if let Some(meta) = self.post_meta.get_mut(i) {
                 meta.team = post.row[P::TEAM] as u8;
                 meta.active = post.row[P::ACTIVE] != 0.;
+            }
+        }
+        let space_posts = &mut self.post_meta[self.posts.len()..];
+        for meta in space_posts.iter_mut() {
+            meta.active = false;
+        }
+        if let Some(frame) = receiver.space.as_ref().and_then(|history| history.latest()) {
+            for craft in frame.hulls.iter().filter(|craft| craft.mobile_spawn) {
+                if let Some(meta) = space_posts.get_mut(craft.id) {
+                    meta.active = true;
+                    meta.team = craft.team;
+                    meta.position = craft.current.position;
+                }
             }
         }
         // Wire health is in authored damage units. HudModel's fill and blink
@@ -2139,13 +2160,13 @@ impl Hud {
 
     // PlayerCombat.updateHud projects the point 1024 m along the displayed
     // aim against the camera actually drawn, after its eye/chase phase.
-    pub fn aim(&mut self, bridge: &mut Bridge, view: &crate::scene::View, point: Option<Aim>, hulls: &super::hulls::Hulls) {
+    pub fn aim(&mut self, bridge: &mut Bridge, view: &crate::scene::View, point: Option<Aim>, hulls: &super::hulls::Hulls, centered: bool, vehicle_y: Option<f64>) {
         let x = &mut bridge.hud_model.input;
         x[H::FOV] = 2. * bfe_pose::rig::math::atan(1. / view.values[5]).to_degrees();
         x[H::ASPECT] = view.values[5] / view.values[0];
-        x[H::RETICLE_X] = 0.5;
-        x[H::RETICLE_Y] = 0.5;
-        if let Some(point) = point {
+        x[H::RETICLE_X] = MOUNTED_RETICLE[0];
+        x[H::RETICLE_Y] = MOUNTED_RETICLE[1];
+        if let Some(point) = point.filter(|_| !centered) {
             if let Some([ax, ay]) = aim_anchor(view, point.point) {
                 if point.project_x {
                     x[H::RETICLE_X] = ax;
@@ -2154,6 +2175,9 @@ impl Hud {
             } else {
                 x[H::RETICLE] = 0.;
             }
+        }
+        if let Some(height) = vehicle_y {
+            x[H::RETICLE_Y] = height;
         }
         self.reticle_at = [x[H::RETICLE_X], x[H::RETICLE_Y]];
         self.reticle_visible = x[H::RETICLE] != 0.;
@@ -2292,6 +2316,26 @@ fn off_aim(view: &crate::scene::View, aim: [f64; 3], target: [f64; 3]) -> Option
 }
 
 // Anchors are screen fractions, independent of the HUD's virtual height.
+/// The viewport anchor of the fixed mounted crosshair.
+pub(crate) const MOUNTED_RETICLE: [f64; 2] = [0.5, 0.5];
+
+/// Fixed pilot anchors, halfway between the center and the forward sight in
+/// the stock 4:3 chase camera (0.087665 rad down at the base ThirdPersonFOV).
+pub(crate) fn swbf2_pilot_reticle_y(class: &str) -> f64 {
+    match class.to_ascii_lowercase().as_str() {
+        // 38 degrees
+        "cis_fly_tridroidfighter" | "imp_fly_tieinterceptor" => 0.4149,
+        // 40 degrees
+        "cis_fly_droidfighter_sc" => 0.4195,
+        // 55 degrees
+        "all_fly_gunship_sc" | "kam_fly_ride_gunship" | "rep_fly_gunship"
+        | "rep_fly_gunship_sc" | "rep_fly_ride_gunship" | "uta_fly_ride_gunship"
+        | "uta_fly_ride_gunshipmyg" => 0.4437,
+        // 48 degrees, also the default for custom aircraft.
+        _ => 0.4342,
+    }
+}
+
 // A point behind the displayed camera hides the cursor in updateHud.
 fn aim_anchor(view: &crate::scene::View, point: [f64; 3]) -> Option<[f64; 2]> {
     let mut inverse = three::Matrix4::default();

@@ -29,6 +29,15 @@ pub(crate) struct OrdnanceOwnerState {
     deploy_refused: Vec<(u32, u32, u32)>,
 }
 impl OrdnanceOwnerState {
+    pub(crate) fn shell_ballistics(&self, id: DefId) -> Option<(f64, f64, f64)> {
+        let def = self.defs.as_ref()?.ordnance(id);
+        def.base.is("shell").then(|| (
+            def.velocity.or_nullish(35.0),
+            9.8 * def.gravity.or_nullish(1.0),
+            def.life_span.or_nullish(3.0),
+        ))
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             defs: None,
@@ -1055,6 +1064,11 @@ impl World for JsWorld<'_, '_> {
     fn standing(&mut self, index: usize) -> Vec3 {
         if crate::units::f3::active_in(&self.w.units) { return crate::units::f3_items::standing_in(self.w, index); }
         self.target(index).position
+    }
+
+    fn taker_body(&mut self, index: usize) -> [f64; 3] {
+        if crate::units::f3::active_in(&self.w.units) { return crate::units::f3_items::taker_body_in(self.w, index); }
+        crate::units::separate::MAIN_STAND
     }
 
     fn give(&mut self, index: usize, def: DefId) -> bool {

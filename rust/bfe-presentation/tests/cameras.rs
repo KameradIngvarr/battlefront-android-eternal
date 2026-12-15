@@ -156,7 +156,9 @@ fn the_classic_vehicle_reticle_anchors_match_authored_seats() {
             rates: [30.0; 6],
             aim: 30.0,
         };
-        assert!((seat.classic_reticle_y::<V8>() - expected_y).abs() < 0.0001);
+        assert!((seat.classic_reticle_y::<V8>(false) - expected_y).abs() < 0.0001);
+        let flight_y = (0.5 + expected_y) * 0.5;
+        assert!((seat.classic_reticle_y::<V8>(true) - flight_y).abs() < 0.0001);
     }
 }
 

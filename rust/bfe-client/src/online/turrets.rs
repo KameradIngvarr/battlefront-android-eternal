@@ -499,7 +499,7 @@ impl Turrets {
                 camera,
                 aim: {
                     // A 2005 turret turns by its class speeds (seats::turrets::Slew), as the world does.
-                    let mut aim = super::seat_view::View::new(&view);
+                    let mut aim = super::seat_view::View::new(&view, false);
                     if content.family == bfe_family::GameFamily::Swbf2 {
                         aim.slew = Some(bfe_content::odf::swbf2_turret_turn(settings));
                     }

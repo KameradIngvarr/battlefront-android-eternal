@@ -32,7 +32,7 @@ impl View {
     // Numerical builders already parsed the authored section and its quirks.
     // This conversion changes representation only, including missing vectors
     // and optional arcs; it does not choose another camera or default policy.
-    pub fn new(row: &Value) -> Self {
+    pub fn new(row: &Value, classic_flight_pilot: bool) -> Self {
         let camera = Seat {
             eye: v(&row["eye"]),
             center: v(&row["center"]),
@@ -44,7 +44,7 @@ impl View {
             aim: row["aimTension"].as_f64().unwrap_or(0.),
         };
         Self {
-            classic_reticle_y: camera.classic_reticle_y::<V8>(),
+            classic_reticle_y: camera.classic_reticle_y::<V8>(classic_flight_pilot),
             camera,
             pilot_chase: PilotChase {
                 fast_fov: row["fastFov"].as_f64().unwrap_or(0.),

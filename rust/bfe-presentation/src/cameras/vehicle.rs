@@ -24,10 +24,13 @@ pub struct Seat {
 
 impl Seat {
     /// Fixed chase HUD anchor baked from the seat's default 4:3 framing.
-    pub fn classic_reticle_y<T: Math>(&self) -> f64 {
+    pub fn classic_reticle_y<T: Math>(&self, flight_pilot: bool) -> f64 {
         let half_height = T::tan(self.third / 2.0) / super::lens::REFERENCE_ASPECT;
         let y = 0.5 - 0.5 * T::tan(self.tilt) / half_height;
-        if y.is_finite() && half_height > 0.0 { y.clamp(0.0, 1.0) } else { 0.5 }
+        let chase_y = if y.is_finite() && half_height > 0.0 { y.clamp(0.0, 1.0) } else { 0.5 };
+        // Use the midpoint of the cockpit and chase sight lines for flight,
+        // as with the fixed BF2 pilot anchors.
+        if flight_pilot { (0.5 + chase_y) * 0.5 } else { chase_y }
     }
 }
 

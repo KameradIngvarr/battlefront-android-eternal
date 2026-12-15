@@ -493,14 +493,17 @@ impl Hulls {
                 if let Some(fx) = fx.as_mut() { fx.body_carrier(node, Matrix4 { elements: inverse }); }
             }
             descriptors.push(descriptor);
+            let swbf2 = content.content.battle.family == bfe_family::GameFamily::Swbf2;
             models.push(Model {
-                swbf2_pilot_reticle_y: (flying && content.content.battle.family == bfe_family::GameFamily::Swbf2)
+                swbf2_pilot_reticle_y: (flying && swbf2)
                     .then(|| super::hud::swbf2_pilot_reticle_y(defs.names.text(class.name))),
                 posed_bounds_joints,
                 turret_seats: records["seats"].as_array().unwrap().iter()
                     .map(|s| (s["view"]["turret"].as_u64().map(|n| n as usize), s["view"]["turnRate"].as_f64().unwrap_or(2.)))
                     .collect(),
-                views: records["seats"].as_array().unwrap().iter().map(|s| super::seat_view::View::new(&s["view"])).collect(),
+                views: records["seats"].as_array().unwrap().iter().enumerate()
+                    .map(|(seat, s)| super::seat_view::View::new(&s["view"], flying && !swbf2 && seat == 0))
+                    .collect(),
                 tow_node: records["seats"][1]["view"]["turret"].as_u64()
                     .or_else(|| records["seats"].as_array().unwrap().iter().find_map(|s| s["view"]["turret"].as_u64()))
                     .map(|n| n as usize),

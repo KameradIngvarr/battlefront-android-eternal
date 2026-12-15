@@ -153,7 +153,7 @@ Most gameplay behavior, dedicated server setup, and modding support match upstre
 ## License & Acknowledgments
 
 - **License:** GNU General Public License, version 3 only (`GPL-3.0-only`). See [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
-- **Upstream Project:** [Battlefront Eternal](https://github.com/centrevilletech/battlefront-eternal) by Josh Lambert and contributors (`battlefronteternal.com`).
+- **Upstream Project:** [Battlefront Eternal](https://github.com/centrevilletech/battlefront-eternal) by Josh Lambert and contributors.
 - **Format References & Tooling:** PrismaticFlower's [swbf-unmunge](https://github.com/PrismaticFlower/swbf-unmunge), Slint (`GPL-3.0-only`), and FFmpeg / KTX-Software components noted in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 ### Independent Project & Trademarks

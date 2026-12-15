@@ -149,7 +149,7 @@ def build_deb(staged_dir: Path, platform: str, version: str, out_dir: Path, repo
             'libwayland-client0, libwayland-cursor0, libwayland-egl1, libegl1, libgl1, libgtk-3-0t64 | libgtk-3-0, '
             'ca-certificates',
             'Maintainer: Battlefront Eternal Contributors <contact@battlefronteternal.com>',
-            'Homepage: https://battlefronteternal.com',
+            'Homepage: https://github.com/KameradIngvarr/battlefront-android-eternal',
             'Description: Fan-made engine for Star Wars: Battlefront (2004)',
             ' Battlefront Eternal is a fan-made engine, written in Rust, that plays',
             ' Star Wars: Battlefront (2004) from the player\'s own Steam or GOG copy.',

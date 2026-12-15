@@ -1,8 +1,7 @@
 //! Discord local IPC rich-presence client (`discord-ipc-0..9`).
 //!
 //! Mirrors the desktop host (`OP`, `MAX_FRAME`, `encodeFrame`,
-//! `FrameReader`, `SANDBOXES`, `socketCandidates`, `presentSockets`, `DiscordPresence`)
-//! and the desktop host (`DISCORD_APPLICATION_ID`).
+//! `FrameReader`, `SANDBOXES`, `socketCandidates`, `presentSockets`, `DiscordPresence`).
 //!
 //! Speaks Discord's length-prefixed framing protocol (`[opcode: u32 LE][length: u32 LE][json]`)
 //! over Unix domain sockets on Linux/macOS and named pipes (`\\?\pipe\discord-ipc-N`)
@@ -14,8 +13,6 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-
-pub use crate::presence::activity::DISCORD_APPLICATION_ID as DEFAULT_DISCORD_CLIENT_ID;
 
 /// Discord IPC frame opcode: initial handshake (`0`).
 ///

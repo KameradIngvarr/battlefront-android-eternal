@@ -14,7 +14,7 @@ use crate::presence::activity::{
     format_discord_activity, format_steam_rich_presence, normalize_presence_state,
     NormalizedPresenceState, RawPresenceInput,
 };
-use crate::presence::discord::{try_publish_discord_activity, DEFAULT_DISCORD_CLIENT_ID};
+use crate::presence::discord::try_publish_discord_activity;
 
 /// Validated front-end screen names accepted by [`clean_report`].
 ///
@@ -121,7 +121,7 @@ pub struct PresenceController {
 
 impl Default for PresenceController {
     fn default() -> Self {
-        Self::new(true, DEFAULT_DISCORD_CLIENT_ID.to_string())
+        Self::new(true, String::new())
     }
 }
 
@@ -130,11 +130,7 @@ impl PresenceController {
     pub fn new(enabled: bool, client_id: String) -> Self {
         Self {
             enabled,
-            client_id: if client_id.is_empty() {
-                DEFAULT_DISCORD_CLIENT_ID.to_string()
-            } else {
-                client_id
-            },
+            client_id,
             last_state: None,
             last_discord_socket: None,
         }
@@ -166,8 +162,17 @@ impl PresenceController {
         if !self.enabled {
             return false;
         }
+        let client_id = if self.client_id.trim().is_empty() {
+            env.get("BFE_DISCORD_APP_ID").map_or("", |id| id.trim())
+        } else {
+            self.client_id.trim()
+        };
+        if client_id.is_empty() {
+            self.last_discord_socket = None;
+            return false;
+        }
         let activity = self.last_state.as_ref().map(format_discord_activity);
-        match try_publish_discord_activity(&self.client_id, activity.as_ref(), platform, env) {
+        match try_publish_discord_activity(client_id, activity.as_ref(), platform, env) {
             Ok(sock) => {
                 self.last_discord_socket = Some(sock);
                 true

@@ -5,11 +5,6 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Battlefront Eternal's public Discord Application ID.
-///
-/// Mirrors `DISCORD_APPLICATION_ID` in the desktop host.
-pub const DISCORD_APPLICATION_ID: &str = "1561126739894210652";
-
 /// Rich Presence large image asset key (`"logo"`).
 ///
 /// Mirrors `DISCORD_LARGE_IMAGE` in the desktop host.

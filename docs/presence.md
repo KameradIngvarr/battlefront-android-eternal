@@ -162,26 +162,21 @@ starts as usual.
 
 ### The application
 
-Discord shows "Playing <name>" from a Discord application. Battlefront
-Eternal's is `1561126739894210652`, named "Battlefront Eternal" with its
-icon and the `logo` art asset set (made 2026-10-17). It was made once in the
-Discord Developer Portal by the project owner:
+Discord shows "Playing <name>" from a configured application. Hosts that
+publish through the presence controller can supply their own application:
 
-1. At <https://discord.com/developers/applications>, choose **New
-   Application** and name it **Battlefront Eternal** (the name players'
-   friends see). A Team can own it.
+1. Create an application in the Discord Developer Portal and choose its
+   display name.
 2. Under **General Information**, upload the application icon (`icon.png`),
    and copy the **Application ID**.
 3. Under **Rich Presence > Art Assets**, upload `icon.png` with the key `logo`
    (assets take about 10 minutes to appear).
-4. Set `DISCORD_APPLICATION_ID` and `DISCORD_LARGE_IMAGE = "logo"` in
-   `rust/bfe-desktop/src/presence/`.
+4. Set the `BFE_DISCORD_APP_ID` environment variable to the application ID.
 
 The application id is public (it is sent in the clear to the local Discord
 client) and Rich Presence needs no secret, OAuth or approval. Never put the
 application's client secret or a bot token in the client. Until an id is set,
-the client makes no Discord connection; `BFE_DISCORD_APP_ID` overrides it for
-testing.
+the client makes no Discord connection.
 
 ### The connection
 

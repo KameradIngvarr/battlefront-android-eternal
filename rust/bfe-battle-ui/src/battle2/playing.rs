@@ -1558,11 +1558,28 @@ fn tactical_map(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) {
     #[cfg(target_os = "android")]
     {
         p.place([0.5, 0.]);
-        let area = [466., 20., 92., 40.];
-        p.solid(area, [0., 0., 0., 0.65]);
+        let area = [412., 16., 200., 64.];
+        let [x, y, width, height] = area;
+        let border = 2.;
+        // Use the BF2 panel's blue fill and blue-grey outline.
+        p.solid(area, [190. / 255., 205. / 255., 225. / 255., 1.]);
+        p.solid(
+            [x + border, y + border, width - 2. * border, height - 2. * border],
+            [22. / 255., 46. / 255., 86. / 255., 1.],
+        );
         p.set_line(
-            Setting { font: "gamefont_small", align: 1, valign: 1, shadow: true, scale: 1., spacing: super::paint::TEXT_SPACING },
-            [512., 40.], [0., 0.], WHITE, format_args!("EXIT MAP"),
+            Setting {
+                font: "gamefont_small",
+                align: 2,
+                valign: 2,
+                shadow: true,
+                scale: 1.5,
+                spacing: super::paint::TEXT_SPACING,
+            },
+            [x, y],
+            [width, height],
+            WHITE,
+            format_args!("EXIT MAP"),
         );
         p.map_touch_area(area);
     }

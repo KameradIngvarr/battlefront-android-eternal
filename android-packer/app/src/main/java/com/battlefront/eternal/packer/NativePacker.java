@@ -8,6 +8,7 @@ public final class NativePacker {
     private NativePacker() {}
 
     public interface ProgressListener {
+        boolean isCancelled();
         void onPrepareProgress(String family, String label, String status, double fraction);
         void onProgress(String phase, String file, long done, long total);
         void onLog(String line);

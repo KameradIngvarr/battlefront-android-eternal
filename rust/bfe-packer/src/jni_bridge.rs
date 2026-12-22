@@ -179,7 +179,10 @@ pub extern "system" fn Java_com_battlefront_eternal_packer_NativePacker_nativeEx
             return Ok(());
         }
         last_emit = Some(Instant::now());
-        let _ = env.with_local_frame(2, |env| -> jni::errors::Result<()> {
+        env.with_local_frame(2, |env| -> jni::errors::Result<bool> {
+            if env.call_method(&listener, "isCancelled", "()Z", &[])?.z()? {
+                return Ok(false);
+            }
             let phase = env.new_string(phase)?;
             let file = env.new_string(file)?;
             env.call_method(
@@ -193,9 +196,12 @@ pub extern "system" fn Java_com_battlefront_eternal_packer_NativePacker_nativeEx
                     JValue::Long(total as i64),
                 ],
             )?;
-            Ok(())
-        });
-        Ok(())
+            Ok(true)
+        })
+        .map_err(|err| format!("Could not report pack progress: {err}"))
+        .and_then(|active| {
+            if active { Ok(()) } else { Err("Packaging was interrupted".into()) }
+        })
     });
 
     match res {
@@ -204,7 +210,9 @@ pub extern "system" fn Java_com_battlefront_eternal_packer_NativePacker_nativeEx
             env.new_string(json).unwrap_or_default()
         }
         Err(err) => {
-            throw_runtime(&mut env, &err);
+            if !env.exception_check().unwrap_or(false) {
+                throw_runtime(&mut env, &err);
+            }
             JString::default()
         }
     }

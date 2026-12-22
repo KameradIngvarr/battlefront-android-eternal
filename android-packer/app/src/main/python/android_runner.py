@@ -244,6 +244,8 @@ def run_prepare_for_family(family, game_dir, content_dir, callback):
         from collections import deque
 
         def patched_run_tool(script, *args, prefix="", env=None):
+            if callback.isCancelled():
+                raise RuntimeError("Packaging was interrupted")
             tail = deque(maxlen=12)
             item = getattr(prepare.STEP, "item", None)
             merged_env = dict(os.environ if env is None else env)
@@ -290,6 +292,8 @@ def run_prepare_for_family(family, game_dir, content_dir, callback):
 def build_pack(swbf1_raw, swbf2_raw, staging_root, out_path, callback):
     """Detects SWBF1/SWBF2 installs, runs prepare.py, exports `.bfepack`, and cleans staging."""
     staging = Path(staging_root)
+    if callback.isCancelled():
+        raise RuntimeError("Packaging was interrupted")
     if staging.exists():
         shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True, exist_ok=True)
@@ -323,6 +327,8 @@ def build_pack(swbf1_raw, swbf2_raw, staging_root, out_path, callback):
             else:
                 swbf2_prep = cdir
 
+        if callback.isCancelled():
+            raise RuntimeError("Packaging was interrupted")
         callback.onLog(f"Packing .bfepack -> {out_path}")
         summary_json = str(
             _native().nativeExportPack(

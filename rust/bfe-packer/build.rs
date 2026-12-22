@@ -6,7 +6,7 @@ use std::path::PathBuf;
 fn include_tool_file(name: &str) -> bool {
     if matches!(
         name,
-        "content-version.json" | "swbf2-held-missions.txt" | "swbf2-property-names.txt"
+        "content-version.json" | "swbf2-held-missions.txt" | "swbf2-property-names.txt" | "system-files.txt"
     ) {
         return true;
     }

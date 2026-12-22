@@ -1,6 +1,7 @@
 package com.battlefront.eternal.packer;
 
 import android.Manifest;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -10,6 +11,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.PowerManager;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.text.Editable;
@@ -43,6 +45,8 @@ public class MainActivity extends ComponentActivity implements PackerState.Liste
     private EditText outPathInput;
     private TextView permStatusView;
     private Button grantPermButton;
+    private Button batteryButton;
+    private Button notificationButton;
     private TextView swbf1DetectView;
     private TextView swbf2DetectView;
     private TextView statusView;
@@ -124,6 +128,13 @@ public class MainActivity extends ComponentActivity implements PackerState.Liste
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         btnLp.topMargin = dp(8);
         permCard.addView(grantPermButton, btnLp);
+        batteryButton = makeButton("Allow long builds with the screen off", "#2A3244");
+        batteryButton.setOnClickListener(v -> requestBackgroundPowerAccess());
+        permCard.addView(batteryButton, btnLp);
+        notificationButton = makeButton("Enable build progress notifications", "#2A3244");
+        notificationButton.setOnClickListener(v ->
+                legacyPermLauncher.launch(new String[]{Manifest.permission.POST_NOTIFICATIONS}));
+        permCard.addView(notificationButton, btnLp);
         root.addView(permCard, cardParams());
 
         // SWBF1 card
@@ -285,10 +296,15 @@ public class MainActivity extends ComponentActivity implements PackerState.Liste
                     Manifest.permission.WRITE_EXTERNAL_STORAGE
             });
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-            legacyPermLauncher.launch(new String[]{Manifest.permission.POST_NOTIFICATIONS});
+    }
+
+    private void requestBackgroundPowerAccess() {
+        Intent request = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+        request.setData(Uri.fromParts("package", getPackageName(), null));
+        try {
+            startActivity(request);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, request.getData()));
         }
     }
 
@@ -302,6 +318,12 @@ public class MainActivity extends ComponentActivity implements PackerState.Liste
             permStatusView.setTextColor(Color.parseColor("#FBBF24"));
             grantPermButton.setVisibility(View.VISIBLE);
         }
+        PowerManager power = getSystemService(PowerManager.class);
+        batteryButton.setVisibility(power.isIgnoringBatteryOptimizations(getPackageName()) ? View.GONE : View.VISIBLE);
+        boolean needsNotifications = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED;
+        notificationButton.setVisibility(needsNotifications ? View.VISIBLE : View.GONE);
     }
 
     private void refreshDetections() {
@@ -373,7 +395,11 @@ public class MainActivity extends ComponentActivity implements PackerState.Liste
         svc.putExtra(PackerService.EXTRA_SWBF1, p1);
         svc.putExtra(PackerService.EXTRA_SWBF2, p2);
         svc.putExtra(PackerService.EXTRA_OUT, out);
-        ContextCompat.startForegroundService(this, svc);
+        try {
+            ContextCompat.startForegroundService(this, svc);
+        } catch (IllegalStateException | SecurityException e) {
+            statusView.setText("Could not start packaging: " + e.getMessage());
+        }
     }
 
     private void renderProgressState() {

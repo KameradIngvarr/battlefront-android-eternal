@@ -251,6 +251,7 @@ fn prepare_single_game(
         .env("BFE_PACKER_TOOL", self_exe)
         .env("BFE_ALLOW_PCM_FALLBACK", "1")
         .env("PYTHONUNBUFFERED", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONTZDATA_DISABLE", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())

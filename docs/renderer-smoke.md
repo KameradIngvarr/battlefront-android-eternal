@@ -35,8 +35,9 @@ python3 tools/renderer-smoke-native.py --hardware-gl --backend apple-opengl \
 
 At startup the renderer smoke check reads every
 `rust/bfe-render/shaders/*/manifest.json` and registers every declared shader
-variant through `bfe-render` before drawing the synthetic fixtures. No family or
-variant list is hardcoded. Reports include each variant's compile/link result,
+variant through `bfe-render` before drawing the synthetic fixtures. The check
+compares the family counts and shader keys with the native catalog and verifies
+the expected counts for each subfamily. Reports include each variant's compile/link result,
 shader/link call counts, cache status and elapsed milliseconds, plus compile
 milliseconds per family. Rejected variants are reported by key.
 

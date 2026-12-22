@@ -154,6 +154,19 @@ fn an_emitter_on_the_primary_trigger_stays_a_gun() {
     assert_eq!((kit.index_of_slot(1), kit.index_of_slot(3)), (None, Some(0)));
 }
 
+#[test]
+fn an_unsupported_emitter_leaves_other_slots_and_classes_intact() {
+    let chain = STORM.replace(r#""NoChaining":"1""#, r#""NoChaining":"0""#);
+    assert!(from_weapon(&record(&chain)).is_err());
+    let mixed = record(&format!(r#"{{"weapons":[{chain},{TUG}]}}"#));
+    let other = record(&format!(r#"{{"weapons":[{SHOVE}]}}"#));
+    let powers = super::world::Powers::new(4, [("mixed", &mixed), ("other", &other)], |_| None).unwrap();
+    let kit = powers.kit(powers.kit_of("mixed").unwrap()).unwrap();
+    assert_eq!(kit.iter().count(), 1);
+    assert_eq!(kit.index_of_slot(3), Some(0));
+    assert!(powers.kit_of("other").is_some());
+}
+
 fn press(index: u8) -> PowerInput {
     PowerInput { selected: Some(index), pressed: true, held: true }
 }
@@ -255,6 +268,25 @@ fn the_stamina_latch_refuses_a_cast_and_rounds_run_out() {
         }
     }
     assert_eq!((fired, s.rounds(1), energy.energy), (2, 0, 100.0), "two rounds, no stamina");
+}
+
+#[test]
+fn a_press_area_can_acquire_after_a_tap_but_needs_a_fresh_press() {
+    let tap = GRIP.replace("Hold", "Press");
+    for (weapon, expected) in [(GRIP, 0), (tap.as_str(), 1)] {
+        let kit = kit(&[(weapon, 3)]);
+        let t = tuning(100.0);
+        let mut energy = State::new(&t);
+        let mut s = PowerState::new(&kit);
+        s.step(&kit, press(0), true, &mut energy, &t);
+        let calls = (0..20).filter(|_| s.step(&kit, let_go(0), true, &mut energy, &t).request() == Some(Request::Acquire(0))).count();
+        assert_eq!(calls, expected);
+        assert!(s.holding().is_none());
+        if expected == 1 {
+            assert!((0..20).all(|_| s.step(&kit, hold(0), true, &mut energy, &t).request().is_none()));
+        }
+    }
+    assert!(from_weapon(&record(&GRIP.replace("Hold", "Invalid"))).is_err());
 }
 
 #[test]
@@ -1204,6 +1236,18 @@ mod live {
     }
 
     #[test]
+    fn a_negative_blade_push_pulls_the_target_toward_the_caster() {
+        let class = hero(&[SLAM_BLADE]);
+        let mut a = arena(&class, soldier(1.0, [0.0; 3], 0.0), vec![soldier(2.0, [2.0, 0.0, 0.0], 0.0)]);
+        let unit = record(&class);
+        let pull = SLAM.replace(r#""Push":"9""#, r#""Push":"-9""#);
+        world::install_in(&mut a.w, 8, [("inv_hero", &unit)], |_| Some(record(&pull))).unwrap();
+        let kit = world::powers_in(&a.w).unwrap().kit_of("inv_hero").unwrap();
+        world::play_explosion_in(&mut a.w, &mut NoHost, a.caster.reference(), kit);
+        assert!(velocity(&a.w, a.others[0]).0[0] < 0.0);
+    }
+
+    #[test]
     fn a_blade_blast_falls_off_from_where_the_character_stands_and_spares_it() {
         let class = hero(&[SLAM_BLADE]);
         let mut a = arena(&class, soldier(1.0, [0.0, 0.0, 0.0], 0.0), vec![
@@ -1256,6 +1300,34 @@ mod live {
     }
 
     #[test]
+    fn a_rally_cast_spends_its_displayed_round_once_and_waits_for_a_real_reload() {
+        let mut officer = soldier(1., [0.; 3], 0.);
+        officer.combat.weapons.resize_with(4, Default::default);
+        let weapon = &mut officer.combat.weapons[3];
+        weapon.clip = 1.;
+        weapon.per_shot = 1. / 1.0001;
+        weapon.reserve = 0.;
+        let mut a = arena(&hero(&[RALLY]), officer, vec![soldier(1., [0., 0., 2.], 0.)]);
+        let kit = world::powers_in(&a.w).unwrap().kit_of("inv_hero").unwrap();
+        let t = tuning(100.);
+        let mut energy = State::new(&t);
+        let clip = |a: &Arena| a.caster.unit(&a.w.sim.store).unwrap().combat.weapons[3].clip;
+        let count = |a: &Arena| world::powers_in(&a.w).unwrap().log().since(0)
+            .filter(|e| e.kind == PowerEventKind::Cast).count();
+        cast(&mut a, 0, 1, &mut energy, &t);
+        assert_eq!(clip(&a), 1.);
+        cast(&mut a, 0, 60, &mut energy, &t);
+        assert_eq!((clip(&a), count(&a)), (0., 1));
+        idle(&mut a, kit, 120, &mut energy, &t);
+        cast(&mut a, 0, 60, &mut energy, &t);
+        assert_eq!(count(&a), 1);
+        idle(&mut a, kit, 120, &mut energy, &t);
+        a.w.sim.store.unit.get_mut(a.caster.reference()).unwrap().combat.weapons[3].clip = 1.;
+        cast(&mut a, 0, 60, &mut energy, &t);
+        assert_eq!((clip(&a), count(&a)), (0., 2));
+    }
+
+    #[test]
     fn an_aura_buffs_allies_in_range_and_the_caster_and_scales_their_damage() {
         let class = hero(&[RALLY]);
         let mut a = arena(&class, soldier(1.0, [0.0, 0.0, 0.0], 0.0), vec![
@@ -1275,6 +1347,36 @@ mod live {
         let attacker = crate::gen::Attacker::Unit(ally.reference());
         assert_eq!(world::damage_scale_in(&a.w, attacker, a.others[2]), Some(1.3));
         assert_eq!(world::damage_scale_in(&a.w, crate::gen::Attacker::Unit(a.others[2].reference()), ally), None);
+    }
+
+    #[test]
+    fn an_aura_publishes_every_body_it_buffed_for_the_viewers_glow() {
+        let class = hero(&[RALLY]);
+        let mut a = arena(&class, soldier(1.0, [0.0, 0.0, 0.0], 0.0), vec![
+            soldier(1.0, [3.0, 0.0, 0.0], 0.0),
+            soldier(1.0, [9.0, 0.0, 0.0], 0.0),
+            soldier(2.0, [2.0, 0.0, 0.0], 0.0),
+        ]);
+        let t = tuning(100.0);
+        let mut energy = State::new(&t);
+        let mut out = Vec::with_capacity(8);
+        world::drain_published_in(&mut a.w, &mut out);
+        assert!(out.is_empty(), "nothing before the cast");
+        cast(&mut a, 0, 8, &mut energy, &t);
+        world::drain_published_in(&mut a.w, &mut out);
+        let weapon = out.iter().find(|e| e.kind == PowerEventKind::Cast).expect("the cast still travels").weapon;
+        let mut buffed: Vec<LifeKey> = out
+            .iter()
+            .filter(|e| e.kind == PowerEventKind::Buffed)
+            .inspect(|e| assert!(e.weapon == weapon && e.caster == a.caster && e.burn.is_none()))
+            .filter_map(|e| e.target)
+            .collect();
+        buffed.sort_by_key(|k| k.slot);
+        let mut expected = vec![a.caster, a.others[0]];
+        expected.sort_by_key(|k| k.slot);
+        assert_eq!(buffed, expected, "the ally in range and the caster who shares it; never the far ally or the enemy");
+        world::drain_published_in(&mut a.w, &mut out);
+        assert!(out.is_empty(), "each buff is published once");
     }
 
     #[test]
@@ -1359,6 +1461,54 @@ mod live {
         for (p, r) in plain.iter().zip(rallied) {
             assert!((r - 1.3 * p).abs() < 1e-9, "offence x1.3 on every power: {plain:?} -> {rallied:?}");
         }
+    }
+
+    #[test]
+    fn commander_rally_halves_damage_and_shows_defense_on_the_caster_and_nearby_friend() {
+        use crate::wire::{stagger::Stagger, store_world::buffs};
+        // The commander's inherited Rally settings. AffectFriends defaults
+        // on, and the owner qualifies only when another soldier benefits.
+        const PROTECT: &str = r#"{"class":"inv_squad_protect","base":"cannon","slot":3,"channel":1,
+            "ammo":1,"RoundsPerClip":"1","InitialSalvoDelay":"0.4","ShotDelay":"1","TriggerSingle":"1",
+            "ordnance":{"base":"emitterordnance","Radius":"10","ConeLength":"0","ApplyOnOwnerIfOnOthers":"1",
+            "AffectEnemies":"0","BuffDefenseTimer":"20","BuffDefenseMult":"0.5","PlayEffectOnOwner":"inv_cast_ring"}}"#;
+        let class = hero(&[STORM, PROTECT]);
+        let t = tuning(100.);
+        let mut a = arena(&class, soldier(1., [0.; 3], 0.), vec![
+            soldier(2., [0., 0., 4.], std::f64::consts::PI),
+            soldier(2., [1., 0., 5.], std::f64::consts::PI),
+            soldier(2., [11., 0., 4.], 0.),
+        ]);
+        let kit = world::powers_in(&a.w).unwrap().kit_of("inv_hero").unwrap();
+        let (officer, ally) = (a.others[0], a.others[1]);
+        press_as(&mut a, officer, kit, 1, 30, &mut State::new(&t), &t);
+        let mut stage = Stagger::new();
+        let mut visible = |a: &Arena, tick| {
+            stage.begin();
+            buffs::take(tick, 1., &a.w.sim.store, world::effects_in(&a.w), &mut stage).unwrap();
+            let mut rows = Vec::new();
+            for field in stage.world() {
+                for (index, life, mask) in buffs::read(field.id as u32, &field.payload).unwrap() {
+                    rows.push(((field.id as usize * buffs::PAGE + index) as u32, life, mask));
+                }
+            }
+            rows
+        };
+        assert_eq!(visible(&a, 30.), [(officer.slot, 1, 2), (ally.slot, 1, 2)]);
+        for defender in [officer, ally] {
+            let protection = world::effects_in(&a.w).get(defender).unwrap().defense;
+            assert!(protection.seconds > 19. && protection.seconds <= 20.);
+            assert_eq!(protection.value, 0.5);
+        }
+        // Both take the same real 40-point hit from a third soldier.
+        cast(&mut a, 0, 19, &mut State::new(&t), &t);
+        assert_eq!([health(&a.w, officer), health(&a.w, ally)], [980., 980.]);
+        world::finish_tick_in(&mut a.w, 20.);
+        assert!(visible(&a, 1250.).is_empty());
+
+        let mut alone = arena(&class, soldier(1., [0.; 3], 0.), vec![soldier(2., [1., 0., 1.], 0.)]);
+        cast(&mut alone, 1, 30, &mut State::new(&t), &t);
+        assert!(world::effects_in(&alone.w).get(alone.caster).is_none());
     }
 
     #[test]

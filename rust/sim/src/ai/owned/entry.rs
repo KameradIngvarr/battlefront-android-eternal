@@ -134,7 +134,9 @@ fn auto_balance_swbf2(w:&mut World) {
         let d=b.settings.difficulty.borrow();
         d.swbf2.then(||(d.is_player_team(1.0),d.is_player_team(2.0)))
     }) else {return};
-    let offsets=if p1==p2 {(0,0)} else {
+    let campaign = w.mission_view().map(|view| &view.host.campaign);
+    let difficulty = campaign.map(|c| c.difficulty);
+    let offsets=if p1==p2 || campaign.is_some_and(|c| c.disable_balance) {(0,0)} else {
         w.mission_view().map_or((0,0),|view|{
             let h=view.host;
             // -1 is unlimited (the game stores 2,147,483,647); an unset count is taken the same way.
@@ -155,7 +157,17 @@ fn auto_balance_swbf2(w:&mut World) {
             })
         })
     };
-    if let Some(b)=w.ai.battle() {b.settings.difficulty.borrow_mut().set_balance(f64::from(offsets.0),f64::from(offsets.1));}
+    if let Some(b) = w.ai.battle_mut() {
+        let mut d = b.settings.difficulty.borrow_mut();
+        let tier = [1., 2., 3.].iter().position(|&tier| tier == d.profile_tier);
+        if let Some((player, enemy)) = tier.and_then(|i| difficulty?[i]) {
+            // init applies tier offsets to the baseline. Repeated updates must
+            // never accumulate the same script adjustment.
+            d.init(player, enemy);
+            b.runtime.core.difficulty.init(player, enemy);
+        }
+        d.set_balance(f64::from(offsets.0), f64::from(offsets.1));
+    }
 }
 
 /// Immutable authored policies are prepared once. Weapon ids refer to F3's
@@ -208,9 +220,18 @@ pub fn ai_world_activate_in(w:&mut World)->u32 {
     // UnitFactory finishes inactive hero/player stock after the initial
     // roster. Resolve the completed native weapon table now, including ids
     // absent from the host's earlier snapshot and gaps from failed classes.
+    let mut added_weapon = false;
     for (index,class) in crate::combat::module::defs_in(&mut w.combat).weapons.classes.iter().enumerate() {
         let id=crate::store::DefId(index as u32);
-        if let Some(class)=class.as_ref().filter(|_|!battle.state.weapons.contains(id)) {battle.weapon_class(id,class);}
+        if let Some(class)=class.as_ref().filter(|_|!battle.state.weapons.contains(id)) {
+            battle.weapon_class(id, class);
+            added_weapon = true;
+        }
+    }
+    // A cold-only soldier can introduce a weapon even when there are no
+    // new AI classes or items to trigger a second policy pass.
+    if added_weapon && crate::units::f3::active_in(&w.units) {
+        crate::units::f3::refresh_weapon_masks_in(w, &battle.combat.shared.weapons);
     }
     let accepted=crate::units::f3::with_bare_services_in(w,|w,services| {
         let Some(services)=services else{return false};

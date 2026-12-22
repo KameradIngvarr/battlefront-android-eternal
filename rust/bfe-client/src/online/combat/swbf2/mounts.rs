@@ -210,6 +210,15 @@ fn one() -> f64 {
     1.
 }
 
+/// What the Enhanced exhaust is made from: a craft class whose any of these an enabled mod changed
+/// keeps its own exhaust alone (bfe_content::mods_changes).
+const EXHAUST_LOOK: &[&str] = &[
+    "base", "ThrustEffect", "ThrustAttachPoint", "ThrustAttachOffset", "ThrustEffectMinScale", "ThrustEffectMaxScale",
+    "ThrustEffectScaleStart", "ContrailEffect", "ContrailAttachPoint", "ContrailAttachOffset",
+    "ContrailEffectMinScale", "ContrailEffectMaxScale", "ContrailEffectScaleStart", "ContrailEffectMinSpeed",
+    "MinSpeed", "MaxSpeed", "BoostSpeed",
+];
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Class {

@@ -20,6 +20,7 @@ use bfe_content::defs::Defs;
 use bfe_sim::{
     collision::CollisionOwner,
     space::{
+        bounds::SpaceBounds,
         flight::{
             SpaceFlightProfile, SpaceFlightState, SpaceFighter, SpaceLockTargetKind,
             SpaceVehiclePad,
@@ -181,8 +182,8 @@ struct FighterWireState {
     profile: usize,
     team: u8,
     state: SpaceFlightState,
-    thrusting: bool,
     mobile_spawn: bool,
+    thrusting: bool,
     pose: Pose,
     velocity: [f64; 3],
     health: f64,
@@ -547,8 +548,8 @@ impl OnlineSpace {
                                 profile: prof_idx,
                                 team: snap.team,
                                 state,
-                                thrusting: snap.thrusting || snap.boosting,
                                 mobile_spawn: snap.mobile_spawn,
+                                thrusting: snap.thrusting || snap.boosting,
                                 pose: Pose {
                                     position: pos,
                                     rotation: rot,
@@ -752,11 +753,11 @@ impl OnlineSpace {
     }
 
     pub fn world_anim_matrix(&self, instance: usize) -> Option<([f64; 16], [f64; 16])> {
-        self.world_anims
-            .objects
-            .iter()
-            .find(|o| o.prop_instance == instance)
-            .map(|o| (o.live_matrix, o.live_inverse))
+        // build_space_world_anims visits the placed rows in instance order.
+        let objects = &self.world_anims.objects;
+        let index = objects.binary_search_by_key(&instance, |o| o.prop_instance).ok()?;
+        let object = &objects[index];
+        Some((object.live_matrix, object.live_inverse))
     }
 
     fn build_own_fields(
@@ -1006,9 +1007,9 @@ impl OnlineSpace {
         } else {
             tick.saturating_sub(1)
         };
-        if self.anim_heard {
-            self.world_anims.sync_from_applied(&self.anim_clocks, tick, None);
-        }
+        // Even before the first authored clock arrives, the snapshot tick
+        // places the asteroid field and sets the time to restore after prediction.
+        self.world_anims.sync_from_applied(&self.anim_clocks, tick, None);
 
         let (mount, chair, cockpit, fighter_lock, gunner_aim) =
             self.build_own_fields(own_team, mission);
@@ -1051,7 +1052,7 @@ impl OnlineSpace {
                 thrusting: f.thrusting,
                 velocity: f.velocity,
                 state: f.state,
-                mobile_spawn: f.mobile_spawn && f.state == SpaceFlightState::Landed && f.health > 0.,
+                mobile_spawn: f.mobile_spawn,
                 // Boost speed, trick, bank, gear and the pilot flag are not on the wire.
                 ..Default::default()
             });
@@ -1064,10 +1065,12 @@ impl OnlineSpace {
             // moves from the tick before as the clocks place it, never sliding
             // from base_matrix even if an earlier snapshot published before
             // the clocks arrived.
-            let prev = if !self.anim_published {
-                obj.prev_matrix
+            let continuous = self.last_pub_tick > 0 && self.last_pub_tick < tick
+                && (self.anim_published || self.world_anims.has_asteroid_motion(i));
+            let prev = if continuous {
+                self.prev_prop_matrices[i]
             } else {
-                self.prev_prop_matrices.get(i).copied().unwrap_or(obj.live_matrix)
+                obj.prev_matrix
             };
             if let Some(slot) = self.prev_prop_matrices.get_mut(i) {
                 *slot = obj.live_matrix;
@@ -1078,9 +1081,7 @@ impl OnlineSpace {
                 current: obj.live_matrix,
             });
         }
-        if self.anim_heard {
-            self.anim_published = true;
-        }
+        self.anim_published = self.anim_heard || self.world_anims.group_count() == 0;
         frame.props.sort_unstable_by_key(|p| p.instance);
 
         // 3. Ship turret aims (`0x0215` tag 0).
@@ -1312,17 +1313,15 @@ impl OnlineSpace {
 /// `advance_pilot_stick`, `advance_gunner_aim`, and `advance_chair_aim` as the server.
 pub struct SpacePredictor {
     pub meta: Arc<SpaceClientMeta>,
+    flight_bounds: Option<SpaceBounds>,
     collision: Collision,
     world: usize,
     flags: Vec<u8>,
     pending_scratch: Vec<(u32, u32, u32, PilotControls)>,
-    /// The world animations (the frigates) as the replay places them: the
-    /// bodies they move (object, body, local box), the group clocks of the
-    /// newest snapshot and the tick the frame shows them at.
+    /// Scratch poses for craft prediction and the local bodies they move
+    /// (object, body, local box). The receiver keeps the shown poses intact.
     anims: SpaceWorldAnims,
     anim_bodies: Vec<(usize, u32, [f64; 3], [f64; 3])>,
-    anim_clocks: Vec<(u16, u8, u32)>,
-    anim_shown: u32,
     active_pilot: Option<(u16, u32, u8, u32)>,
     prev_pose: Pose,
     cur_pose: Pose,
@@ -1362,20 +1361,38 @@ fn quat_angle(a: &Quaternion, b: &Quaternion) -> f64 {
     2.0 * dot.acos()
 }
 
-/// Places the bodies world animations move at their pose of `tick`.
+/// Each sweep needs both ends of this tick. Start each reconciliation afresh
+/// because a correction can rewind or change the clocks. Within one replay
+/// the preceding tick's pose is already exact, including hierarchy overrides.
+fn replay_animated_tick(anims: &mut SpaceWorldAnims, space: &OnlineSpace, tick: u32, first: bool) {
+    let previous = tick.wrapping_sub(1);
+    if first && previous != 0 && previous == space.world_anims.sim_tick && !space.dirty_fields {
+        for (object, shown) in anims.objects.iter_mut().zip(&space.world_anims.objects) {
+            object.prev_matrix = shown.live_matrix;
+        }
+    } else {
+        if first {
+            anims.pose_from_clocks(&space.anim_clocks, f64::from(previous));
+        }
+        for object in &mut anims.objects {
+            object.prev_matrix = object.live_matrix;
+        }
+    }
+    anims.pose_from_clocks(&space.anim_clocks, f64::from(tick));
+    anims.sim_tick = tick;
+}
+
+/// Apply an already evaluated pose, leaving stationary bodies alone.
 fn place_animated(
-    anims: &mut SpaceWorldAnims,
+    anims: &SpaceWorldAnims,
     bodies: &[(usize, u32, [f64; 3], [f64; 3])],
-    clocks: &[(u16, u8, u32)],
-    tick: u32,
     collision: &mut bfe_sim::collision::State,
 ) {
-    if bodies.is_empty() {
-        return;
-    }
-    anims.sync_from_applied(clocks, tick, None);
     for &(object, kernel, lo, hi) in bodies {
         let (Some(o), Some(body)) = (anims.objects.get(object), collision.bodies.get_mut(kernel as usize)) else { continue };
+        if body.matrix == o.live_matrix {
+            continue;
+        }
         body.bounds = crate::online::props::transform_aabb(lo, hi, &o.live_matrix);
         body.matrix = o.live_matrix;
         body.inverse = o.live_inverse;
@@ -1399,14 +1416,13 @@ impl SpacePredictor {
             .map_or(64, |w| w.order.len().max(64));
         Self {
             meta,
+            flight_bounds: None,
             collision,
             world,
             flags: vec![0u8; flags_len],
             pending_scratch: Vec::with_capacity(128),
             anims: SpaceWorldAnims::default(),
             anim_bodies: Vec::new(),
-            anim_clocks: Vec::with_capacity(bfe_sim::wire::world_anim::MAX_GROUPS),
-            anim_shown: 0,
             active_pilot: None,
             prev_pose: Pose::default(),
             cur_pose: Pose::default(),
@@ -1457,8 +1473,31 @@ impl SpacePredictor {
         self.anim_bodies.clear();
         for (instance, looks) in bodies {
             let Some(object) = self.anims.objects.iter().position(|o| o.prop_instance == *instance) else { continue };
+            // Replay uses local collision slots, which can differ from the server's.
+            self.anims.objects[object].bodies = looks.map(|look| look.map(|(body, lo, hi)| {
+                (body, [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]])
+            }));
             self.anim_bodies.extend(looks.iter().flatten().map(|&(body, lo, hi)| (object, body, lo, hi)));
         }
+    }
+
+    /// Only the mission can designate landing regions. Reuse the map's own
+    /// oriented boxes and the same static deck probe as the authority.
+    pub(super) fn set_landing_regions(&mut self, indices: &[usize]) -> Result<(), &'static str> {
+        let mut bounds = self.meta.data.bounds.clone();
+        bounds.landing_zones.clear();
+        for (slot, &index) in indices.iter().enumerate() {
+            let region = bounds.authored_regions.get(index).ok_or("unknown Space landing region")?.clone();
+            if bounds.add_landing_region(region) != slot {
+                return Err("duplicate Space landing region");
+            }
+        }
+        let mut collision = self.collision.borrow_mut();
+        for slot in 0..indices.len() {
+            bounds.sample_landing_zone_floor(slot, &mut collision, self.world);
+        }
+        self.flight_bounds = Some(bounds);
+        Ok(())
     }
 
     pub fn frame(&mut self, receiver: &Receiver, sender: &Sender) {
@@ -1466,9 +1505,6 @@ impl SpacePredictor {
             self.override_pose = None;
             return;
         };
-        self.anim_clocks.clear();
-        self.anim_clocks.extend_from_slice(&space.anim_clocks);
-        self.anim_shown = space.world_anims.sim_tick;
         let Some(own_body) = &space.own_body else {
             self.active_pilot = None;
             self.active_chair = None;
@@ -1493,8 +1529,7 @@ impl SpacePredictor {
                     own,
                     i32::from(receiver.own.team),
                     own_gen,
-                    space.own_ack_seq,
-                    space.own_ack_tick,
+                    space,
                     held_pilot,
                     new_correction,
                     &pending,
@@ -1523,12 +1558,12 @@ impl SpacePredictor {
         own: &OwnPilotState,
         team: i32,
         own_gen: u32,
-        ack_seq: u32,
-        ack_tick: u32,
+        space: &OnlineSpace,
         held_pilot: PilotControls,
         new_correction: bool,
         pending: &[(u32, u32, u32, PilotControls)],
     ) {
+        let (ack_seq, ack_tick) = (space.own_ack_seq, space.own_ack_tick);
         let prof_idx = usize::from(own.profile);
         let pad = self
             .meta
@@ -1562,9 +1597,17 @@ impl SpacePredictor {
         let mut taps = own.taps;
         let mut gunner_angles = own.gunner_angles;
         let mut prev_pose = pose_of_fighter(&fighter);
-        let mut at_old_tick = (same_craft && compare_tick != 0 && ack_tick == compare_tick).then(|| {
+        // An acknowledgement can overtake the last prediction. Compare
+        // at the same tick even then: counting ordinary forward travel as
+        // error repeatedly drags a fast craft back toward its old position.
+        let mut at_old_tick = (same_craft && compare_tick != 0 && ack_tick >= compare_tick).then(|| {
+            let elapsed = if fighter.state == SpaceFlightState::Flying {
+                f64::from((ack_tick - compare_tick).min(9)) * STEP_DT
+            } else {
+                0.
+            };
             (
-                fighter.position,
+                std::array::from_fn(|i| fighter.position[i] - fighter.velocity[i] * elapsed),
                 quat_from_arr(fighter.quaternion),
                 fighter.state,
             )
@@ -1614,6 +1657,7 @@ impl SpacePredictor {
 
         let mut held = quantize_pilot_controls(held_pilot);
         let mut cursor = 0usize;
+        let mut moved_bodies = false;
         for tick in ack_tick.saturating_add(1)..=end_tick {
             held.clear_edges();
             while cursor < pending.len() && pending[cursor].0 <= tick {
@@ -1630,18 +1674,23 @@ impl SpacePredictor {
             let flying = own.seat == 0 && fighter.state == SpaceFlightState::Flying;
             let fl = advance_pilot_stick(&mut stick, &mut boarding_use, &mut taps, flying, held, STEP_DT);
             if own.seat == 0 {
-                // The server moves the frigates to this tick before its craft step.
-                place_animated(&mut self.anims, &self.anim_bodies, &self.anim_clocks, tick, &mut collision.state);
+                // The server moves frigates and asteroids before the craft step.
+                if !self.anim_bodies.is_empty() {
+                    replay_animated_tick(&mut self.anims, space, tick, !moved_bodies);
+                    place_animated(&self.anims, &self.anim_bodies, &mut collision.state);
+                    moved_bodies = true;
+                }
                 prev_pose = pose_of_fighter(&fighter);
                 fighter.pending_input = fl;
-                fighter.step_tick(
+                fighter.step_tick_with_motion(
                     STEP_DT,
                     profile,
                     pad,
-                    &self.meta.data.bounds,
+                    self.flight_bounds.as_ref().unwrap_or(&self.meta.data.bounds),
                     &mut collision,
                     self.world,
                     &mut self.flags,
+                    &self.anims,
                 );
             } else {
                 fighter.extrapolate_attitude(STEP_DT);
@@ -1663,8 +1712,14 @@ impl SpacePredictor {
                 ));
             }
         }
-        // The frame shows the frigates at the newest snapshot again.
-        place_animated(&mut self.anims, &self.anim_bodies, &self.anim_clocks, self.anim_shown, &mut collision.state);
+        if space.world_anims.sim_tick == 0 && !self.anim_bodies.is_empty() {
+            // An own correction can precede the first complete snapshot.
+            self.anims.pose_from_clocks(&space.anim_clocks, f64::from(ack_tick));
+            place_animated(&self.anims, &self.anim_bodies, &mut collision.state);
+        } else if moved_bodies {
+            // The receiver already evaluated the snapshot the frame shows.
+            place_animated(&space.world_anims, &self.anim_bodies, &mut collision.state);
+        }
         drop(collision);
 
         let cur_pose = pose_of_fighter(&fighter);
@@ -1684,7 +1739,7 @@ impl SpacePredictor {
                     self.worst_error = self.worst_error.max(err);
                 }
                 let snap_m = if ref_state == SpaceFlightState::Flying {
-                    (fighter.airspeed * 0.15).clamp(8.0, 30.0)
+                    super::hull_replay::flight_snap_distance(fighter.airspeed)
                 } else {
                     8.0
                 };
@@ -1908,7 +1963,6 @@ mod tests {
     use super::*;
     use bfe_sim::space::local::DoubleTapDetector;
     use bfe_sim::space::{
-        bounds::SpaceBounds,
         combat::{SpaceDamageCategory, SpaceKick, SpaceShotClock},
         flight::{SpaceFlightProfile, SpacePilotInput, SpaceWeaponSpec},
         objects::{
@@ -2077,10 +2131,49 @@ mod tests {
     }
 
     #[test]
+    fn space_transport_spawn_flag_survives_the_fighter_snapshot_until_takeoff_or_loss() {
+        let (meta, _) = test_meta();
+        let bounds = PositionBounds::default();
+        let mut online = OnlineSpace::new(meta.clone(), bounds);
+        let mut history = History::new(meta.counts);
+        let mut craft = SpaceFighter::spawned_on_pad(0, 1, 0, &meta.data.pads[0], 0, &meta.data.profiles[0], 0., Some(0), None);
+        for (tick, active, alive) in [(1, true, true), (2, false, true), (3, true, true), (4, false, false)] {
+            craft.mobile_spawn_active = active;
+            craft.alive = alive;
+            craft.state = if active { SpaceFlightState::Landed } else { SpaceFlightState::TakingOff };
+            let mut payload = REVISION.to_le_bytes().to_vec();
+            bfe_sim::wire::space::write_fighter_chunk(0, std::slice::from_ref(&craft), &bounds, &mut payload).unwrap();
+            online.receive_field(FIGHTER_SCHEMA, 0, &payload).unwrap();
+            online.publish_snapshot_headless(tick, 1, &mut history);
+            let hulls = &history.latest().unwrap().hulls;
+            assert_eq!(hulls.len(), usize::from(alive));
+            assert_eq!(hulls.first().map(|h| (h.id, h.team, h.state, h.mobile_spawn)),
+                alive.then_some((0, 1, craft.state, active)));
+        }
+    }
+
+    #[test]
     fn clean_rtt_flight_prediction_matches_server_to_zero_error() {
-        for (rtt_ticks, boost) in [(6usize, false), (12usize, true)] {
-            let (meta, collision) = test_meta();
+        for (rtt_ticks, boost, hangar) in [(6usize, false, false), (12, true, false), (8, false, true)] {
+            let (mut meta, collision) = test_meta();
+            if hangar {
+                Arc::get_mut(&mut meta).unwrap().data.bounds = SpaceBounds::from_world_json(
+                    &bfe_content::json::parse(r#"{"regions":[
+                        {"name":"other","type":"box","size":[100,100,100],"position":[0,0,100]},
+                        {"name":"bay","type":"box","size":[40,20,30],"position":[0,0,0]}
+                    ]}"#).unwrap()
+                );
+            }
+            let mut server_bounds = meta.data.bounds.clone();
             let mut predictor = SpacePredictor::new(meta.clone(), collision.clone(), 0);
+            let mut space = OnlineSpace::new(meta.clone(), PositionBounds::default());
+            if hangar {
+                assert!(predictor.set_landing_regions(&[1, 1]).is_err());
+                assert!(predictor.set_landing_regions(&[2]).is_err());
+                assert!(predictor.flight_bounds.is_none());
+                assert_eq!(server_bounds.register_landing_region("BAY"), Some(0));
+                predictor.set_landing_regions(&server_bounds.landing_region_indices()).unwrap();
+            }
             let profile = &meta.data.profiles[0];
             let pad = &meta.data.pads[0];
 
@@ -2112,6 +2205,7 @@ mod tests {
                         throttle: 1.0,
                         roll: 0.4,
                         boost,
+                        fire_primary: true,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -2129,15 +2223,18 @@ mod tests {
                     STEP_DT,
                 );
                 server_f.pending_input = fl;
-                server_f.step_tick(
+                let notice = server_f.step_tick(
                     STEP_DT,
                     profile,
                     pad,
-                    &meta.data.bounds,
+                    &server_bounds,
                     &mut srv_col,
                     0,
                     &mut srv_flags,
                 );
+                if tick == 1 || tick == 90 {
+                    assert_eq!(notice.fire_primary, !hangar || tick == 90);
+                }
                 let mut buf = Vec::new();
                 write_own_pilot(
                     &server_f,
@@ -2165,12 +2262,13 @@ mod tests {
                         .copied()
                         .filter(|(_, s, _, _)| *s > ack_seq)
                         .collect();
+                    space.own_ack_seq = ack_seq;
+                    space.own_ack_tick = ack_tick;
                     predictor.reconcile_pilot(
                         &delivered,
                         1,
                         1,
-                        ack_seq,
-                        ack_tick,
+                        &space,
                         ack_controls,
                         true,
                         &pending,
@@ -2200,25 +2298,31 @@ mod tests {
         f.airspeed = 170.0;
         f.position = [100.0, 20.0, 300.0];
 
-        let encode_own = |f: &SpaceFighter| {
+        let mut space = OnlineSpace::new(meta.clone(), PositionBounds::default());
+        let mut correct = |predictor: &mut SpacePredictor, f: &SpaceFighter, tick: u32| {
             let mut buf = Vec::new();
             write_own_pilot(f, profile, 0, None, [0.0; 2], false, [0.0; 2], false, &bfe_sim::space::local::DoubleTapDetector::default(), &mut buf)
                 .unwrap();
-            let (_, body) = split_revision(&buf).unwrap();
-            let OwnSpaceBody::Pilot(own) = read_own_body(body).unwrap() else {
+            let OwnSpaceBody::Pilot(own) = space.receive_own(&buf, tick, tick).unwrap() else {
                 unreachable!()
             };
-            own
+            predictor.reconcile_pilot(&own, 1, 1, &space, PilotControls::default(), true, &[]);
         };
 
-        let own1 = encode_own(&f);
-        predictor.reconcile_pilot(&own1, 1, 1, 1, 1, PilotControls::default(), true, &[]);
+        correct(&mut predictor, &f, 1);
         predictor.present(1.0, STEP_DT);
+
+        // The acknowledgement overtakes the prediction by two ticks
+        // during steady flight. That travel is not a correction.
+        f.velocity = [0., 0., 120.];
+        f.position[2] += 4.;
+        correct(&mut predictor, &f, 3);
+        assert_eq!(predictor.pos_offset, [0.; 3]);
+        f.velocity = [0.; 3];
 
         // 4 m discrepancy at 170 m/s (< 25.5 m dynamic threshold) smooths without snapping.
         f.position[0] += 4.0;
-        let own2 = encode_own(&f);
-        predictor.reconcile_pilot(&own2, 1, 1, 2, 2, PilotControls::default(), true, &[]);
+        correct(&mut predictor, &f, 4);
         assert_eq!(predictor.snaps, 0);
         assert!((predictor.pos_offset[0] + 4.0).abs() < 1e-6);
         for _ in 0..18 {
@@ -2228,8 +2332,7 @@ mod tests {
 
         // 40 m teleport (> 30 m ceiling) triggers an immediate hard snap.
         f.position[0] += 40.0;
-        let own3 = encode_own(&f);
-        predictor.reconcile_pilot(&own3, 1, 1, 3, 3, PilotControls::default(), true, &[]);
+        correct(&mut predictor, &f, 5);
         assert_eq!(predictor.snaps, 1);
         assert_eq!(predictor.pos_offset, [0.0; 3]);
     }
@@ -2316,8 +2419,8 @@ mod tests {
         });
         let mut buf = Vec::new();
         write_own_pilot(&srv, profile, 0, None, [0.0; 2], false, [0.0; 2], false, &bfe_sim::space::local::DoubleTapDetector::default(), &mut buf).unwrap();
-        let (_, body) = split_revision(&buf).unwrap();
-        let OwnSpaceBody::Pilot(own0) = read_own_body(body).unwrap() else {
+        let mut space = OnlineSpace::new(meta.clone(), PositionBounds::default());
+        let OwnSpaceBody::Pilot(own0) = space.receive_own(&buf, 10, 10).unwrap() else {
             unreachable!()
         };
 
@@ -2384,7 +2487,7 @@ mod tests {
             srv.step_tick(STEP_DT, profile, pad, &meta.data.bounds, &mut srv_col, 0, &mut srv_flags);
         }
 
-        predictor.reconcile_pilot(&own0, 1, 1, 10, 10, held_ack, true, &pending);
+        predictor.reconcile_pilot(&own0, 1, 1, &space, held_ack, true, &pending);
         let err = vec_dist(predictor.cur_pose.position, srv.position);
         assert!(err < 1e-9, "tick-scheduled replay diverged by {err} m");
 
@@ -2397,7 +2500,7 @@ mod tests {
             .map(|t| (t, t, 1u32, PilotControls::default()))
             .collect();
         predictor.reset();
-        predictor.reconcile_pilot(&gun_own, 1, 1, 10, 10, PilotControls::default(), true, &gun_pending);
+        predictor.reconcile_pilot(&gun_own, 1, 1, &space, PilotControls::default(), true, &gun_pending);
         let aim = predictor.gunner_aim.expect("gunner world aim");
         // Without attitude extrapolation, forward is [0,0,1]; with yaw_rate=1.0 for 0.2s, x rotates away from 0.
         assert!(aim[0].abs() > 0.15, "gunner aim {aim:?} did not follow turning craft");
@@ -2593,8 +2696,8 @@ mod tests {
             profile: 0,
             team: 2,
             state: SpaceFlightState::Flying,
-            thrusting: true,
             mobile_spawn: false,
+            thrusting: true,
             pose: Pose::default(),
             velocity: [0.; 3],
             health: 250.0,
@@ -2802,15 +2905,34 @@ mod tests {
         assert_eq!((t2.building, t2.alive, t2.health), (7, true, Some(120.0)));
     }
 
-    // On a non-terrain map with partly overlapping
-    // groups (`open` binds [left, right], `lamp` binds [lamp, left]), when the
-    // server omits `lamp` from the filtered Space record (`FRIGATES`), a client
-    // of this build takes pose AND collision (`world_anim_matrix`) from
-    // `WORLD_ANIM` (`set_anim_clocks`), and even if an earlier snapshot already
-    // published before clocks arrived, the opening animated snapshot seeds
-    // `previous` from `obj.prev_matrix` rather than sliding from `base_matrix`.
     #[test]
-    fn world_anim_record_overrides_filtered_frigates_for_pose_collision_and_opening_frame() {
+    fn a_join_and_a_reset_place_debris_without_animation_records() {
+        use bfe_sim::space::world_anim::AnimatedObject;
+        let id = Matrix4::default().elements;
+        let debris = AnimatedObject {
+            name: "debris".into(), prop_instance: 10,
+            base_matrix: id, base_inverse: id, prev_matrix: id,
+            live_matrix: id, live_inverse: id, bodies: [None; 3],
+        };
+        let (mut meta, _) = test_meta();
+        let owned = Arc::get_mut(&mut meta).unwrap();
+        owned.data.world_anims = SpaceWorldAnims::build_with_asteroids(
+            &Default::default(), vec![debris], &[(0, [1., 0., 0., 0., 0., 0.])],
+        );
+        owned.counts.props = 1;
+        let mut space = OnlineSpace::new(meta.clone(), PositionBounds::default());
+        for tick in [180, 60] {
+            let mut history = History::new(meta.counts);
+            space.publish_snapshot(tick, 1, None, &mut history);
+            let p = &history.latest().unwrap().props[0];
+            assert_eq!(p.current[12], f64::from(tick) / 60.);
+            assert!((p.previous[12] - f64::from(tick - 1) / 60.).abs() < 1e-12);
+            assert_eq!(space.world_anim_matrix(10).unwrap().0, p.current);
+            space.reset();
+        }
+    }
+
+    fn animated_meta() -> (Arc<SpaceClientMeta>, Collision) {
         use bfe_content::world_anim::{WorldAnimBinding, WorldAnimClip, WorldAnimGroup, WorldAnimKey, WorldAnimations};
         use bfe_sim::space::world_anim::AnimatedObject;
 
@@ -2852,16 +2974,99 @@ mod tests {
             live_inverse: id,
             bodies: [None; 3],
         };
-        let (mut meta, _) = test_meta();
+        let (mut meta, collision) = test_meta();
         let meta_owned = Arc::get_mut(&mut meta).unwrap();
-        meta_owned.data.world_anims = SpaceWorldAnims::build(&anims, vec![obj("left", 10), obj("right", 11), obj("lamp", 12)]);
-        meta_owned.counts.props = 3;
+        meta_owned.data.world_anims = SpaceWorldAnims::build_with_asteroids(
+            &anims, vec![obj("left", 10), obj("right", 11), obj("lamp", 12), obj("rock", 13)],
+            &[(3, [6., 0., 0., 0., 0.3, -0.2])],
+        );
+        meta_owned.counts.props = 4;
+        (meta, collision)
+    }
+
+    #[test]
+    fn replay_sweeps_match_full_poses_across_clock_changes_and_rewinds() {
+        let (meta, _) = animated_meta();
+        let mut space = OnlineSpace::new(meta.clone(), PositionBounds::default());
+        let mut history = History::new(meta.counts);
+        space.set_anim_clocks(&[(1, 2, 60), (0, 1, 40)]);
+        space.publish_snapshot_headless(60, 1, &mut history);
+        let mut predicted = meta.data.world_anims.clone();
+        let mut expected = predicted.clone();
+
+        // The next replay rewinds with a newer clock record pending. The last
+        // starts before the most recent complete snapshot.
+        for (ack, count, changed) in [(60, 120, false), (60, 9, true), (47, 3, false)] {
+            if changed {
+                space.set_anim_clocks(&[(0, 2, 12), (1, 1, 15)]);
+            }
+            for tick in ack + 1..=ack + count {
+                replay_animated_tick(&mut predicted, &space, tick, tick == ack + 1);
+                expected.sync_from_applied(&space.anim_clocks, tick, None);
+                for (a, b) in predicted.objects.iter().zip(&expected.objects) {
+                    assert_eq!(a.prev_matrix, b.prev_matrix, "sweep start at {tick}");
+                    assert_eq!(a.live_matrix, b.live_matrix, "sweep end at {tick}");
+                    assert_eq!(a.live_inverse, b.live_inverse, "inverse at {tick}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pilot_replay_restores_shown_rock_collision_or_the_first_correction() {
+        let (meta, collision) = animated_meta();
+        let mut predictor = SpacePredictor::new(meta.clone(), collision.clone(), 0);
+        let kernel = collision.borrow_mut().body_new(0, 1) as u32;
+        let (lo, hi) = ([-1.; 3], [2.; 3]);
+        predictor.attach_animated_bodies(&[(13, [Some((kernel, lo, hi)), None, None])]);
+        let mut space = OnlineSpace::new(meta.clone(), PositionBounds::default());
+        let mut history = History::new(meta.counts);
+        let profile = &meta.data.profiles[0];
+        let mut f = SpaceFighter::spawned_on_pad(0, 1, 0, &meta.data.pads[0], 0, profile, 0., None, None);
+        f.state = SpaceFlightState::Flying;
+        f.position = [100., 200., 300.];
+        let mut buf = Vec::new();
+        write_own_pilot(&f, profile, 0, None, [0.; 2], false, [0.; 2], false, &DoubleTapDetector::default(), &mut buf).unwrap();
+        for (shown, ack) in [(0, 15), (45, 45), (51, 48), (54, 60)] {
+            if shown != 0 {
+                space.publish_snapshot_headless(shown, 1, &mut history);
+            }
+            let OwnSpaceBody::Pilot(own) = space.receive_own(&buf, ack, ack).unwrap() else { unreachable!() };
+            let pending = [(ack + 9, ack + 1, 1, PilotControls::default())];
+            predictor.reconcile_pilot(&own, 1, 1, &space, PilotControls::default(), true, &pending);
+            assert_eq!(predictor.last_replayed_tick, ack + 9);
+            let mut expected = meta.data.world_anims.clone();
+            expected.sync_from_applied(&[], if shown == 0 { ack } else { shown }, None);
+            let rock = &expected.objects[3];
+            let bodies = collision.borrow();
+            let body = &bodies.state.bodies[kernel as usize];
+            assert_eq!(body.matrix, rock.live_matrix);
+            assert_eq!(body.inverse, rock.live_inverse);
+            assert_eq!(body.bounds, crate::online::props::transform_aabb(lo, hi, &rock.live_matrix));
+        }
+    }
+
+    // On a non-terrain map with partly overlapping
+    // groups (`open` binds [left, right], `lamp` binds [lamp, left]), when the
+    // server omits `lamp` from the filtered Space record (`FRIGATES`), a client
+    // of this build takes pose AND collision (`world_anim_matrix`) from
+    // `WORLD_ANIM` (`set_anim_clocks`), and even if an earlier snapshot already
+    // published before clocks arrived, the opening animated snapshot seeds
+    // `previous` from `obj.prev_matrix` rather than sliding from `base_matrix`.
+    #[test]
+    fn world_anim_record_overrides_filtered_frigates_for_pose_collision_and_opening_frame() {
+        let (meta, _) = animated_meta();
         let mut space = OnlineSpace::new(meta.clone(), PositionBounds::default());
         let mut history = History::new(meta.counts);
 
         // An early snapshot arrives at tick 10 before any animation clocks.
         space.publish_snapshot(10, 1, None, &mut history);
         assert_eq!(space.last_pub_tick, 10);
+        assert_eq!(space.world_anims.sim_tick, 10);
+        assert_eq!(space.world_anim_matrix(13).unwrap().0[12], 1.);
+        space.publish_snapshot(40, 1, None, &mut history);
+        let before = history.latest().unwrap().props.iter().find(|p| p.instance == 13).unwrap();
+        assert_eq!((before.previous[12], before.current[12]), (1., 4.));
 
         // At tick 100: group 1 (`lamp`) paused at 60 ticks (y = +1.0 m), group 0
         // (`open`) playing from origin 40 (60 ticks in -> x = -2.0 m).
@@ -2880,6 +3085,9 @@ mod tests {
         let left = frame.props.iter().find(|p| p.instance == 10).unwrap();
         let right = frame.props.iter().find(|p| p.instance == 11).unwrap();
         let lamp = frame.props.iter().find(|p| p.instance == 12).unwrap();
+        let rock = frame.props.iter().find(|p| p.instance == 13).unwrap();
+        assert_eq!((frame.prev_tick, rock.previous[12], rock.current[12]), (Some(40), 4., 10.));
+        assert_eq!(space.world_anim_matrix(13).unwrap().0, rock.current);
         assert!((left.current[12] - -2.0).abs() < 1e-9, "left posed by open: {}", left.current[12]);
         assert!((right.current[12] - -2.0).abs() < 1e-9, "right posed by open: {}", right.current[12]);
         assert!((lamp.current[13] - 1.0).abs() < 1e-9, "lamp posed by WORLD_ANIM despite omitted from FRIGATES: {}", lamp.current[13]);

@@ -41,8 +41,7 @@ import tempfile
 import time
 import zlib
 
-# Expected shader family order, variant counts, and sub-family breakdown shared
-# with `tools/renderer-smoke-manifests.mjs`.
+# Expected shader family order and variant counts match the native render-smoke binary.
 EXPECTED_FAMILY_ORDER = ("world", "actors", "effects", "interface", "post-hud", "utility")
 EXPECTED_TOTAL_VARIANTS = 1676
 # The stages of the programs outside the catalog that `render-smoke --dump-shaders` writes too
@@ -53,7 +52,7 @@ EXPECTED_OTHER_STAGES = 60
 EXPECTED_FAMILY_COUNTS = {
     "world": 916,
     "actors": 554,
-    "effects": 153,
+    "effects": 164,
     "interface": 15,
     "post-hud": 14,
     "utility": 24,
@@ -79,7 +78,7 @@ EXPECTED_SUB_FAMILIES = {
         "rain": 6,
         "shield": 4,
         "shock": 2,
-        "sky": 17,
+        "sky": 28,
         "sniper": 4,
         "snow": 2,
         "spray": 2,
@@ -874,11 +873,10 @@ def run_render_smoke(
     if rejected:
         raise RuntimeError(f"render-smoke had rejected or cached variants: {rejected[:5]}")
 
-    # Cross-check family and sub-family counts between `tools/renderer-smoke-manifests.mjs`
-    # and the native `render-smoke` execution, and print the comparison.
+    # Compare the shader manifests with the native counts for each family and subfamily.
     native_by_family = {f["family"]: f for f in family_results}
     comparison_summary: dict[str, dict] = {}
-    print("=== Shader Manifest Cross-Check (tools/renderer-smoke-manifests.mjs vs native render-smoke) ===")
+    print("=== Shader Manifest Cross-Check (manifest.json vs native render-smoke) ===")
     for family in EXPECTED_FAMILY_ORDER:
         if family not in shader_manifests or family not in native_by_family:
             raise RuntimeError(f"missing shader family '{family}' in cross-check")

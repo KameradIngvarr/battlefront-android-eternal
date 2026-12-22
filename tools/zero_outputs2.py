@@ -323,7 +323,9 @@ def relative_name(name):
 # step and the menu's content additions add to a library prepared before it existed (tools/zero_sun.py). A
 # library plays with or without them, so they never decide whether a step is done. The client's own check of a
 # library leaves the same folder out (UNLISTED in rust/bfe-desktop/src/swbf2_tree.rs): one rule on both sides.
-UNLISTED = ("common/sky",)
+STEP_EXTRAS = ("common/sky",)
+# Voice streams are installed once after the maps, outside individual steps.
+UNLISTED = (*STEP_EXTRAS, "audio/voices")
 
 
 def unlisted(rel):
@@ -351,7 +353,7 @@ def listed(rows):
 def install_unlisted(root, work):
     """Move the unlisted files a step wrote in its working folder into the library (the shared step's list
     of suns), so a new preparation has them at once."""
-    for top in UNLISTED:
+    for top in STEP_EXTRAS:
         source = work / top
         if not source.is_dir():
             continue
@@ -394,10 +396,14 @@ def interrupted_directory(rel):
     return None
 
 
-def inventory(root, *, verify_links=True, leftovers=None):
+def inventory(root, *, verify_links=True, leftovers=None, standalone=False):
     """Read names from disk. Receipt strings are never used for filesystem access."""
     result = {}
     seen = set()
+    # The dedicated server keeps mods beside a standalone library's maps.
+    # Its mod records, sources and overlays never belong to the stock receipt.
+    server_dir = os.environ.get("BFE_STANDALONE_SERVER_DIR")
+    standalone = standalone or bool(server_dir and Path(server_dir) == root)
 
     def visit(folder):
         with os.scandir(folder) as children:
@@ -408,6 +414,8 @@ def inventory(root, *, verify_links=True, leftovers=None):
                 if stat.S_ISREG(info.st_mode) and system_file(child.name):
                     continue
                 check_kind(path, info)
+                if standalone and rel == "mods" and stat.S_ISDIR(info.st_mode):
+                    continue
                 if rel.lower() == "bfe-content-manifest.json":
                     raise ValueError(f"Reserved archive name in prepared content: {rel}")
                 if interrupted_file(rel) and stat.S_ISREG(info.st_mode):

@@ -188,6 +188,8 @@ struct Style {
     rail: Option<([f64; 3], f64)>,
     // Extra post-end lifetime in 60 Hz ticks for beams with FadeOutTime.
     fade_out_ticks: f64,
+    // An enabled mod changed the class's look: the Enhanced sniper look leaves it alone.
+    classic: bool,
 }
 #[derive(Clone, Copy, Default)]
 // Dynamic projectiles carry samples only. The shared Ordnance net owner
@@ -416,10 +418,20 @@ const ENHANCED_DEATH: usize = usize::MAX / 2;
 const CHUNK_BURST: usize = usize::MAX / 4;
 /// A wreck's half size: a hull's, then a building's (m).
 const WRECK_HALF: [[f64; 3]; 2] = [[1.8, 0.9, 1.8], [1.1, 1.2, 1.1]];
+/// What the Enhanced bolt, beam and sniper looks are drawn from: a class whose any of these an
+/// enabled mod changed keeps its own look (bfe_content::mods_changes).
+const BOLT_LOOK: &[&str] = &[
+    "base", "LaserTexture", "LaserGlowColor", "LightColor", "LaserWidth", "LaserLength", "GlowLength", "BlurLength",
+    "FadeOutTime", "LightRadius",
+];
+/// A combat definition's own class name (the registry names each by its path).
+pub(super) fn class_name<'a>(path: &'a str, def: &'a bfe_content::Value) -> &'a str {
+    def.get("class").and_then(bfe_content::Value::as_str).unwrap_or_else(|| path.rsplit(['.', '/']).next().unwrap_or(path))
+}
 /// A definition's text value: its own key, or, for a 2005 unit's death
 /// explosion (registered as its class record), the last value its class
 /// properties give that key.
-fn def_str<'a>(def: &'a bfe_content::Value, key: &str) -> Option<&'a str> {
+pub(super) fn def_str<'a>(def: &'a bfe_content::Value, key: &str) -> Option<&'a str> {
     def.get(key).and_then(bfe_content::Value::as_str).or_else(|| {
         def.get("properties")?.as_array()?.iter().rev().find_map(|pair| {
             let pair = pair.as_array()?;
@@ -437,7 +449,11 @@ fn def_str<'a>(def: &'a bfe_content::Value, key: &str) -> Option<&'a str> {
 /// detonator's about 1.3, a mine's or a charge's more); a hull's own is a
 /// large wreck that smoulders (a building's wreck follows its destruction).
 /// A droid's is left to its own Enhanced death.
-fn enhanced_deaths(defs: &bfe_content::defs::Defs, droid_explosions: &[usize]) -> Vec<Option<(f64, f64, bool)>> {
+fn enhanced_deaths(
+    defs: &bfe_content::defs::Defs,
+    droid_explosions: &[usize],
+    changes: &bfe_content::mods_changes::ModChanges,
+) -> Vec<Option<(f64, f64, bool)>> {
     use bfe_content::Value;
     let mut table: Vec<Option<(f64, f64, bool)>> = vec![None; defs.registry.combat.len() + 1];
     for (i, (_, def)) in defs.registry.combat.iter().enumerate() {
@@ -471,7 +487,18 @@ fn enhanced_deaths(defs: &bfe_content::defs::Defs, droid_explosions: &[usize]) -
             *entry = None;
         }
     }
+    // An explosion whose effect an enabled mod changed plays as the mod has it, alone.
+    for (i, (path, def)) in defs.registry.combat.iter().enumerate() {
+        if table[i + 1].is_some() && mod_explosion(changes, class_name(path, def), def) {
+            table[i + 1] = None;
+            super::mod_look("explosion", class_name(path, def));
+        }
+    }
     table
+}
+/// Whether an enabled mod changed the explosion class `name`'s effect, or that effect.
+pub(super) fn mod_explosion(changes: &bfe_content::mods_changes::ModChanges, name: &str, def: &bfe_content::Value) -> bool {
+    changes.class_look("expc", name, &["Effect"]) || def_str(def, "Effect").is_some_and(|effect| changes.effect(effect))
 }
 /// A definition's colour, 0 to 255 a channel. A 2004 definition holds a list; a Battlefront II
 /// one still holds its file's line of numbers.
@@ -586,7 +613,8 @@ impl Combat {
         // visual resources. Keep an explicit map so omitted unsupported or
         // model-less definitions cannot shift every later style association.
         let mut budget = crate::loading_work::Budget::new();
-        for (id, (_, def)) in defs.registry.definitions().enumerate() {
+        for (id, (path, def)) in defs.registry.definitions().enumerate() {
+            let class = class_name(path, def);
             if budget.tick().await {
                 bridge.r.core.state.reset();
             }
@@ -665,11 +693,19 @@ impl Combat {
                     row[s::LOOK_COLOR..s::LOOK_COLOR + 3].copy_from_slice(&style::vivid(&hue, 1.6));
                 }
             }
-            if swbf2 {
-                row[s::STYLE_FLAGS] = (1u32 << sf::SWBF2) as f64;
-                if base == "beam" {
-                    row[s::BEAM_GLOW_WIDTH] = swbf2::beam_glow_width(def);
-                }
+            // A class whose look an enabled mod changed (its laser's numbers or picture) keeps it:
+            // the Enhanced bolt, beam and sniper looks, drawn from them, step aside for it.
+            let section = if base == "explosion" { "expc" } else { "ordc" };
+            let changes = &content.mod_changes;
+            let classic = changes.class_look(section, class, BOLT_LOOK) || changes.picture(laser) || changes.picture("lightglow");
+            if swbf2 || classic {
+                row[s::STYLE_FLAGS] = f64::from(u32::from(swbf2) << sf::SWBF2 | u32::from(classic) << sf::CLASSIC);
+            }
+            if classic && (base == "bolt" || base == "beam") {
+                super::mod_look(base, class);
+            }
+            if swbf2 && base == "beam" {
+                row[s::BEAM_GLOW_WIDTH] = swbf2::beam_glow_width(def);
             }
             ordnance.set_style(index);
             let terrain = def.get("ImpactEffectTerrain").and_then(bfe_content::Value::as_str);
@@ -698,8 +734,17 @@ impl Combat {
                 let wanted = format!("{prefix}{}", def.get(key).and_then(bfe_content::Value::as_str)?);
                 effect_names.iter().find(|(n, _)| n.eq_ignore_ascii_case(&wanted)).map(|(_, id)| *id)
             };
-            let enhanced_trail = (swbf2 && base == "missile").then(|| enhanced(ENHANCED_TRAIL, "TrailEffect")).flatten();
-            let enhanced_blast = (swbf2 && base == "explosion").then(|| enhanced(ENHANCED_BLAST, "Effect")).flatten();
+            // Each steps aside where an enabled mod changed the class's own effect or what it names.
+            let own = |key: &str| changes.class_look(section, class, &[key]) || def_str(def, key).is_some_and(|name| changes.effect(name));
+            let stepped = |what: &str, made: Option<usize>, key: &str| {
+                let kept = made.filter(|_| !own(key));
+                if made.is_some() && kept.is_none() {
+                    super::mod_look(what, class);
+                }
+                kept
+            };
+            let enhanced_trail = stepped("rocket trail", (swbf2 && base == "missile").then(|| enhanced(ENHANCED_TRAIL, "TrailEffect")).flatten(), "TrailEffect");
+            let enhanced_blast = stepped("rocket blast", (swbf2 && base == "explosion").then(|| enhanced(ENHANCED_BLAST, "Effect")).flatten(), "Effect");
             let fade_out_ticks = if base == "beam" { number(def, "FadeOutTime").max(0.) * 60. } else { 0. };
             let rail = (!(swbf2 && base == "beam") && number(def, "FadeOutTime") > 0.)
                 .then(|| (rail_color(def), number(def, "Velocity") * number(def, "LifeSpan")));
@@ -712,6 +757,7 @@ impl Combat {
                 enhanced_blast,
                 rail,
                 fade_out_ticks,
+                classic,
             });
         }
         // PredictedShots.fire: only a bolt flies straight enough to draw
@@ -805,10 +851,11 @@ impl Combat {
             .classes
             .iter()
             .filter(|c| c.record.get("chunks").and_then(bfe_content::Value::as_array).is_some_and(|l| !l.is_empty()))
+            .filter(|c| !super::destruction::mod_death(content, &defs, c))
             .filter_map(|c| super::destruction::explosion_of(&c.record))
             .flat_map(|name| super::destruction::explosion_ids(&defs, name).collect::<Vec<_>>())
             .collect();
-        let enhanced_deaths = if swbf2 { enhanced_deaths(&defs, &droid_explosions) } else { Vec::new() };
+        let enhanced_deaths = if swbf2 { enhanced_deaths(&defs, &droid_explosions, &content.mod_changes) } else { Vec::new() };
         // warmup: each group's longest particle life,
         // at most 4 s.
         let lifetime = |d: &serde_json::Value| d["transformer"]["lifetime"].as_f64().unwrap_or(0.);
@@ -1293,8 +1340,9 @@ impl Combat {
                 use bfe_presentation::layout::header as eh;
                 let h = &self.effects.owner.header;
                 eprintln!(
-                    "fx: live={} capacity={} refused={} effects={} refused_effects={}",
-                    h[eh::PARTICLES], self.effects.owner.particle_capacity(), h[eh::REFUSED_PARTICLES], h[eh::EFFECTS], h[eh::REFUSED_EFFECTS]
+                    "fx: live={} capacity={} refused={} effects={} refused_effects={} skipped_draws={} skipped_commands={}",
+                    h[eh::PARTICLES], self.effects.owner.particle_capacity(), h[eh::REFUSED_PARTICLES],
+                    h[eh::EFFECTS], h[eh::REFUSED_EFFECTS], h[eh::SKIPPED_DRAWS], h[eh::SKIPPED_COMMANDS]
                 );
             }
         }
@@ -1369,6 +1417,9 @@ impl Combat {
         // Native Ordnance receives its own reset in the same command batch.
         if self.epoch != receiver.epoch {
             self.epoch = receiver.epoch;
+            if let Some(mission) = &mut self.mission_effects {
+                mission.contacts.clear();
+            }
             self.pending.clear();
             self.orphans.clear();
             self.cosmetics.clear();
@@ -1444,7 +1495,7 @@ impl Combat {
                         let style = self.definitions.get(source.definition as usize).copied().flatten();
                         let group = style.and_then(|s| self.styles[s].impact.get(source.surface as usize).copied().flatten());
                         let position = source.view.position.unwrap_or_default();
-                        let rail = style.is_some_and(|s| self.styles[s].rail.is_some());
+                        let rail = style.is_some_and(|s| self.styles[s].rail.is_some() && !self.styles[s].classic);
                         // ProjectilePresentation.end: a rocket, shell or
                         // grenade that struck something is gone when the
                         // clock reaches this record's tick, its last stretch
@@ -1807,6 +1858,10 @@ impl Combat {
                 struct Event<'a> {
                     kind: &'a str,
                     #[serde(default)]
+                    action: Option<&'a str>,
+                    #[serde(default, rename = "weaponId")]
+                    weapon: Option<f64>,
+                    #[serde(default)]
                     name: Option<&'a str>,
                     #[serde(default)]
                     position: Option<[f64; 3]>,
@@ -1826,7 +1881,12 @@ impl Combat {
                 // its +Z axis along `forward` for 2005 emitter beams/flames).
                 // A record without a name or a point shows nothing.
                 if let Ok(event) = serde_json::from_slice::<Event>(bytes) {
-                    if let ("effect", Some(position)) = (event.kind, event.position) {
+                    if let ("contact", Some(position), Some(action), Some(weapon), Some(mission)) =
+                        (event.kind, event.position, event.action, event.weapon, &mut self.mission_effects)
+                    {
+                        let group = mission.contacts.contact(action, weapon as u32, stamp, position);
+                        self.play(group, position, event.normal, id);
+                    } else if let ("effect", Some(position)) = (event.kind, event.position) {
                         if self.family == bfe_family::GameFamily::Swbf1 {
                             let group = event.name.and_then(|name| lookup_effect_released(&self.effect_names, name));
                             self.play(group, position, event.normal, id);
@@ -1840,6 +1900,11 @@ impl Combat {
                             let group = event
                                 .name
                                 .and_then(|name| self.resolve_effect_group("effect event", name));
+                            if let (Some(group), Some(mission)) = (group, &mut self.mission_effects) {
+                                if !mission.contacts.named(group, stamp, position) {
+                                    continue;
+                                }
+                            }
                             let owner = match (event.owner_id, event.owner_generation) {
                                 (Some(oid), Some(ogen)) => Some((oid as u32, ogen as u32)),
                                 _ => None,
@@ -1915,7 +1980,7 @@ impl Combat {
                 if let Some((group, position)) = bolt.impact.take() {
                     let due = bolt.flight + bolt.life * 60.;
                     let id = bolt.id;
-                    let rail = self.styles[bolt.style].rail.is_some();
+                    let rail = self.styles[bolt.style].rail.is_some() && !self.styles[bolt.style].classic;
                     if pending_within_window(tick, due) {
                         self.defer(group, position, id, due, rail);
                     }
@@ -2333,14 +2398,24 @@ impl Combat {
             self.total_blasters += count as u64;
         }
     }
+    pub(crate) fn sniper_batches(&self) -> [u32; 2] {
+        [self.streaks, self.flares]
+    }
+
     /// SniperTrace's frame, once the camera is posed: this frame's rounds
     /// and waiting impacts go to the trace as commands (touch, headshot,
     /// defer), it collects them and steps, its callbacks play the impacts
     /// whose tracers arrived, and its capsules and flares are drawn.
-    /// `camera` is the camera's world matrix. Its lights are not drawn
-    /// (there are none here), and in first person the bolt leaves the
-    /// camera's side, not the first-person gun's muzzle.
-    pub fn present_sniper(&mut self, camera: &Matrix4, projection: &[f64], height: f64, bridge: &mut Bridge) {
+    /// `camera` is the camera's world matrix. In first person the bolt
+    /// leaves the camera's side.
+    pub fn present_sniper(
+        &mut self,
+        camera: &Matrix4,
+        projection: &[f64],
+        height: f64,
+        lights: &mut super::lights::SceneLights,
+        bridge: &mut Bridge,
+    ) {
         use bfe_presentation::sniper_layout::{sniper_command as c, sniper_counts as counts, sniper_frame as sf, sniper_kind as k};
         let live = self.sniper.counts[counts::RECORDS] > 0;
         if self.rail_touches.is_empty() && self.rail_impacts.is_empty() && self.rail_heads.is_empty() && !live {
@@ -2351,6 +2426,8 @@ impl Combat {
             self.sniper.input[sf::HAS_CAMERA] = 0.;
             let rng = &mut self.rail_rng;
             self.sniper.frame(&mut || rng.uniform());
+            // A previously unmatched headshot can still time out into a flash.
+            self.rail_events(lights);
             return;
         }
         let mut inverse = *camera;
@@ -2415,14 +2492,14 @@ impl Combat {
             let rng = &mut self.rail_rng;
             self.sniper.collect(&mut || rng.uniform());
         }
-        self.rail_events();
+        self.rail_events(lights);
         self.sniper.input[sf::COMMANDS] = 0.;
         self.sniper.input[sf::BEGIN] = 0.;
         {
             let rng = &mut self.rail_rng;
             self.sniper.frame(&mut || rng.uniform());
         }
-        self.rail_events();
+        self.rail_events(lights);
         // SniperTrace.end: the two publications are prefixes of the trace's
         // retained rows. Capsules draw with the bolts (render order 11),
         // flares over them (12).
@@ -2459,15 +2536,18 @@ impl Combat {
         bridge.r.effects.input[render::IN_DRAWS] = draws as f64;
         self.total_streaks += (streaks + flares) as u64;
     }
-    // SniperTrace.apply: a callback plays the impact it was given, a
-    // release forgets one whose tracer is gone. (Its LIGHT and FLASH events
-    // ask for lights, which are not drawn here.)
-    fn rail_events(&mut self) {
+    // Both collect and frame start a fresh event list. Consume each once,
+    // in publication order, alongside the impact and release callbacks.
+    fn rail_events(&mut self, lights: &mut super::lights::SceneLights) {
         use bfe_presentation::sniper_layout::{sniper_counts as counts, sniper_event as e, sniper_event_kind as ek};
-        for at in 0..self.sniper.counts[counts::EVENTS] as usize {
+        let count = (self.sniper.counts[counts::EVENTS] as usize).min(sn::EVENTS);
+        for at in 0..count {
             let event = &self.sniper.events[at * e::STRIDE..][..e::STRIDE];
-            let kind = event[e::KIND] as u32;
-            if kind != ek::CALLBACK && kind != ek::RELEASE {
+            let kind = event[e::KIND];
+            if rail_light(event, lights) {
+                continue;
+            }
+            if kind != f64::from(ek::CALLBACK) && kind != f64::from(ek::RELEASE) {
                 continue;
             }
             let token = event[e::TOKEN] as u32;
@@ -2475,7 +2555,7 @@ impl Combat {
                 continue;
             };
             let (_, group, position, id) = self.rail_waiting.remove(held);
-            if kind == ek::CALLBACK {
+            if kind == f64::from(ek::CALLBACK) {
                 self.present_effect(group, position, id);
             }
         }
@@ -2558,6 +2638,23 @@ fn pending_within_window(tick: f64, due: f64) -> bool {
     tick - due <= PENDING_LATE_WINDOW
 }
 
+fn rail_light(event: &[f64], lights: &mut super::lights::SceneLights) -> bool {
+    use bfe_presentation::sniper_layout::{sniper_event as e, sniper_event_kind as ek};
+    let flash = event[e::KIND] == f64::from(ek::FLASH);
+    if !flash && event[e::KIND] != f64::from(ek::LIGHT) {
+        return false;
+    }
+    super::lightning::effect_light(
+        lights,
+        std::array::from_fn(|axis| event[e::POSITION + axis]),
+        std::array::from_fn(|axis| event[e::COLOR + axis]),
+        event[e::REACH],
+        if flash { event[e::TIME] } else { 1. },
+        flash,
+    );
+    true
+}
+
 fn lookup_effect_released(effect_names: &[(String, usize)], name: &str) -> Option<usize> {
     effect_names.iter().find(|(n, _)| n == name).map(|(_, g)| *g)
 }
@@ -2569,6 +2666,54 @@ fn lookup_effect_swbf2(effect_names: &[(String, usize)], name: &str) -> Option<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delayed_headshot_flash_can_arrive_without_a_live_tracer() {
+        use bfe_presentation::sniper_layout::{sniper_command as c, sniper_counts as counts, sniper_frame as sf, sniper_kind as k};
+        let mut trace = bfe_presentation::sniper::Sniper::default();
+        trace.input[sf::COMMANDS] = 1.;
+        trace.input[sf::STRIDE + c::KIND] = f64::from(k::HEADSHOT);
+        trace.input[sf::STRIDE + c::POINT] = 8.;
+        trace.collect(&mut || 0.5);
+        assert_eq!(trace.counts[counts::EVENTS], 0);
+        trace.input[sf::COMMANDS] = 0.;
+        trace.input[sf::TIME] = 0.2;
+        trace.frame(&mut || 0.5);
+        assert_eq!(trace.counts[counts::RECORDS], 0);
+        assert_eq!(trace.counts[counts::EVENTS], 1);
+        let mut lights = crate::online::lights::SceneLights::new();
+        assert!(rail_light(&trace.events, &mut lights));
+        lights.frame(0., [0.; 3], 50.);
+        assert_eq!(&lights.packed[..7], &[8., 0., 0., 8., 1.6, 1.4, 1.1]);
+        trace.frame(&mut || 0.5);
+        assert_eq!(trace.counts[counts::EVENTS], 0);
+    }
+
+    #[test]
+    fn tracer_lights_expire_but_impact_flashes_keep_fading() {
+        use bfe_presentation::sniper_layout::{sniper_event as e, sniper_event_kind as ek};
+        let mut lights = crate::online::lights::SceneLights::new();
+        let mut event = [0.; e::STRIDE];
+        event[e::KIND] = f64::from(ek::LIGHT);
+        event[e::COLOR..e::COLOR + 3].copy_from_slice(&[1.6, 1.4, 1.1]);
+        event[e::REACH] = 4.;
+        assert!(rail_light(&event, &mut lights));
+        event[e::KIND] = f64::from(ek::CALLBACK);
+        assert!(!rail_light(&event, &mut lights));
+        event[e::KIND] = f64::NAN;
+        assert!(!rail_light(&event, &mut lights));
+        event[e::KIND] = f64::from(ek::FLASH);
+        event[e::POSITION] = 5.;
+        event[e::TIME] = 0.5;
+        rail_light(&event, &mut lights);
+        lights.frame(0., [0.; 3], 100.);
+        assert_eq!(lights.count, 2);
+        lights.frame(0.25, [0.; 3], 100.);
+        assert_eq!(lights.count, 1);
+        assert_eq!(&lights.packed[..7], &[5., 0., 0., 4., 0.8, 0.7, 0.55]);
+        lights.frame(0.25, [0.; 3], 100.);
+        assert_eq!(lights.count, 0);
+    }
 
     #[test]
     fn a_round_first_shows_one_tick_into_its_flight() {

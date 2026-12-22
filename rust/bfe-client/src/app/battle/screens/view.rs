@@ -2,12 +2,13 @@
 use crate::{
     local::mission_view::{self as mission, Observation},
     online::{
-        hud::{Holder, Hud, SeatWeapon, MAX_SEATS},
+        hud::{Holder, Hud, ReconHud, SeatWeapon, MAX_SEATS},
         mission::Loadout,
         receiver::Receiver,
     },
 };
 use bfe_battle_ui::{battle2::*, spawn::view::MapProjection, ChatChannel, ChatMessage};
+use bfe_presentation::network_layout::{net_kind as k, net_record as r};
 use bfe_sim::wire::mission::NOTICE_TICKS;
 use smallvec::SmallVec;
 
@@ -15,11 +16,10 @@ pub(super) struct Names {
     profile: String,
     classes: std::collections::BTreeMap<u16, String>,
     buildings: Vec<String>,
-    /// The localized names of the hero classes. The battle's roster gives a character its hero's
-    /// name with the class and leaves the name on it once the character is no longer that hero.
+    /// Localized class captions for bots playing heroes.
     heroes: Vec<String>,
-    /// Each roster place's last name that was no hero's, and whether a person held the place.
-    own: std::collections::BTreeMap<usize, (bool, String)>,
+    /// Restore a bot's ordinary name if its published hero caption lingers.
+    bots: std::collections::BTreeMap<usize, String>,
 }
 
 impl Names {
@@ -41,17 +41,20 @@ impl Names {
             let key = format!("entity.{}", class.replacen('_', ".", 1));
             catalog.localized(&key).unwrap_or_default().to_owned()
         }).collect();
-        Self { profile: profile.to_owned(), classes, buildings, heroes, own: Default::default() }
+        Self { profile: profile.to_owned(), classes, buildings, heroes, bots: Default::default() }
     }
 
-    /// Notes the name a roster place carries while it is not a hero's.
     pub(super) fn remember(&mut self, slot: usize, human: bool, wire: &str) {
+        if human {
+            self.bots.remove(&slot);
+            return;
+        }
         let wire = wire.trim();
         if wire.is_empty() || wire == "LOCAL" || self.heroes.iter().any(|hero| hero == wire) {
             return;
         }
-        if self.own.get(&slot).is_none_or(|(held, name)| *held != human || name != wire) {
-            self.own.insert(slot, (human, wire.to_owned()));
+        if self.bots.get(&slot).is_none_or(|name| name != wire) {
+            self.bots.insert(slot, wire.to_owned());
         }
     }
 
@@ -62,30 +65,25 @@ impl Names {
 
     fn name<'a>(&'a self, local: u32, actor: mission::Participant, wire: &'a str) -> &'a str {
         if Some(local) == u32::try_from(actor.slot).ok() && !self.profile.is_empty() {
-            &self.profile
-        } else {
-            let wire = wire.trim();
-            let class = actor.class.and_then(|id| self.class(id));
-            // A hero's name belongs to whoever plays him now. The battle keeps each character's own
-            // name and the class says who is the hero; a server that still renames its heroes gets
-            // the same: a character of another class shows its own name again, or, for a bot never
-            // seen under it, its class as an unnamed bot does.
-            if let Some(hero) = class.filter(|class| self.heroes.iter().any(|hero| hero == class)) {
-                return hero;
-            }
-            let stale = class.is_some_and(|class| class != wire) && self.heroes.iter().any(|hero| hero == wire);
-            if stale {
-                match self.own.get(&actor.slot) {
-                    Some((held, own)) if *held == actor.human => own,
-                    _ if actor.human => wire,
-                    _ => class.unwrap_or(wire),
-                }
-            } else if !wire.is_empty() && (actor.human || wire != "LOCAL") {
-                wire
-            } else {
-                class.unwrap_or("")
-            }
+            return &self.profile;
         }
+        let wire = wire.trim();
+        // Keep the name the connected player supplied, even when it
+        // also happens to be a localized hero name. Never use a prior occupant.
+        if actor.human && !wire.is_empty() {
+            return wire;
+        }
+        let class = actor.class.and_then(|id| self.class(id));
+        if let Some(hero) = class.filter(|class| self.heroes.iter().any(|hero| hero == class)) {
+            return hero;
+        }
+        if wire.is_empty() || wire == "LOCAL" {
+            return class.unwrap_or("");
+        }
+        if let Some(class) = class.filter(|_| self.heroes.iter().any(|hero| hero == wire)) {
+            return self.bots.get(&actor.slot).map_or(class, String::as_str);
+        }
+        wire
     }
 }
 
@@ -189,6 +187,36 @@ fn roster_team(slot: usize, published: u8, local: Option<(usize, u8)>) -> Option
     matches!(team, 1 | 2).then_some(team)
 }
 
+/// The 2005 popup uses the same signed kill count as Team Stats. Mission
+/// points are a separate award and can change by a different amount.
+fn score_row<'a>(
+    slot: usize,
+    row: &crate::online::roster::Character,
+    name: &'a str,
+    local: Option<(usize, u8)>,
+    personal: &[(usize, i32)],
+) -> Option<ScoreRow<'a>> {
+    Some(ScoreRow {
+        player: slot as u32,
+        team: roster_team(slot, row.team, local)?,
+        name,
+        score: personal.iter().find(|(id, _)| *id == slot).map_or(0, |(_, p)| *p),
+        kills: bfe_battle_ui::scoreboard::net_kills(row.kills.into(), row.team_kills.into()),
+        deaths: row.deaths.into(),
+        assists: 0,
+        ping: row.ping,
+    })
+}
+
+pub(super) fn apply_scores(port: &mut bfe_battle_ui::scoreboard::WorldScoreboardPort, scores: &[ScoreRow<'_>]) {
+    for character in &mut port.characters {
+        if let Some(row) = scores.iter().find(|r| r.player as usize == character.slot) {
+            row.name.clone_into(&mut character.name);
+            character.points = row.score;
+        }
+    }
+}
+
 /// Choose each slot's icon key from the observed weapon (`HUDTag`/`HUDModel`/class),
 /// falling back to its 3D `GeometryName`/`IconTexture` when the primary key does not
 /// resolve to an admitted HUD icon texture.
@@ -223,7 +251,7 @@ const LISTED: usize = 32 + 8;
 
 /// Adds the chat lines to the message list with the kill messages and notices, in the order
 /// they joined it: the 2005 game keeps one list for all of them.
-fn list_chat<'a>(events: &mut SmallVec<[Event<'a>; LISTED]>, chat: &'a [ChatMessage]) {
+pub(super) fn list_chat<'a>(events: &mut SmallVec<[Event<'a>; LISTED]>, chat: &'a [ChatMessage]) {
     events.extend(chat.iter().zip(0u32..).filter_map(|(line, sequence)| {
         Some(Event {
             sequence,
@@ -238,6 +266,34 @@ fn list_chat<'a>(events: &mut SmallVec<[Event<'a>; LISTED]>, chat: &'a [ChatMess
     events.sort_unstable_by_key(|e| (e.until_tick, matches!(e.message, Message::Chat { .. }), e.sequence));
 }
 
+/// A multi-seat vehicle gets one radar marker. Resolve the seat's exact lease
+/// so a retired vehicle slot cannot light up its replacement.
+fn friendly_vehicles(receiver: &Receiver, team: u8) -> impl Iterator<Item = &[f64; r::STRIDE]> {
+    let mut seats = SmallVec::<[(u32, u32); 16]>::new();
+    if team != 0 {
+        for row in receiver.active() {
+            if matches!(row[r::KIND] as u32, k::SOLDIER | k::DROIDEKA)
+                && row[r::ID] != receiver.own.id && row[r::SEAT_PRESENT] != 0.
+                && row[r::TEAM] == f64::from(team) && row[r::DEAD] == 0.
+            {
+                seats.push((row[r::SEAT_VEHICLE_ID] as u32, row[r::SEAT_VEHICLE_GENERATION] as u32));
+            }
+        }
+        seats.sort_unstable();
+        seats.dedup();
+    }
+    seats.into_iter().filter_map(move |(id, generation)| {
+        if receiver.own.mount_kind == k::VEHICLE
+            && receiver.own.mount.is_some_and(|lease| lease.0 == id && lease.1 == generation)
+        {
+            return None;
+        }
+        receiver.record(k::VEHICLE, id.into(), generation.into()).filter(|row| {
+            row[r::TEAM] == f64::from(team) && row[r::DEAD] == 0. && row[r::HEALTH] > 0.
+        })
+    })
+}
+
 /// All references expire after the draw or input callback. Normal mission rosters fit inline.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn observed<R>(
@@ -249,6 +305,7 @@ pub(super) fn observed<R>(
     mode: Mode,
     map_name: &str,
     map_image: &str,
+    expanded: bool,
     team_labels: &[String; 2],
     names: &Names,
     slot_icons: [&str; 2],
@@ -283,11 +340,23 @@ pub(super) fn observed<R>(
             bleed: hud.teams.get(i + 1).map_or(0., |t| t[3]).max(0.) as f32,
         }
     });
+    let recon = hud.recon.as_ref().filter(|d| receiver.own.remote == Some(d.remote));
+    let recon_loadouts = recon.map(|d| d.weapons.map(|w| w.and_then(|w| hud.seat_loadout(w.definition))));
     let body = observed
         .bodies
         .iter()
         .find(|b| b.human && b.alive)
         .map(|b| {
+            let role = if b.awarded {
+                Role::AwardedHero
+            } else if mode == Mode::HeroAssault {
+                Role::RosterHero
+            } else {
+                Role::Trooper
+            };
+            if let (Some(droid), Some(guns)) = (recon, &recon_loadouts) {
+                return recon_body(droid, guns, role, projection);
+            }
             let slots = std::array::from_fn(|i| {
                 observed.slots[i].as_ref().map(|s| {
                     let kind = match s.base.as_str() {
@@ -311,13 +380,6 @@ pub(super) fn observed<R>(
                     }
                 })
             });
-            let role = if b.awarded {
-                Role::AwardedHero
-            } else if mode == Mode::HeroAssault {
-                Role::RosterHero
-            } else {
-                Role::Trooper
-            };
             Body {
                 subject: subject(b),
                 role,
@@ -333,24 +395,62 @@ pub(super) fn observed<R>(
                 slots,
             }
         });
+    // DisableSmallMapMiniMap frees the corner for Space Assault systems.
+    // The separately requested large chart still uses the mission picture.
+    let hide_map = observed.map_hidden && !expanded;
     let contacts: SmallVec<[_; 64]> = observed
         .bodies
         .iter()
-        .filter(|b| !observed.map_hidden && b.alive && !b.human && b.team == team)
-        .map(|b| Contact {
-            subject: subject(b),
-            team: b.team,
-            map: point(projection, b.before.position, b.now.position),
-            icon: "",
+        .filter(|b| !hide_map && team != 0 && b.alive && !b.human && b.team == team)
+        .filter_map(|b| {
+            let (id, life) = (b.life.slot, b.life.generation);
+            let unit = [k::SOLDIER, k::DROIDEKA].into_iter()
+                .find_map(|kind| receiver.record(kind, id.into(), life.into()));
+            // A passenger rides the hull's marker.
+            if unit.is_some_and(|row| row[r::SEAT_PRESENT] != 0.
+                && receiver.record(k::VEHICLE, row[r::SEAT_VEHICLE_ID], row[r::SEAT_VEHICLE_GENERATION]).is_some())
+            {
+                return None;
+            }
+            let class = unit.map(|row| row[r::CLASS_ID] as usize)
+                .or_else(|| {
+                    let player = hud.player_slot(id, life)?;
+                    Some(observed.roster.get(player)?.as_ref()?.class? as usize)
+                });
+            let (icon, icon_scale) = class.map_or(("", 1.), |class| hud.map_icon(class));
+            Some(Contact {
+                post_number: None,
+                subject: subject(b),
+                team: b.team,
+                map: point(projection, b.before.position, b.now.position),
+                icon,
+                icon_scale,
+            })
         })
+        .chain(friendly_vehicles(receiver, if hide_map { 0 } else { team }).map(|row| {
+            let id = row[r::ID] as u32;
+            let generation = row[r::GENERATION] as u32;
+            let (icon, icon_scale) = hud.map_icon(row[r::CLASS_ID] as usize);
+            let at = [row[r::POSITION] as f32, row[r::POSITION + 2] as f32];
+            Contact {
+                post_number: None,
+                subject: Subject { id, generation },
+                team,
+                map: point(projection, at, at),
+                icon,
+                icon_scale,
+            }
+        }))
         // The mission's command posts ride the same list, under their own icon name.
         .chain(
             hud.post_meta
                 .iter()
-                .filter(|m| m.active && !observed.map_hidden)
+                .filter(|m| m.active && !hide_map && !observed.posts_hidden)
                 .map(|m| {
                     let at = [m.position[0] as f32, m.position[2] as f32];
                     Contact {
+                        post_number: m.map_number,
+                        icon_scale: 1.,
                         subject: Subject { id: m.id as u32, generation: 0 },
                         team: m.team,
                         map: point(projection, at, at),
@@ -378,7 +478,7 @@ pub(super) fn observed<R>(
                 carrier_team: g.carrier.map(|(_, team)| team),
                 carried_by_player: g.carrier.is_some_and(|(slot, _)| local.is_some_and(|(own, _)| own == slot)),
                 dropped: g.dropped,
-                icon: if observed.map_hidden { "" } else { g.map_icon.as_deref().unwrap_or("") },
+                icon: if hide_map { "" } else { g.map_icon.as_deref().unwrap_or("") },
                 icon_scale: g.map_scale.unwrap_or(1.) as f32,
                 screen: projected.map(|(xy, _)| xy),
                 screen_distance: projected.map_or(0.0, |(_, dist)| dist as f32),
@@ -390,7 +490,7 @@ pub(super) fn observed<R>(
     let markers: SmallVec<[_; 8]> = observed
         .markers()
         .iter()
-        .filter(|m| !observed.map_hidden && (m.team == 0 || m.team == i32::from(team)))
+        .filter(|m| !hide_map && (m.team == 0 || m.team == i32::from(team)))
         .map(|m| {
             let at = [m.position[0] as f32, m.position[2] as f32];
             Marker { map: point(projection, at, at), icon: &m.icon, size: m.size as f32, color: named_color(&m.color) }
@@ -446,21 +546,11 @@ pub(super) fn observed<R>(
         .collect();
     let mut scores: SmallVec<[_; 64]> = rows
         .iter()
-        .filter_map(|(i, r, name)| Some(ScoreRow {
-            player: *i as u32,
-            team: roster_team(*i, r.team, local)?,
-            name: names.name(player, observed.roster.get(*i).copied().flatten()
-                .unwrap_or(mission::Participant { slot: *i, human: r.human, class: None }), name),
-            score: observed
-                .personal
-                .iter()
-                .find(|(id, _)| id == i)
-                .map_or(0, |(_, p)| *p),
-            kills: r.kills.into(),
-            deaths: r.deaths.into(),
-            assists: 0,
-            ping: r.ping,
-        }))
+        .filter_map(|(i, r, name)| {
+            let actor = observed.roster.get(*i).copied().flatten()
+                .unwrap_or(mission::Participant { slot: *i, human: r.human, class: None });
+            score_row(*i, r, names.name(player, actor, name), local, &observed.personal)
+        })
         .collect();
     scores.sort_unstable_by(|a, b| compare_score_rows(a, b, player));
     let name = |actor: mission::Participant| {
@@ -529,7 +619,7 @@ pub(super) fn observed<R>(
         .then(|| hud.ground_seat(receiver))
         .flatten();
     let in_hull = ground.is_some();
-    let target = (phase == Phase::Playing && body.is_some())
+    let target = (phase == Phase::Playing && body.is_some() && recon.is_none())
         .then_some(observed.locked)
         .flatten()
         .map(|l| {
@@ -580,7 +670,7 @@ pub(super) fn observed<R>(
             } else {
                 u16::try_from(h.source).ok().and_then(|id| names.class(id))
             }.unwrap_or("");
-            let health = hud.target_max_health(h.kind, h.source)
+            let health = hud.target_max_health(receiver, h)
                 .map(|max| gauge(h.health as f32, h.health as f32, max as f32));
             Some(Target {
                 subject: Subject {
@@ -625,7 +715,7 @@ pub(super) fn observed<R>(
             0 => AimRelation::Neutral,
             _ => AimRelation::None,
         },
-        hit: observed.hit_marker.map(|(tick, critical)| HitMarker { tick, critical }),
+        hit: observed.hit_marker,
         scope: hud.active_scope(),
     };
     // Show Player Names, the 2005 game's rule (online only, while the host has it on): every other
@@ -696,7 +786,8 @@ pub(super) fn observed<R>(
             }),
         }
     });
-    let enter_prompt = (phase == Phase::Playing && body.is_some() && vehicle.is_none())
+    let on_foot = body.is_some() && vehicle.is_none() && receiver.own.mount.is_none() && recon.is_none();
+    let enter_prompt = (phase == Phase::Playing && on_foot)
         .then(|| observed.enterable_mount.or_else(|| hud.enterable_mount()))
         .flatten()
         .map(|mount| match mount {
@@ -715,7 +806,7 @@ pub(super) fn observed<R>(
             (phase == Phase::Playing
                 && server_changes
                 && trooper
-                && vehicle.is_none()
+                && on_foot
                 && receiver.own_steady_for_change(held_by_creature)
                 && !observed.carries_flag())
                 .then(|| hud.change_unit_post(own.team, own.position, own.yaw, own.pitch))
@@ -723,7 +814,7 @@ pub(super) fn observed<R>(
                 .map(|_| Caption::Key(CHANGE_UNIT))
         });
     // The capture icon: on foot and in play, the post whose region holds him while his team does not hold it.
-    let capture = (phase == Phase::Playing && body.is_some() && vehicle.is_none() && receiver.own.mount.is_none())
+    let capture = (phase == Phase::Playing && on_foot)
         .then(|| hud.capture_gauge(team, receiver.own.position))
         .flatten()
         .map(|(share, team, contested)| Capture { share: share as f32, team, contested });
@@ -733,7 +824,7 @@ pub(super) fn observed<R>(
         .jet_threshold
         .get(class)
         .copied()
-        .filter(|threshold| threshold.is_finite() && body.is_some() && vehicle.is_none() && receiver.own.mount.is_none())
+        .filter(|threshold| threshold.is_finite() && on_foot)
         .map(|threshold| JetFuel { fuel: receiver.own.fuel.clamp(0., 1.) as f32, threshold });
     let view = BattleView {
         tick: observed.tick,
@@ -742,10 +833,11 @@ pub(super) fn observed<R>(
         player,
         team,
         map_name: Caption::Key(map_name),
-        map_image: if observed.map_hidden { "" } else { map_image },
+        map_image: if hide_map { "" } else { map_image },
         teams,
         // The seated soldier's own instruments give way to the hull's.
         body: if vehicle.is_some() { None } else { body },
+        hurt_at: observed.hurt_at.filter(|_| recon.is_none()),
         vehicle,
         aim,
         target,
@@ -767,6 +859,30 @@ pub(super) fn observed<R>(
     };
     let mounted = cockpit.filter(|_| phase == Phase::Playing);
     consume(&mounted.map_or(view, |c| c.view(view)))
+}
+
+/// Both charts follow the chase camera's pivot. The soldier's observation stays
+/// intact for return, including his weapons, stamina and position.
+fn recon_body<'a>(droid: &ReconHud, guns: &'a [Option<Loadout>; 2], role: Role, projection: MapProjection) -> Body<'a> {
+    let (id, generation, _) = droid.remote;
+    Body {
+        // A remote and its owner can share a slot and generation. Distinguish
+        // them so switching health bars cannot trigger a damage flash.
+        subject: Subject { id: (1 << 31) | u32::from(id), generation },
+        role,
+        health: gauge(droid.health, droid.health, droid.max_health),
+        stamina: Gauge::default(),
+        exhausted: false,
+        blocking: false,
+        map: point(projection, droid.position, droid.position),
+        yaw: Sample::steady(droid.yaw),
+        reticle: guns[0].as_ref().map_or("", |l| l.reticle.as_str()),
+        slots: std::array::from_fn(|i| {
+            let mut slot = seat_slot(guns[i].as_ref()?, droid.weapons[i]?, 0);
+            slot.changed_at = None;
+            Some(slot)
+        }),
+    }
 }
 
 /// A weapon of the player's hull seat as the screens draw it: its 2005 name, picture and
@@ -820,6 +936,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn radar_shows_a_friendly_vehicle_once_for_its_current_passengers() {
+        let mut receiver = Receiver::new(serde_json::Value::Null);
+        for (id, team) in [(7, 1), (8, 2), (9, 1)] {
+            let mut row = [0.; r::STRIDE];
+            row[r::KIND] = k::VEHICLE.into();
+            row[r::ID] = id.into();
+            row[r::GENERATION] = 3.;
+            row[r::TEAM] = team.into();
+            row[r::HEALTH] = 100.;
+            receiver.insert_fact(k::VEHICLE, row);
+        }
+        for (id, vehicle, generation) in [(1, 7, 3), (2, 7, 3), (3, 8, 3), (4, 9, 2)] {
+            let mut row = [0.; r::STRIDE];
+            row[r::KIND] = k::SOLDIER.into();
+            row[r::ID] = id.into();
+            row[r::TEAM] = 1.;
+            row[r::SEAT_PRESENT] = 1.;
+            row[r::SEAT_VEHICLE_ID] = vehicle.into();
+            row[r::SEAT_VEHICLE_GENERATION] = generation.into();
+            receiver.insert_fact(k::SOLDIER, row);
+        }
+        assert_eq!(friendly_vehicles(&receiver, 1).map(|row| row[r::ID]).collect::<Vec<_>>(), [7.]);
+        assert_eq!(friendly_vehicles(&receiver, 0).count(), 0);
+        receiver.own.mount_kind = k::VEHICLE;
+        receiver.own.mount = Some((7, 3, 0));
+        assert_eq!(friendly_vehicles(&receiver, 1).count(), 0);
+    }
+
+    #[test]
     fn unlinked_local_score_keeps_its_team_without_a_body() {
         let local = Some((19, 2));
         assert_eq!(roster_team(19, 0, local), Some(2));
@@ -829,13 +974,76 @@ mod tests {
     }
 
     #[test]
+    fn a_published_team_kill_costs_one_on_the_hud_and_boards_offline_and_online() {
+        use crate::app::battle::LiveScoreboardPort;
+        use bfe_battle_ui::scoreboard::ScoreboardPort;
+        use bfe_sim::{
+            battle::rules,
+            gen::{Character, Store},
+            store::{Ref, Strings},
+            wire::{
+                stagger::Stagger,
+                store_capture::Capture,
+                store_summaries::{Link, Links, Summaries},
+            },
+        };
+
+        struct Connection(Option<Ref<Character>>);
+        impl Links for Connection {
+            fn get(&self, who: Ref<Character>) -> Option<Link> {
+                (self.0 == Some(who)).then_some(Link {
+                    rtt: 42., has_kind: true, relay: false, has_family: true, family_six: false,
+                })
+            }
+        }
+        let mut store = Store { battle: rules::new_battle(Default::default(), 2., 1.), ..Default::default() };
+        let pilot = store.character.insert(Character { team: 2., human: true, ..Default::default() });
+        let ally = store.character.insert(Character { team: 2., ..Default::default() });
+        store.battle.characters.extend([pilot, ally]);
+        rules::credit(&mut store, Some(ally), Some(pilot), 1.);
+        store.battle.game_over = true;
+        let strings = Strings::default();
+        let maps = Capture::new(&Default::default(), &strings).unwrap();
+        for online in [false, true] {
+            let mut receiver = Receiver::new(serde_json::Value::Null);
+            let mut stage = Stagger::new();
+            let link = Connection(online.then_some(pilot));
+            let mut summaries = Summaries::default();
+            // The first offer staggers the roster and awards over 60 and 300 ticks.
+            for tick in [0., 300.] {
+                stage.begin();
+                summaries.take(tick, 1., &store, &strings, &maps, &link, &mut stage).unwrap();
+            }
+            for field in stage.world() {
+                receiver.roster.receive(field.schema as u32, field.id as u32, &field.payload).unwrap();
+            }
+            receiver.roster.local = Some(0);
+            receiver.own.team = 2;
+            let (_, pilot) = receiver.roster.rows().next().expect("published pilot");
+            assert_eq!((pilot.kills, pilot.team_kills), (1, 1));
+            let hud = score_row(0, pilot, "Pilot", Some((0, 2)), &[(0, -2)]).unwrap();
+            assert_eq!((hud.team, hud.kills, hud.score, hud.ping), (2, -1, -2, online.then_some(42)));
+
+            let mut board = LiveScoreboardPort::new(online, "gcw");
+            board.inner.family = bfe_family::GameFamily::Swbf2;
+            board.sync_published_roster(&receiver, true, &Default::default(), "Pilot");
+            let rows = board.roster();
+            assert_eq!((rows[0].kills, rows[1].deaths), (-1, 1));
+            assert_eq!(board.personal(0).iter().find(|r| r.key == "ifs.stats.kills").unwrap().value, "-1");
+            let awards = board.awards();
+            assert_eq!((awards[4].winner_slot, awards[4].value), (Some(0), 1)); // Traitor
+            assert_eq!(awards[5].winner_slot, None); // Public Enemy
+        }
+    }
+
+    #[test]
     fn feed_and_board_use_bot_roster_names_and_fall_back_for_locals() {
         let names = Names {
             profile: "Juniper".into(),
             buildings: Vec::new(),
             classes: [(3, "Birch".into()), (9, "Elm".into())].into(),
             heroes: Vec::new(),
-            own: Default::default(),
+            bots: Default::default(),
         };
         let bot = mission::Participant { slot: 4, human: false, class: Some(3) };
         let unspawned_bot = mission::Participant { slot: 5, human: false, class: None };
@@ -853,13 +1061,47 @@ mod tests {
     }
 
     #[test]
-    fn a_hero_name_shows_only_on_the_character_playing_him() {
+    fn a_remote_hero_keeps_the_published_player_name_through_death_and_class_changes() {
+        use crate::app::battle::LiveScoreboardPort;
+        use bfe_battle_ui::scoreboard::ScoreboardPort;
+        let mut names = Names {
+            profile: "Juniper".into(),
+            buildings: Vec::new(),
+            classes: [(3, "Birch".into()), (9, "Warden".into()), (10, "Knight".into())].into(),
+            heroes: vec!["Warden".into(), "Knight".into()],
+            bots: Default::default(),
+        };
+        // Join mid-round. A connected player is already a hero, with no name history.
+        let mut receiver = Receiver::new(serde_json::Value::Null);
+        let bytes = [1, 0, 0, 0, 1, 2, 1, 7, 0, 0, 0, 3, 0, 4, 0, 42, 0, 1, 5, b'G', b'u', b'e', b's', b't'];
+        receiver.roster.receive(4, 70000, &bytes).unwrap();
+        let (slot, row) = receiver.roster.rows().next().unwrap();
+        let wire = row.name();
+        let mut board = LiveScoreboardPort::new(true, "gcw");
+        board.inner.family = bfe_family::GameFamily::Swbf2;
+        board.sync_published_roster(&receiver, false, &Default::default(), "Juniper");
+        for class in [Some(9), None, Some(10), Some(3)] {
+            names.remember(slot, row.human, &wire);
+            let actor = mission::Participant { slot, human: row.human, class };
+            let label = names.name(7, actor, &wire);
+            let score = score_row(slot, row, label, None, &[]).unwrap();
+            apply_scores(&mut board.inner, &[score]);
+            let players = board.players().unwrap();
+            assert_eq!((players[0].name.as_str(), players[0].ping), ("Guest", Some(42)));
+            assert_eq!(board.roster()[0].name, "Guest");
+            assert_eq!(label, "Guest");
+        }
+        assert_eq!(names.class(9), Some("Warden"));
+    }
+
+    #[test]
+    fn only_bots_take_their_hero_name_and_reused_slots_forget_the_previous_bot() {
         let mut names = Names {
             profile: "Juniper".into(),
             buildings: Vec::new(),
             classes: [(3, "Birch".into()), (9, "Warden".into())].into(),
             heroes: vec!["Warden".into()],
-            own: Default::default(),
+            bots: Default::default(),
         };
         let bot = |slot, class| mission::Participant { slot, human: false, class: Some(class) };
         names.remember(4, false, "DX 178");
@@ -870,11 +1112,11 @@ mod tests {
         assert_eq!(names.name(7, bot(4, 3), "Warden"), "DX 178");
         // A bot never seen under its own name shows its class, so the hero is listed once.
         assert_eq!(names.name(7, bot(5, 3), "Warden"), "Birch");
-        // A person keeps their name; one never seen keeps what the roster says.
+        // Reusing the slot must not resurrect the old bot or another player's name.
+        names.remember(4, true, "Guest");
         let guest = mission::Participant { human: true, ..bot(4, 3) };
         assert_eq!(names.name(7, guest, "Warden"), "Warden");
-        names.remember(4, true, "Guest");
-        assert_eq!(names.name(7, guest, "Warden"), "Guest");
+        assert_eq!(names.name(7, bot(4, 3), "Warden"), "Birch");
         // A battle that keeps the bot's own name: the hero's shows while its class is the hero's,
         // its own before and after.
         assert_eq!(names.name(7, bot(6, 9), "DX 211"), "Warden");
@@ -924,9 +1166,8 @@ mod tests {
         assert!(art.has_mesh_art(&catalog, "hud_thermaldetonator"));
     }
 
-    #[test]
-    fn seat_slot_respects_infinite_reserve_clip_ring_and_display_refire() {
-        let loadout = |rounds: f64, display_refire: bool| Loadout {
+    fn loadout(rounds: f64, display_refire: bool) -> Loadout {
+        Loadout {
             name: crate::local::mission_view::label("Particle Cannon"),
             base: crate::local::mission_view::label("cannon"),
             icon: crate::local::mission_view::label("dial_icon"),
@@ -941,7 +1182,29 @@ mod tests {
                 reload_time: f64::NAN,
                 shot_delay: f64::NAN,
             },
+        }
+    }
+
+    #[test]
+    fn recon_charts_and_reticle_use_the_piloted_body_with_no_infantry_interpolation() {
+        let droid = ReconHud {
+            remote: (3, 1, 5), position: [128., -64.], yaw: 1.25,
+            health: 20., max_health: 40., weapons: [None; 2],
         };
+        let guns = [Some(Loadout { reticle: mission::label("probe"), ..loadout(0., false) }), None];
+        let body = recon_body(&droid, &guns, Role::Trooper, MapProjection::default());
+        for fraction in [0., 0.5, 1.] {
+            assert_eq!(body.map.map(|s| s.at(fraction)), [0.75, 0.375]);
+            assert_eq!(body.yaw.at(fraction), 1.25);
+            assert_eq!(body.health.fill(fraction), 0.5);
+        }
+        assert_eq!(body.reticle, "probe");
+        assert_ne!(body.subject, Subject { id: 3, generation: 1 });
+        assert!(body.slots.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn seat_slot_respects_infinite_reserve_clip_ring_and_display_refire() {
         let base_weapon = SeatWeapon {
             definition: 10,
             clip: 1.0,

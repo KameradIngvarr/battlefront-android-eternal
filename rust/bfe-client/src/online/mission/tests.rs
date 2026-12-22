@@ -423,26 +423,37 @@ fn an_online_player_marks_his_hits_from_the_authoritys_damage_records() {
         for _ in 0..3 { bytes.extend_from_slice(&0f64.to_le_bytes()); }
         let mut row = [0.; r::STRIDE];
         (row[r::KIND], row[r::SCHEMA], row[r::TICK]) = (f64::from(k::COMBAT), 3., tick);
+        // Distinct records on one tick have distinct wire identities.
+        row[r::ID] = tick * 10. + f64::from(target.0);
         (row, bytes)
     };
     assert!(record(0., (0, 0), (0, 0)).1.len() <= net_limits::FIELD_PAYLOAD);
     let mut receiver = Receiver::new(serde_json::Value::Null);
+    receiver.control_family = bfe_family::GameFamily::Swbf2;
     (receiver.own.id, receiver.own.generation, receiver.own.alive) = (7., 2., true);
     let mut mission = mission();
     let mut see = |receiver: &mut Receiver, records: &[([f64; r::STRIDE], Vec<u8>)], tick: u32| {
         for (row, bytes) in records { receiver.publications.push(row, bytes); }
-        mission.mark_hits(receiver, tick);
+        mission.mark_hits(receiver, tick, |a, b| if a == b { 1. } else { -1. });
         receiver.publications.clear();
-        mission.hit
+        if let Some(hit) = mission.hit {
+            assert_eq!(hit.relation, bfe_battle_ui::battle2::AimRelation::Enemy);
+        }
+        (mission.hit.map(|hit| (hit.tick, hit.critical)), mission.hurt_at)
     };
-    assert_eq!(see(&mut receiver, &[record(100., (9, 1), (4, 1)), record(100., (7, 2), (9, 1))], 100), None, "another's hit, his own wound");
-    assert_eq!(see(&mut receiver, &[record(103., (9, 1), (7, 2))], 103), Some((104, false)), "on the step's tick");
-    assert_eq!(see(&mut receiver, &[], 134), Some((104, false)));
-    assert_eq!(see(&mut receiver, &[], 135), None, "half a second on");
-    assert_eq!(see(&mut receiver, &[record(140., (9, 1), (7, 1))], 140), None, "an earlier life's");
-    assert_eq!(see(&mut receiver, &[record(141., (9, 1), (7, 2))], 141), Some((142, false)));
+    let incoming = record(100., (7, 2), (9, 1));
+    assert_eq!(see(&mut receiver, &[record(100., (9, 1), (4, 1)), incoming.clone()], 100), (None, Some(101)));
+    assert_eq!(see(&mut receiver, &[record(103., (9, 1), (7, 2))], 103), (Some((104, false)), Some(101)));
+    assert_eq!(see(&mut receiver, &[record(99., (9, 1), (7, 2))], 104).0, Some((104, false)));
+    // A second hit between draws, a late packet, and a repeat of the first hit.
+    let burst = [record(108., (7, 2), (3, 1)), record(106., (7, 2), (4, 1)), incoming];
+    assert_eq!(see(&mut receiver, &burst, 110), (Some((104, false)), Some(109)));
+    assert_eq!(see(&mut receiver, &[], 134).0, Some((104, false)));
+    assert_eq!(see(&mut receiver, &[], 135).0, None, "half a second on");
+    assert_eq!(see(&mut receiver, &[record(140., (9, 1), (7, 1))], 140).0, None, "an earlier life's");
+    assert_eq!(see(&mut receiver, &[record(141., (9, 1), (7, 2))], 141).0, Some((142, false)));
     receiver.own.generation = 3.;
-    assert_eq!(see(&mut receiver, &[], 143), None, "a new life starts unmarked");
+    assert_eq!(see(&mut receiver, &[record(142., (7, 2), (9, 1))], 143), (None, None), "a new life starts unmarked");
 }
 
 // His own soldier's leaving warning comes from the authority's leaving state

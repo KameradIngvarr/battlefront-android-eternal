@@ -7,7 +7,7 @@ use super::owner::BattleOwner;
 use crate::{gen::*,store::{block::Block,Ref},units::f3};
 
 // `mission`: the player whose deployments a scripted battle decides.
-struct Entry {handle:F4Handle,ordinal:f64,view:F4ConnectionView,mission:Option<u32>,space_transport:Option<mission::TransportChoice>}
+struct Entry {handle:F4Handle,ordinal:f64,view:F4ConnectionView,mission:Option<u32>}
 pub(super) struct State {local_mission:Option<Ref<Character>>,rows:Vec<Option<Entry>>,output:Block,result:F4ConnectionView}
 impl State {
     fn publish(&mut self)->&[f64] {
@@ -90,7 +90,7 @@ pub fn f4_connection_command_in(w: &mut Root)-> Option<&[f64]> {
             let index=character.slot as usize;
             if index>=owner.rows.len() { return None; }
             if input.op==F4ConnectionOp::Admit {
-                owner.rows[index]=Some(Entry{handle:input.target.clone(),ordinal:input.ordinal,view:F4ConnectionView{class_name:input.class_name,..Default::default()},mission:None,space_transport:None});
+                owner.rows[index]=Some(Entry{handle:input.target.clone(),ordinal:input.ordinal,view:F4ConnectionView{class_name:input.class_name,..Default::default()},mission:None});
             }
             if !owner.rows[index].as_ref().is_some_and(|entry|entry.handle==input.target) { return None; }
             Some((character,index,owner.rows[index].take().unwrap()))
@@ -112,7 +112,7 @@ pub fn f4_connection_command_in(w: &mut Root)-> Option<&[f64]> {
                 }true
             },
             F4ConnectionOp::Team=>{
-                if entry.mission.is_some() { entry.space_transport = None; mission::withdraw(w, character); }
+                if entry.mission.is_some() { mission::withdraw(w, character); }
                 if let Some(unit)=entry.view.unit {
                     let team=w.sim.store.character.get(character).unwrap().team;
                     f3::with_owner_rows(w,|store,owner| {

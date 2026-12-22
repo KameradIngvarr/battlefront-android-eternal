@@ -26,6 +26,7 @@ pub(super) fn view() -> BattleView<'static> {
         map_image: "paper",
         teams: [team(7), team(12)],
         body: None,
+        hurt_at: None,
         vehicle: None,
         aim: Aim::default(),
         target: None,
@@ -100,6 +101,12 @@ fn the_spawn_phase_leaves_the_screen_to_the_launcher_and_the_end_is_black() {
 
 #[test]
 fn a_take_off_hint_names_the_pilots_own_key_in_the_games_words() {
+    for pattern in ["Lift: [SPACE]", "Décoller [ESPACE]"] {
+        check_takeoff_hint(pattern);
+    }
+}
+
+fn check_takeoff_hint(pattern: &str) {
     let mut catalog = Catalog::default();
     catalog.layout = Layout::read(
         br#"{"file":"1playerhud","entries":[{"name":"text","values":["hint"],"children":[
@@ -109,7 +116,7 @@ fn a_take_off_hint_names_the_pilots_own_key_in_the_games_words() {
         br#"{"file":"hudtransforms","entries":[]}"#.as_slice(),
     )
     .unwrap();
-    catalog.push_language([(super::tips::DEFS[super::tips::slot::TAKE_OFF].text, "Lift: [SPACE]")]);
+    catalog.push_language([(super::tips::DEFS[super::tips::slot::TAKE_OFF].text, pattern)]);
     let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     for (ch, page) in [(b'Q', 912), (b'J', 913), (b'S', 914)] {
@@ -213,6 +220,8 @@ fn the_radar_samples_its_authored_window_about_the_player() {
         reticle: "",
     });
     let c = Contact {
+        post_number: None,
+        icon_scale: 1.,
         subject: Subject::default(),
         team: 7,
         map: [Sample::steady(0.5); 2],
@@ -357,7 +366,7 @@ fn a_full_battle_observation_keeps_the_reticle_and_target_in_the_batch() {
             team: if i % 2 == 0 { 7 } else { 12 },
             name,
             score: i32::MAX,
-            kills: u32::MAX,
+            kills: i32::MIN,
             deaths: u32::MAX,
             assists: 0,
             ping: None,
@@ -404,6 +413,8 @@ fn a_full_battle_observation_keeps_the_reticle_and_target_in_the_batch() {
         })
         .collect();
     let contacts = [Contact {
+        post_number: None,
+        icon_scale: 1.,
         subject: Subject::default(),
         team: 7,
         map: [Sample::steady(0.5); 2],
@@ -1348,4 +1359,29 @@ fn a_draw_says_how_dark_the_end_fade_was() {
     screens.end = Some(super::EndShow { won: Some(true), age: 9. });
     draws(&mut screens, &v, 0.);
     assert!(!screens.messages_drawn && screens.end_darkness == 0.);
+}
+
+#[test]
+fn menu_chat_uses_the_same_glyphs_positions_tints_and_expiry_as_live_play() {
+    let (mut screens, mut surface) = chat_hud();
+    let events = [
+        said(0, 100, Message::Chat { sender: Some("Cedar"), text: "hold" }),
+        said(1, 105, Message::Chat { sender: None, text: "soon" }),
+    ];
+    let mut v = view();
+    v.events = &events;
+    let size = [1920., 1080.];
+    for tick in [108, 400, 1007, 1200] {
+        v.tick = tick;
+        surface.batch.begin();
+        screens.set_chat_entry(Some(ChatEntry { team: true, draft: "Cedar", cursor: true }));
+        screens.draw(&mut surface, &v, size, 0.5);
+        let letters = |s: &OwnedUiSurface| [962, 963, 964].map(|page| lettered(s, page));
+        let live = letters(&surface);
+        assert_eq!(live[2].is_some(), tick != 1200);
+        assert!(live[1].is_some());
+        surface.batch.begin();
+        screens.draw_page_chat(&mut surface, size, &events, tick, 0.5, None);
+        assert_eq!(letters(&surface), live);
+    }
 }

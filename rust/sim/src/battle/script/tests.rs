@@ -21,8 +21,10 @@ use crate::units::f3;
 use crate::world::owner::World as Root;
 
 mod bot_blade;
+mod campaign;
 mod flight_approaches;
 mod flight_sorties;
+mod selection;
 
 const FIXTURE_ARENA_ROSTER: &[u8] = include_bytes!("../../../tests/lua/01_arena_roster.luac");
 const FIXTURE_ARENA_MATCH: &[u8] = include_bytes!("../../../tests/lua/01_arena_match.luac");
@@ -1356,6 +1358,24 @@ fn ordinary_admission_live_spawning_weapons_and_arena_script_victory() {
 }
 
 #[test]
+fn mission_reserves_do_not_expand_the_deployable_class_quotas() {
+    use crate::world::admit::mission::{admit_developer_mission, MissionPreferences};
+    let (files, options, selection) = flat_files(FlatMission::invented(), 83, false);
+    let mut world = Root::new();
+    let (_, journal, _) = admit_developer_mission(&mut world, &files, &options, &selection,
+        MissionPreferences::default()).unwrap();
+    let mission: serde_json::Value = serde_json::from_str(&journal.resources.mission_json).unwrap();
+    for (team, allowed) in [(1, 7), (2, 3)] {
+        assert_eq!(world.sim.store.spawning.teams[team].characters.len(), 12);
+        let row = &mission["teams"][team.to_string()];
+        let total: usize = row["classes"].as_array().unwrap().iter()
+            .map(|pair| usize::try_from(pair[1].as_u64().unwrap()).unwrap())
+            .sum();
+        assert_eq!(total, allowed);
+    }
+}
+
+#[test]
 fn conquest_counts_living_bots_apart_from_the_player_and_reserves() {
     let mission = FlatMission { mode: "con", ..FlatMission::invented() };
     let (files, _, _) = flat_files(mission, 83, false);
@@ -1375,6 +1395,114 @@ fn conquest_counts_living_bots_apart_from_the_player_and_reserves() {
     assert_eq!(peak, [1, 1], "the player leaves the full AI allowance on both teams");
     for team in &world.sim.store.spawning.teams[1..=2] {
         assert_eq!(team.characters.len(), 12, "the mission keeps its declared character places");
+    }
+}
+
+// A Conquest mission with 36 places on each side. Team two arrives in one
+// wave, before combat can change the count. The objective enables larger teams in
+// ScriptPostLoad, after admission has already chosen the roster.
+fn large_armies_fixture() -> Vec<u8> {
+    use super::extended::tests::{abc, abx, chunk_with_functions as chunk};
+    let get = |k| abx(5, 0, k);
+    let load = |r, k| abx(1, r, k);
+    let call = |n: u32| abc(25, 0, n + 1, 1);
+    let ret = abc(27, 0, 1, 0);
+    let post = chunk(&[get(0), load(1, 1), call(1), ret], &["SetUberMode"], &[1.], 0, &[]);
+    let mut code = vec![get(0), load(1, 1), call(1)];
+    for (team, class) in [(10, 5), (11, 6)] {
+        code.extend([
+            get(2), load(1, team), load(2, 12), call(2),
+            get(3), load(1, team), load(2, 13), call(2),
+            get(4), load(1, team), load(2, class), call(2),
+        ]);
+    }
+    code.extend([
+        get(7), load(1, 10), load(2, 14), load(3, 11), call(3),
+        get(8), load(1, 14), call(1),
+        abx(34, 0, 0), abx(7, 0, 9), ret,
+    ]);
+    chunk(&code, &["ScriptCB_DoFile", "01_arena_roster", "SetUnitCount",
+        "SetReinforcementCount", "AddUnitClass", "rep_soldier", "cis_soldier",
+        "SetSpawnDelayTeam", "SetUberMode", "ScriptPostLoad"],
+        &[1., 2., 36., -1., 0.], 0, &[post])
+}
+
+fn peak_deployed_bots(world: &mut Root, ticks: u32) -> [usize; 2] {
+    let mut clock = WorldClockState { hz: 60., max_steps: 4., max_debt: 8., budget: f64::INFINITY, ..Default::default() };
+    let mut peaks = [0; 2];
+    let mut player_deployed = false;
+    for tick in 1..=ticks {
+        // A vehicle or a death can change which bodies the host must drive.
+        // Admitted.units describes only the first tick.
+        let units = world.prepare_foreign_unit_rows().expect("mission unit inputs");
+        flat_step(world, units, &mut clock, tick);
+        let store = &world.sim.store;
+        for (peak, team) in peaks.iter_mut().zip(&store.spawning.teams[1..=2]) {
+            let mut living = 0;
+            for c in team.characters.iter().filter_map(|&r| store.character.get(r)) {
+                if c.unit.and_then(|r| store.unit.get(r)).is_some_and(|u| u.alive && !u.combat.dead) {
+                    if c.human { player_deployed = true; } else { living += 1; }
+                }
+            }
+            *peak = (*peak).max(living);
+        }
+    }
+    assert!(player_deployed);
+    peaks
+}
+
+#[test]
+fn uber_mode_releases_admitted_armies_without_overriding_the_bot_setting() {
+    use crate::world::admit::mission::{admit_developer_mission, MissionPreferences};
+    let mission = FlatMission { mode: "con", entry: "large_armies", ..FlatMission::invented() };
+    let (files, mut options, selection) = flat_files(mission, 83, false);
+    for (requested, scale, places, peak) in [(None, 100, 36, 36), (None, 50, 18, 18),
+        (Some(3), 100, 36, 3), (Some(0), 100, 36, 0)] {
+        options.bots.scale_percent = scale;
+        let mut world = Root::new();
+        let preferences = MissionPreferences { bots_per_team: requested, direct_spawn: true, ..Default::default() };
+        let (admitted, _, _) = admit_developer_mission(&mut world, &files, &options, &selection, preferences).unwrap();
+        world.step_init(&admitted.setup);
+        let host = world.mission_state().unwrap().0.host();
+        assert_eq!(host.uber_mode, Some(false));
+        assert_eq!(host.wave_bot_limit(), Some(requested.unwrap_or(PROVISIONAL_ASSAULT_NUM_BOTS)));
+        let [_, most] = peak_deployed_bots(&mut world, 8);
+        assert_eq!(world.sim.store.spawning.teams[2].characters.len(), places);
+        let host = world.mission_state().unwrap().0.host();
+        assert_eq!(host.uber_mode, Some(true));
+        assert_eq!(host.diagnostics.not_implemented_total, 0);
+        assert!(host.diagnostics.errors.is_empty(), "{:?}", host.diagnostics);
+        assert_eq!(most, peak, "requested {requested:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires prepared 2005 Hoth XL content in BFE_SWBF2_PREPARED"]
+fn prepared_hoth_xl_deploys_large_armies_and_honors_an_explicit_limit() {
+    use crate::world::admit::{mission::*, Options};
+    let options = Options { family: GameFamily::Swbf2, map: "hot1".into(), mode: "xl".into(),
+        side: "all".into(), seed: 777, ..Default::default() };
+    let selection = MissionSelection { family: options.family, map: options.map.clone(),
+        era: "gcw".into(), mode: options.mode.clone(), seed: options.seed };
+    for bots_per_team in [None, Some(16)] {
+        let files = bfe_content::files::DirFiles::from_resolved_root(prepared_root(), options.family);
+        let mut world = Root::new();
+        let preferences = MissionPreferences { bots_per_team, direct_spawn: true, ..Default::default() };
+        let (admitted, _, _) = admit_developer_mission(&mut world, &files, &options, &selection, preferences).unwrap();
+        world.step_init(&admitted.setup);
+        let peaks = peak_deployed_bots(&mut world, 900);
+        let host = world.mission_state().unwrap().0.host();
+        assert_eq!(host.uber_mode, Some(true));
+        assert!(!host.diagnostics.faulted && host.diagnostics.errors.is_empty(), "{:?}", host.diagnostics);
+        assert_eq!(host.diagnostics.callback_errors, 0);
+        let roster = [1, 2].map(|i| world.sim.store.spawning.teams[i].characters.len());
+        if bots_per_team.is_some() {
+            assert_eq!(roster, [16, 16]);
+            assert_eq!(peaks.iter().sum::<usize>(), 31, "one player and {peaks:?} bots");
+        } else {
+            assert!(peaks.into_iter().zip(roster).all(|(n, places)| n > 32 && n <= places && places <= 64),
+                "{peaks:?} bots in {roster:?} places");
+        }
     }
 }
 
@@ -1455,7 +1583,13 @@ fn flat_files(mission: FlatMission, seed: u32, wall: bool)
     } else {
         let mut rows = Vec::new();
         let mut names = Vec::new();
-        for (name, bytes) in [(mission.entry, FIXTURE_ARENA_MATCH),("01_arena_roster",FIXTURE_ARENA_ROSTER)] {
+        let fixture = match (mission.mode, mission.entry) {
+            ("c", _) => Some(campaign::fixture()),
+            (_, "large_armies") => Some(large_armies_fixture()),
+            _ => None,
+        };
+        let entry = fixture.as_deref().unwrap_or(FIXTURE_ARENA_MATCH);
+        for (name, bytes) in [(mission.entry, entry),("01_arena_roster",FIXTURE_ARENA_ROSTER)] {
             let sha = format!("{:x}", Sha256::digest(bytes));
             let file = format!("scripts/{sha}.luac");
             rows.push(json!({"id":name,"name":name,"archive":"trials.lvl","file":file,"sha256":sha,"length":bytes.len()})); names.push(name);
@@ -1700,9 +1834,14 @@ fn prepared_world_at(root: PathBuf, mission: FlatMission, seed: u32, bots: u32)
 
 fn prepared_world_from(files: &dyn bfe_content::files::Files, mission: FlatMission, seed: u32, bots: u32)
     -> (Box<Root>, crate::world::admit::Admitted, ScriptTelemetryHandle) {
+    prepared_world_with_heroes(files, mission, seed, bots, false)
+}
+
+fn prepared_world_with_heroes(files: &dyn bfe_content::files::Files, mission: FlatMission, seed: u32, bots: u32, heroes: bool)
+    -> (Box<Root>, crate::world::admit::Admitted, ScriptTelemetryHandle) {
     use crate::world::admit::{mission::*, Bots, Options};
     let options = Options { family: GameFamily::Swbf2, mode: mission.mode.into(), practice_target: None, map:mission.map.into(), side:if mission.era=="gcw" { "all" } else {"rep"}.into(),
-        enhanced:false,seed,heroes:false,unit:None,name:None,bots:Bots {fielded:true,tier:3,scale_percent:100,friendly_fire:true,spawn_protection:0} };
+        enhanced:false,seed,heroes,unit:None,name:None,bots:Bots {fielded:true,tier:3,scale_percent:100,friendly_fire:true,spawn_protection:0} };
     let selection = MissionSelection {family:GameFamily::Swbf2,map:options.map.clone(),era:mission.era.into(),mode:mission.mode.into(),seed};
     let mut world = Root::new();
     let (admitted,journal,tel) = admit_developer_mission(&mut world,files,&options,&selection,MissionPreferences {bots_per_team:Some(bots),direct_spawn:true,..Default::default()}).unwrap();
@@ -1710,6 +1849,133 @@ fn prepared_world_from(files: &dyn bfe_content::files::Files, mission: FlatMissi
     world.step_init(&admitted.setup);
     (world,admitted,tel)
 }
+
+#[test]
+fn opening_handover_releases_only_queued_bots_on_a_team_gaining_a_spawn() {
+    use super::extended::tests::{abc, abx, chunk_with_functions as chunk};
+    use crate::battle::{posts::post_ref, spawning};
+
+    for (team, path, restore, redraw) in [
+        (1., true, false, true), (2., true, false, false), (1., false, false, false),
+        (1., true, true, true), (1., false, true, false),
+    ] {
+        let mut w = synthetic_world();
+        let s = &mut w.sim.store;
+        s.spawning.teams = spawning::make_teams(8.);
+        let walker = SpawnPost::MobilePost(s.mobile_post.insert(MobilePost {
+            team: 1., active: true, ai: MobileAi { class_spawn_points: 6., ..Default::default() }, ..Default::default()
+        }));
+        let fixed = s.post.insert(Post {
+            team: if restore { 1. } else { 2. }, active: !restore,
+            ai: Some(PostAi { spawn_path: path.then(|| SpawnPath { present: true, points: vec![[0.; 4]] }), ..Default::default() }),
+            ..Default::default()
+        });
+        s.command_posts.posts.push(fixed);
+        let gate = SpawnPost::Post(fixed);
+        let mut queued = |team: f64, human, post, held| {
+            let r = spawning::insert(s, team, human, -1., Default::default(), &mut w.sim.strings).unwrap();
+            let own = crate::battle::posts::team_of(s, post).0 == team;
+            let ordinal = if held { spawning::reserve(&mut s.spawning, post, human, own) } else { -1. };
+            s.character.get_mut(r).unwrap().spawn = Some(Spawn {
+                timer: 0., ready: true, wave: Some(1.), ordinal: Some(ordinal), post: post_ref(Some(post)),
+            });
+            r
+        };
+        let bot = queued(1., false, walker, true);
+        let player = queued(1., true, walker, true);
+        let assigned = queued(1., false, walker, false);
+        let defender = queued(2., false, gate, true);
+        let incoming = queued(1., true, gate, true);
+        let second = queued(1., true, gate, true);
+
+        // The script can transfer the post or reopen it for the existing owner.
+        let ret = abc(27, 0, 1, 0);
+        let set = if restore {
+            chunk(&[abx(5, 0, 0), abx(1, 1, 1), abc(25, 0, 2, 1), ret], &["RespawnObject", "gate"], &[], 0, &[])
+        } else {
+            chunk(&[abx(5, 0, 0), abx(1, 1, 1), abx(1, 2, 2), abx(1, 3, 3), abc(25, 0, 4, 1), ret],
+                &["SetProperty", "gate", "Team"], &[team], 0, &[])
+        };
+        let script = chunk(&[abx(34, 0, 0), abx(7, 0, 0), ret], &["ScriptPostLoad"], &[], 0, &[set]);
+        let gate_object = NamedObject { name: Some("gate".into()), object: ObjectHandle::Post(gate), class: None };
+        admit_test_script(&mut w, probe_chain("opening", &script), Default::default(), "con", None, vec![gate_object]);
+        let s = &mut w.sim.store;
+        assert_eq!(s.post.get(fixed).unwrap().team, f64::from(team));
+        assert!(s.post.get(fixed).unwrap().active);
+        let choice = |r| {
+            let q = s.character.get(r).unwrap().spawn.as_ref().unwrap();
+            (q.post, q.ordinal.unwrap())
+        };
+        assert_eq!(choice(bot), if redraw { (PostRef::Null, -1.) } else { (post_ref(Some(walker)), 0.) });
+        assert_eq!(choice(player), (post_ref(Some(walker)), 0.));
+        assert_eq!(choice(assigned), (post_ref(Some(walker)), -1.));
+        assert_eq!(choice(defender), (post_ref(Some(gate)), 0.));
+        assert_eq!(choice(incoming), (post_ref(Some(gate)), 0.));
+        assert_eq!(choice(second), (post_ref(Some(gate)), 1.));
+        for r in [bot, player, assigned, defender, incoming, second] { spawning::change_post(s, r, None); }
+        for post in [gate, walker] { assert_eq!(*spawning::queue_of(&mut s.spawning, post), [0.; 4]); }
+    }
+}
+
+fn prepared_command_walkers(map: &str, era: &str, expected: usize) {
+    use crate::battle::spawning::may_spawn_at;
+    use crate::wire::store_source::eligible_post_ids;
+    for mode in ["con", "xl"] {
+        let entry = format!("{map}{}_{mode}", if era == "cw" { "c" } else { "g" });
+        let mission = FlatMission { map, era, mode, entry: &entry, prepared: true };
+        let (mut world, admitted, _) = prepared_world(mission, 31, 3);
+        let posts = world.sim.store.mobile_posts.posts.clone();
+        assert_eq!(posts.len(), expected, "{map} {mode}");
+        let bot_choices = |s: &Store| s.spawning.teams[1].characters.iter()
+            .filter_map(|&r| s.character.get(r)).filter(|c| !c.human && c.unit.is_none())
+            .map(|c| c.spawn.as_ref().unwrap().post).collect::<Vec<_>>();
+        let before = bot_choices(&world.sim.store);
+        assert!(!before.is_empty());
+        let mut clock = WorldClockState { hz: 60., max_steps: 4., max_debt: 8., budget: f64::INFINITY, ..Default::default() };
+        flat_step(&mut world, admitted.units, &mut clock, 1);
+        let after = bot_choices(&world.sim.store);
+        if map == "hot1" {
+            assert!(before.iter().all(|p| matches!(p, PostRef::MobilePost(_))));
+            assert_eq!(after, vec![PostRef::Null; before.len()], "the first wave can now pick cp3 and cp6 too");
+        } else {
+            assert_eq!(after, before, "Geonosis already owns its opening paths");
+        }
+        for r in posts {
+            let post = world.sim.store.mobile_post.get(r).unwrap();
+            let name = String::from_utf16_lossy(world.sim.strings.units(post.name));
+            let id = admitted.registry["posts"].as_array().unwrap().iter()
+                .find(|row| row[1] == name).unwrap()[0].as_f64().unwrap();
+            assert_eq!((post.team, post.active, post.ai.value_bleed), (1., true, 10.));
+            assert_eq!((post.ai.class_spawn_points, post.ai.points.len()), (6., 6), "{map} {mode} {name}");
+            let points = post.ai.points.clone();
+            let hull = post.vehicle.unwrap();
+            let listed = |w: &mut Root, tick, team| eligible_post_ids(w, admitted.handles.store_source, tick, team).contains(&id);
+            for team in [1., 2.] {
+                assert_eq!(may_spawn_at(&world.sim.store, SpawnPost::MobilePost(r), team), team == 1.);
+                assert_eq!(listed(&mut world, 1., team), team == 1., "{map} {mode} {name} team {team}");
+            }
+            // Replacing the hull reads the prepared pad, independently of
+            // the record that populated the post at mission admission.
+            world.sim.store.vehicle.get_mut(hull).unwrap().alive = false;
+            f4_tail::refresh_mobile_views_in(&mut world);
+            assert!(!listed(&mut world, 2., 1.));
+            let replacement = world.sim.store.vehicle.get_mut(hull).unwrap();
+            replacement.target_generation += 1.;
+            replacement.alive = true;
+            f4_tail::refresh_mobile_views_in(&mut world);
+            assert_eq!(world.sim.store.mobile_post.get(r).unwrap().ai.points, points);
+            assert!(listed(&mut world, 3., 1.));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires prepared 2005 Geonosis missions"]
+fn geonosis_command_walkers() { prepared_command_walkers("geo1", "cw", 1); }
+
+#[test]
+#[ignore = "requires prepared 2005 Hoth missions"]
+fn hoth_command_walkers() { prepared_command_walkers("hot1", "gcw", 2); }
 
 pub(crate) fn seated_combat_scene(exposed: bool) -> (Box<Root>, Ref<Unit>, Ref<Unit>, Ref<Vehicle>) {
     let mut world = synthetic_world();
@@ -2760,7 +3026,17 @@ fn prepared_hero_rosters_and_offline_and_network_waves() {
         }
         tick_world(w,dt);
         for (r,_) in &people {assert_eq!(w.sim.store.character.get(*r).unwrap().spawn.as_ref().unwrap().timer,0.0);}
-        crate::battle::spawning::on_human_ready_named(&mut w.sim.store,human,Default::default(),&w.sim.strings,|_|None);
+        // Nine classes have two places each. A tenth character can already
+        // have taken a vacancy during the personal wait. Choose a class with
+        // a living bot so the human uses the place held for players, leaving
+        // a legal class for the bot whose wave timing we are measuring.
+        let occupied = w.sim.store.spawning.teams[1].characters.iter().find_map(|&r| {
+            let unit = w.sim.store.character.get(r)?.unit?;
+            let body = w.sim.store.unit.get(unit)?;
+            (body.alive && !body.combat.dead).then_some(body.class_name)
+        }).expect("surviving teammate");
+        let choice = crate::battle::spawning::HumanChoice { class_name: Some(occupied), ..Default::default() };
+        crate::battle::spawning::on_human_ready_named(&mut w.sim.store,human,choice,&w.sim.strings,|_|None);
         tick_world(w,dt);
         assert_eq!(w.sim.store.character.get(human).unwrap().unit.is_some(),!network);
         assert!(w.sim.store.character.get(bot).unwrap().unit.is_none());
@@ -2773,6 +3049,9 @@ fn prepared_hero_rosters_and_offline_and_network_waves() {
             }
         }
         assert_eq!(replacements.len(),if network{2}else{1});
+        let deployed = w.sim.store.character.get(human).unwrap().unit.unwrap();
+        assert_eq!(w.sim.store.unit.get(deployed).unwrap().class_name, occupied);
+        assert!(w.sim.store.character.get(bot).unwrap().unit.is_some());
         assert!(replacements[0]>=2*period+6+stagger);
         println!("Respawn network={network} personal=240 replacements={replacements:?}");
         println!("Mos Eisley network={network} classes={:?}, spawned={spawned:?}, wave={waves:?}",
@@ -3031,6 +3310,41 @@ fn space_mission() -> FlatMission<'static> {
 
 #[test]
 #[ignore = "requires prepared 2005 mission content"]
+fn prepared_endor_keeps_bots_in_turrets() {
+    let mission = FlatMission { map: "end1", era: "gcw", mode: "con", entry: "end1g_con", prepared: true };
+    let (world, _, _) = prepared_world(mission, 777, 3);
+    assert_eq!(world.mission_state().unwrap().0.host().setup.stay_in_turrets, Some(true));
+    assert!(world.ai.battle().unwrap().settings.ai_stay_in_turrets);
+}
+
+#[test]
+#[ignore = "requires prepared 2005 mission content"]
+fn prepared_space_vehicle_radius_follows_the_shared_script_switch() {
+    use bfe_content::files::DirFiles;
+    let rules = br#"{"schema":1,"groups":{"slot":{"default":"on"}},"switches":["slot"],
+        "rules":[["@mission","aivehiclenotifyradius","30","play"],["@mission","aivehiclenotifyradius",null,null]],
+        "sets":[[0],[1]],"missions":{"spa6c_ass":{"base":0,"choices":{"slot=off":1}}}}"#;
+    let run = |server: serde_json::Value| {
+        let options = serde_json::json!({
+            "schema": 1, "order": ["test"],
+            "mods": {"test": {"serverScope": true, "choices": {"slot":"off"}, "server": server}},
+        }).to_string();
+        let files = WrappedMission {
+            files: DirFiles::from_resolved_root(prepared_root(), GameFamily::Swbf2),
+            overrides: vec![
+                ("mod-options.json".into(), options.into_bytes().into()),
+                ("skins/test/rules.json".into(), rules.to_vec().into()),
+            ],
+        };
+        let (world, _, _) = prepared_world_from(&files, space_mission(), 777, 3);
+        world.space_pilot_notify_radius()
+    };
+    assert_eq!(run(serde_json::json!({})), Some(30.0));
+    assert_eq!(run(serde_json::json!({"slot":"off"})), Some(100.0));
+}
+
+#[test]
+#[ignore = "requires prepared 2005 mission content"]
 fn prepared_space_both_sides_reach_the_target_deterministically() {
     fn run(winner: usize) -> (u32, Wide, Wide) {
         let (mut world, _, telemetry) = prepared_world(space_mission(), 777, 3);
@@ -3092,6 +3406,43 @@ fn prepared_space_both_sides_reach_the_target_deterministically() {
         assert_eq!(result, run(winner));
         println!("Space winner={winner} target=180 tick={} mission={:016x} summary={:016x}", result.0, result.1, result.2);
     }
+}
+
+#[test]
+#[ignore = "requires the prepared Space Coruscant Assault add-on in BFE_SWBF2_PREPARED"]
+fn prepared_coruscant_binds_the_fleet_and_leaves_the_neutral_ships_alone() {
+    let mission = FlatMission { map: "spa2c", era: "cw", mode: "ass", entry: "", prepared: true };
+    let (mut w, _, _) = prepared_world(mission, 479, 3);
+    tick_world(&mut w, 0.);
+    let d = &w.mission_view().unwrap().host.diagnostics;
+    assert!(!d.faulted && d.callback_errors == 0 && d.ambiguous_objects == 0 && d.refused_writes == 0, "{d:?}");
+    let names = w.event_rules().unwrap().named_objects();
+    let mut active = Vec::new();
+    for name in ["rep_cap_assultship3", "rep_cap_assultship4", "engine_cis"] {
+        let target = names.find(name).unwrap();
+        let index = w.space_building_by_name(name).unwrap();
+        assert_eq!(*target, ObjectHandle::Prop(crate::units::f3_props::owner_in(&w, index)));
+        let pair = names.iter().filter(|r| r.name.as_deref() == Some(name)).collect::<Vec<_>>();
+        assert_eq!(pair.len(), 2, "both placements must survive");
+        if name == "engine_cis" {
+            assert_eq!(w.mission_system_state(target).unwrap().team, Some(2.));
+            assert!((w.space().unwrap().buildings[index].position[0] + 412.272).abs() < 0.01);
+            continue;
+        }
+        let other = &pair.iter().find(|row| row.object != *target).unwrap().object;
+        assert_eq!(w.mission_system_state(target).unwrap().team, Some(1.));
+        assert_eq!(w.mission_system_state(other).unwrap().team, Some(0.));
+        assert_eq!(w.mission_system_shields(other).unwrap().1, 0.);
+        active.push((target.clone(), index));
+    }
+    let before = w.mission_system_shields(&active[0].0).unwrap();
+    assert!(before.0 > 0.);
+    damage_building(&mut w, active[0].1, before.0 / 20., Some(Attacker::Null));
+    tick_world(&mut w, 1. / 60.);
+    let after = w.mission_system_shields(&active[0].0).unwrap();
+    assert!(after.0 > 0. && after.0 < before.0);
+    assert_eq!(w.mission_system_shields(&active[1].0).unwrap(), after);
+    assert_eq!(w.mission_view().unwrap().host.diagnostics.ambiguous_objects, 0);
 }
 
 #[test]
@@ -4007,6 +4358,21 @@ fn a_banner_script_takes_delivers_drops_and_sends_home_its_banner_through_the_fl
 }
 
 #[test]
+fn host_limits_override_scripted_xl_and_flag_defaults() {
+    const FIXTURE: &[u8] = include_bytes!("../../../tests/lua/27_score_targets.luac");
+    for mode in [3, 4] {
+        let mut config = ScriptRulesConfig::strict(27);
+        config.assault_num_bots = Some(mode);
+        let mut rules = ScriptRules::new(probe_chain("targets", FIXTURE), config).unwrap();
+        rules.host.mode_limits.uber_score_limit = Some(7);
+        rules.host.mode_limits.ctf_capture_limit = Some(7);
+        rules.run_load().unwrap();
+        rules.run_post_load_in_scope().unwrap();
+        assert_eq!(rules.host.score_target(Some(180)), Some(7));
+    }
+}
+
+#[test]
 fn each_mode_reports_its_own_score_target_to_the_view_and_wire() {
     use crate::wire::mission::{read_state, Bank, Match, State, STATE_SCHEMA};
     const FIXTURE: &[u8] = include_bytes!("../../../tests/lua/27_score_targets.luac");
@@ -4122,4 +4488,37 @@ fn script_rules_mid_tick_toggles_update_map_rules_and_report_limit() {
         assert!(matches!(out.as_slice(), [ScriptValue::Bool(false)]));
     });
     assert_eq!(rules.host.diagnostics.errors.last().unwrap().kind, DiagnosticKind::RefusedWrite);
+}
+
+#[test]
+fn set_property_passes_capture_region_names_to_the_named_post() {
+    use crate::battle::rules::events::{RuleActions, RuleError, RuleResult};
+    struct Actions { changed: bool }
+    impl RuleActions for Actions {
+        fn score(&self, _: f64) -> Option<u32> { None }
+        fn start_timer(&mut self, _: StrId, _: f64) -> bool { false }
+        fn find_object(&mut self, name: &str) -> RuleResult<ObjectHandle> {
+            assert_eq!(name, "outpost");
+            Ok(ObjectHandle::Post(SpawnPost::Post(Ref::new(4, 1))))
+        }
+        fn set_capture_region(&mut self, object: &ObjectHandle, name: &str) -> RuleResult<()> {
+            assert_eq!(*object, ObjectHandle::Post(SpawnPost::Post(Ref::new(4, 1))));
+            if name != "courtyard" { return Err(RuleError::UnknownName); }
+            self.changed = true;
+            Ok(())
+        }
+    }
+    let mut actions = Actions { changed: false };
+    let mut rules = ScriptRules::new(probe_chain("post", FIXTURE_RNG_DET), ScriptRulesConfig::strict(11)).unwrap();
+    rules.host.phase = ScriptPhase::Tick;
+    let set = rules.vm.get_global("SetProperty").unwrap();
+    for (region, accepted) in [("missing", false), ("courtyard", true)] {
+        let args = ["outpost", "CaptureRegion", region].map(|s| ScriptValue::String(rules.vm.intern_str(s).unwrap()));
+        let mut out = Vec::new();
+        super::adapter::enter_actions_scope(&mut actions, || {
+            rules.vm.call_into(&mut rules.host, set, &args, &mut out).unwrap();
+        });
+        assert!(matches!(out.as_slice(), [ScriptValue::Bool(value)] if *value == accepted));
+        assert_eq!(actions.changed, accepted);
+    }
 }

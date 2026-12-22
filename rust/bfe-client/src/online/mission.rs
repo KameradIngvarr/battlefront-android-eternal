@@ -5,6 +5,7 @@
 //! The records are checked before they reach here (`revisions::Checks` for the
 //! world fields, the receiver for the reliable ones); what is stored is the
 //! newest of each, and a new epoch starts with nothing but the roster.
+use bfe_battle_ui::battle2::HitMarker;
 use super::{hud::{Hud, HudOwnSummary}, receiver::Receiver, replay::Replay};
 use crate::local::mission_view::{hud_timer, label, Admission, Body, Label, NamePoint, Notice, NoticeAt, Objective, Observation, Participant, Pose, Slot, System, TeamInfo};
 use bfe_presentation::network_layout::{net_kind as k, net_limits as l, net_record as r};
@@ -56,7 +57,14 @@ pub struct Loadout {
 /// the trigger it answers to by definition.
 pub trait Panel {
     fn summary(&self) -> &HudOwnSummary;
+    fn hit_relation(&self, attacker: i32, target: i32) -> f64 {
+        if attacker == 0 || target == 0 { 0. } else if attacker == target { 1. } else { -1. }
+    }
     fn health(&self, class: usize) -> f64;
+    /// Mission scripts can change a soldier's maximum for one life only.
+    fn unit_max_health(&self, receiver: &Receiver, life: (u32, u32), class: usize) -> f64 {
+        receiver.swbf2_max_health(life.0, life.1).unwrap_or_else(|| self.health(class))
+    }
     fn shield(&self, _class: usize) -> f64 { 0. }
     fn loadout(&self, definition: u32) -> Option<(Loadout, usize)>;
     /// The roster slot of a unit life's character, as the unit summaries say it.
@@ -66,6 +74,7 @@ pub trait Panel {
 }
 
 impl Panel for Hud {
+    fn hit_relation(&self, attacker: i32, target: i32) -> f64 { self.damage_relation(attacker, target) }
     fn summary(&self) -> &HudOwnSummary { &self.own_summary }
     fn health(&self, class: usize) -> f64 { self.class_health(class) }
     fn shield(&self, class: usize) -> f64 { self.class_shield(class) }
@@ -131,7 +140,9 @@ pub struct Mission {
     /// his leaving countdown, as the authority says it (see [`Mission::set_own_leaving`]).
     own_leaving: Option<f32>,
     /// The player's newest hit (its tick, whether critical) and the life that made it.
-    hit: Option<(u32, bool)>,
+    hit: Option<HitMarker>,
+    /// Incoming hits are distinct from the outgoing reticle mark.
+    hurt_at: Option<u32>,
     hit_life: Option<(u32, u32)>,
     /// The power lock target's pose on the tick before, for its bracket's motion.
     previous_lock: Option<(LifeId, u32, crate::local::mission_view::LockedPose)>,
@@ -199,6 +210,7 @@ impl Mission {
             held: [None; 2],
             own_leaving: None,
             hit: None,
+            hurt_at: None,
             hit_life: None,
             previous_lock: None,
             begun: false,
@@ -258,6 +270,7 @@ impl Mission {
         self.poses.fill(None);
         self.own_leaving = None;
         self.change_refused = None;
+        self.hurt_at = None;
         (self.hit, self.hit_life, self.previous_lock) = (None, None, None);
     }
 
@@ -583,8 +596,9 @@ impl Mission {
         self.bodies(receiver, hud, replay, tick, out);
         self.name_points(receiver, hud, out);
         self.slots(receiver, hud, replay, tick, out);
-        self.mark_hits(receiver, tick);
+        self.mark_hits(receiver, tick, |a, b| hud.hit_relation(a, b));
         out.hit_marker = self.hit;
+        out.hurt_at = self.hurt_at;
         self.lock(receiver, hud, tick, out);
         self.set_own_leaving(self.own_soldier_leaving(receiver, tick));
         out.leaving = leaving(receiver.own.alive, self.own_leaving, receiver.space_online.as_deref().and_then(|space| space.own_body.as_ref()));
@@ -616,7 +630,7 @@ impl Mission {
             // Dying (2), his body lies where he fell.
             if own && !receiver.own.alive && hud.summary().valid && matches!(hud.summary().phase, 0 | 3) { continue; }
             let class = row[r::CLASS_ID] as usize;
-            let max_health = hud.health(class) as f32;
+            let max_health = hud.unit_max_health(receiver, (slot, generation), class) as f32;
             let display = receiver.swbf2_display(slot, generation);
             let walker = row[r::KIND] == f64::from(k::DROIDEKA);
             let shown = if walker {
@@ -627,7 +641,7 @@ impl Mission {
             let position = shown.filter(|_| own).unwrap_or_else(|| std::array::from_fn(|i| row[r::POSITION + i]));
             let now = Pose {
                 position: [position[0] as f32, position[2] as f32],
-                yaw: if own { replay.view[0] as f32 } else { row[r::YAW] as f32 },
+                yaw: if own && receiver.own.remote.is_none() { replay.view[0] as f32 } else { row[r::YAW] as f32 },
                 health: if own { receiver.own.health as f32 } else { row[r::HEALTH] as f32 },
                 // His own as he predicts it; another's display says his share.
                 energy: if own && walker {
@@ -642,7 +656,7 @@ impl Mission {
             // His own overdraw latch as he predicts it, else as his display record has it.
             let exhausted = own && !walker && replay.swbf2_state().filter(|_| replay.body.is_some()).map(|s| s.exhausted)
                 .or_else(|| display.map(|d| d.exhausted)).unwrap_or(false);
-            out.bodies.push(Body { life, team: row[r::TEAM] as u8, human: own, alive: if own { receiver.own.alive } else { row[r::DEAD] == 0. && row[r::HEALTH] > 0. },
+            out.bodies.push(Body { life, team: row[r::TEAM] as u8, human: own, alive: if own { receiver.own.alive } else { snapshot_body_alive(row) },
                 awarded: false, before, now, max_health, max_energy: if walker { hud.shield(class) as f32 } else { 1. }, exhausted, guarding: false });
         }
     }
@@ -658,7 +672,7 @@ impl Mission {
             (kind == k::SOLDIER && row[r::SEAT_PRESENT] == 0. && !receiver.is_space_seated(row[r::ID] as u32)) || kind == k::DROIDEKA
         }) {
             let (slot, generation) = (row[r::ID] as u32, row[r::GENERATION] as u32);
-            if (slot, generation) == own || row[r::DEAD] != 0. || row[r::HEALTH] <= 0. {
+            if (slot, generation) == own || !snapshot_body_alive(row) {
                 continue;
             }
             let Some(character) = hud.unit_slot(slot, generation) else { continue };
@@ -681,10 +695,10 @@ impl Mission {
     // view marks the same hits from the world's contacts. A new life starts
     // unmarked, and a mark goes after half a second, a critical one's after a
     // second and a half.
-    fn mark_hits(&mut self, receiver: &Receiver, tick: u32) {
+    fn mark_hits(&mut self, receiver: &Receiver, tick: u32, relation: impl Fn(i32, i32) -> f64) {
         let life = (receiver.own.id as u32, receiver.own.generation as u32);
         if self.hit_life != Some(life) {
-            (self.hit_life, self.hit) = (Some(life), None);
+            (self.hit_life, self.hit, self.hurt_at) = (Some(life), None, None);
         }
         for field in receiver.publications.iter().filter(|f| f.row[r::KIND] == f64::from(k::COMBAT) && f.row[r::SCHEMA] == 3.) {
             let at = field.row[r::TICK];
@@ -692,11 +706,15 @@ impl Mission {
             // A combat record carries its capture's clock, the tick before the
             // step that made the hit; the marker starts on the step's own, as
             // a local view's does from the world's contact.
-            if receiver.own.alive && event.attacker == life && event.target != life {
-                self.hit = Some(((at.max(0.) as u32).saturating_add(1), critical));
+            let step = (at.max(0.) as u32).saturating_add(1);
+            if receiver.own.alive && event.target == life {
+                // Delayed records must not rewind a newer hit or restart its fade.
+                self.hurt_at = self.hurt_at.max(Some(step));
+            } else if receiver.own.alive && event.attacker == life {
+                crate::local::mission_view::record_hit(&mut self.hit, step, critical, relation(event.attacker_team, event.team));
             }
         }
-        if self.hit.is_some_and(|(at, critical)| tick.saturating_sub(at) > if critical { 90 } else { 30 }) {
+        if self.hit.is_some_and(|hit| tick.saturating_sub(hit.tick) > if hit.critical { 90 } else { 30 }) {
             self.hit = None;
         }
     }
@@ -742,9 +760,8 @@ impl Mission {
     }
 
     // A hero's power lock, as his own correction names its target, drawn on
-    // that soldier's replicated row as a local view draws it on the soldier:
-    // the blast sphere of his posture above his feet, his health and his
-    // class's most.
+    // that soldier's replicated row with his posture's blast sphere, current
+    // health and the maximum for this life.
     fn lock(&mut self, receiver: &Receiver, hud: &impl Panel, tick: u32, out: &mut Observation) {
         use crate::local::mission_view::{next_lock_before, Locked, LockedPose};
         out.locked = receiver.own.power_lock.filter(|_| receiver.own.alive).and_then(|(slot, life)| {
@@ -767,7 +784,7 @@ impl Mission {
                 class: u16::try_from(class).ok().filter(|id| *id != 0),
                 before,
                 now,
-                max_health: hud.health(class) as f32,
+                max_health: hud.unit_max_health(receiver, (life.slot, life.generation), class) as f32,
             })
         });
         if out.locked.is_none() {
@@ -816,6 +833,12 @@ impl Mission {
                 refire: refire.map(|now| (old[channel].filter(|slot| slot.id == weapon.def.0).and_then(|slot| slot.refire).map_or(now, |(_, last)| last), now)) });
         }
     }
+}
+
+/// Shared health rounds to whole points, so a living hero can have zero on the wire.
+/// The unit state records death (7) and a thrown corpse (8). A droideka also has a body flag.
+fn snapshot_body_alive(row: &[f64; r::STRIDE]) -> bool {
+    row[r::DEAD] == 0. && !matches!(row[r::STATE] as u32, 7 | 8)
 }
 
 /// Whether the player is shown leaving the battlefield: alive, and his soldier

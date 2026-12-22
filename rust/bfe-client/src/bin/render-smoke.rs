@@ -41,7 +41,7 @@ const EXPECTED_TOTAL_VARIANTS: usize = 1676;
 const EXPECTED_FAMILY_COUNTS: [(&str, usize); 6] = [
     ("world", 916),
     ("actors", 554),
-    ("effects", 153),
+    ("effects", 164),
     ("interface", 15),
     ("post-hud", 14),
     ("utility", 24),
@@ -148,8 +148,8 @@ struct VariantRecord {
 
 /// Per-family compilation summary record included in the final run report.
 /// `sub_families` groups variant keys by their `<family>/<sub-family>-*` prefix
-/// so `tools/renderer-smoke-native.py` can cross-check sub-family granularity
-/// against `tools/renderer-smoke-manifests.mjs`.
+/// so `tools/renderer-smoke-native.py` can compare the counts with each
+/// family's shader manifest.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ShaderFamilySummary {

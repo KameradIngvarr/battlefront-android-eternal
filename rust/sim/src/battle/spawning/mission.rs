@@ -3,6 +3,54 @@ use super::*;
 
 use crate::battle::rules::awards::PersonalScore;
 
+pub(crate) fn opening_posts(s: &Store, into: &mut Scratch) {
+    into.ids.clear();
+    into.views.clear();
+    for &r in &s.command_posts.posts {
+        let post = SpawnPost::Post(r);
+        into.ids.push(post);
+        into.views.push(posts::standing_facts(s, post));
+    }
+}
+
+/// ScriptPostLoad can give an army its first fixed spawn paths after its
+/// bots have already queued at the only available posts (Hoth's AT-ATs).
+/// Let those bots choose from the completed list when their wave deploys.
+pub(crate) fn opening_handover(s: &mut Store, before: &Scratch) {
+    let mut gained = [false; TEAM_COUNT];
+    for (&post, old) in before.ids.iter().zip(&before.views) {
+        let now = posts::standing_facts(s, post);
+        for (t, gained) in gained.iter_mut().enumerate().skip(1) {
+            *gained |= friendly_spawn(&s.spawning, &now, t as f64) && !friendly_spawn(&s.spawning, old, t as f64);
+        }
+        // Restoring a disabled post or adding a path can open a new spawn
+        // without changing which reservations are friendly.
+        if old.owner == now.owner { continue; }
+        // A later release consults the new owner. Recount any reservations
+        // still held after scripted deployments, preserving player ordinals.
+        let Some(queue) = s.spawning.queues.get_mut(&post) else { continue };
+        *queue = [0.; 4];
+        for i in 0..s.spawning.characters.len() {
+            let c = s.character.get(s.spawning.characters[i]).unwrap();
+            if c.spawn.as_ref().is_some_and(|q| num(q.ordinal) >= 0. && spawn_post(q.post) == Some(post)) {
+                reserve(&mut s.spawning, post, c.human, c.team == now.owner);
+            }
+        }
+    }
+    for (t, gained) in gained.into_iter().enumerate() {
+        if !gained { continue; }
+        for i in 0..s.spawning.teams[t].characters.len() {
+            let r = s.spawning.teams[t].characters[i];
+            let c = ch(s, r);
+            if !c.human && c.unit.is_none()
+                && c.spawn.as_ref().is_some_and(|q| q.ready && q.timer == 0. && q.wave == Some(1.) && num(q.ordinal) >= 0.)
+            {
+                change_post(s, r, None);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ClassLimit {
     minimum: usize,
@@ -24,6 +72,14 @@ impl BotLimit {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TeamWave {
+    number: f64,
+    next: u32,
+    period: u32,
+    stagger: u32,
+}
+
 #[derive(Debug)]
 pub(crate) struct Waves {
     tick: u32,
@@ -31,6 +87,8 @@ pub(crate) struct Waves {
     period: u32,
     stagger: u32,
     next_slot: [u32; TEAM_COUNT],
+    team_waves: [Option<TeamWave>; TEAM_COUNT],
+    ai_spawn_disabled: [bool; TEAM_COUNT],
     network: bool,
     player_waves: bool,
     /// Conquest's limit on living AI in each primary army.
@@ -106,6 +164,8 @@ impl Waves {
             period: ticks(period),
             stagger: ticks(stagger),
             next_slot: [0; TEAM_COUNT],
+            team_waves: [None; TEAM_COUNT],
+            ai_spawn_disabled: [false; TEAM_COUNT],
             network,
             player_waves,
             live_bot_limit: None,
@@ -115,6 +175,48 @@ impl Waves {
         }
     }
 
+    /// Change the default clock on a stage transition. Keep the initial
+    /// deployment, host-owned wave period and explicit team clocks intact.
+    pub(crate) fn retime(&mut self, global_wave: f64, period: f64, stagger: f64) {
+        let period = if self.player_waves { self.period } else { ticks(period) };
+        if period != self.period {
+            self.period = period;
+            if global_wave > 0.0 {
+                self.next_wave = self.tick.saturating_add(period);
+            }
+        }
+        self.stagger = jsrt::js_round(stagger * 60.0) as u32;
+        for (t, slot) in self.next_slot.iter_mut().enumerate() {
+            if self.team_waves[t].is_none() {
+                *slot = (*slot).min(self.tick.saturating_add(self.stagger));
+            }
+        }
+    }
+
+    pub(crate) fn configure_teams(
+        &mut self, global_wave: f64, delays: &[Option<(f64, f64)>; TEAM_COUNT], disabled: [bool; TEAM_COUNT],
+    ) {
+        self.ai_spawn_disabled = disabled;
+        for (t, &delay) in delays.iter().enumerate() {
+            let Some((wave, slot)) = delay else { continue };
+            // A network host that groups players in waves owns the period.
+            let period = if self.player_waves { self.period } else { ticks(wave) };
+            let stagger = jsrt::js_round(slot * 60.0) as u32;
+            let previous = self.team_waves[t];
+            if previous.is_some_and(|v| (v.period, v.stagger) == (period, stagger)) { continue; }
+            let number = previous.map_or(global_wave, |v| v.number);
+            let next = if number == 0.0 || self.player_waves { self.next_wave } else { self.tick.saturating_add(period) };
+            self.team_waves[t] = Some(TeamWave { number, next, period, stagger });
+            self.next_slot[t] = self.next_slot[t].min(self.tick.saturating_add(stagger));
+        }
+    }
+
+    fn team_clock(&self, t: usize, global: f64) -> TeamWave {
+        self.team_waves.get(t).copied().flatten().unwrap_or(TeamWave {
+            number: global, next: self.next_wave, period: self.period, stagger: self.stagger,
+        })
+    }
+
     pub(crate) fn advance(&mut self, s: &mut Store) {
         // The clock stops at its bound (2.2 years of play): a tick that did not happen brings no wave.
         let before = self.tick;
@@ -122,10 +224,25 @@ impl Waves {
         if self.tick == before {
             return;
         }
-        if self.tick >= self.next_wave {
+        let global_due = self.tick >= self.next_wave;
+        if global_due {
             s.spawning.wave += 1.0;
             self.next_wave = self.tick.saturating_add(self.period);
-            self.next_slot.fill(self.tick.saturating_add(self.stagger));
+        }
+        for (t, team) in self.team_waves.iter_mut().enumerate() {
+            if let Some(wave) = team {
+                if self.tick >= wave.next {
+                    wave.number += 1.0;
+                    wave.next = self.tick.saturating_add(wave.period);
+                    // Equal wave and slot delays must still admit a body on
+                    // the boundary. A zero slot delay admits the whole wave.
+                    if wave.number == 1.0 || wave.stagger < wave.period {
+                        self.next_slot[t] = self.tick.saturating_add(wave.stagger);
+                    }
+                }
+            } else if global_due {
+                self.next_slot[t] = self.tick.saturating_add(self.stagger);
+            }
         }
         s.spawning.wave_countdown = self.next_wave.saturating_sub(self.tick) as f64 / 60.0;
     }
@@ -140,28 +257,29 @@ impl Waves {
         if c.human && !self.player_waves {
             return Some(own);
         }
-        let next = self.next_wave.saturating_sub(self.tick);
+        let clock = self.team_clock(c.team as usize, s.spawning.wave);
+        let next = clock.next.saturating_sub(self.tick);
         if !c.human && self.live_bot_limit.is_some() && matches!(c.team as usize, 1 | 2) && spawn.ready && own > 0 {
             // A reserve has already made its wave. If a new wave intervenes,
             // its opening stagger still applies when the reserve tries again.
             let slot = self.next_slot[c.team as usize].saturating_sub(self.tick);
-            let opens = if own < next { slot } else { (own - (own - next) % self.period).saturating_add(self.stagger) };
+            let opens = if own < next { slot } else { (own - (own - next) % clock.period).saturating_add(clock.stagger) };
             return Some(own.max(opens));
         }
         // The wait that ends on the tick of a wave has missed that wave.
         let waves = if own > 0 {
-            if own < next { 0 } else { (own - next) / self.period + 1 }
+            if own < next { 0 } else { (own - next) / clock.period + 1 }
         } else if self.missed(s, c) {
             0
         } else {
-            let ahead = num(spawn.wave) - s.spawning.wave;
+            let ahead = num(spawn.wave) - clock.number;
             if ahead <= 0.0 {
                 let slot = self.next_slot.get(c.team as usize).copied().unwrap_or(0);
                 return Some(slot.saturating_sub(self.tick));
             }
             (ahead as u32).saturating_sub(1)
         };
-        Some(next.saturating_add(waves.saturating_mul(self.period)).saturating_add(self.stagger))
+        Some(next.saturating_add(waves.saturating_mul(clock.period)).saturating_add(clock.stagger))
     }
 
     /// Whether a player of a network battle was not ready when the wave he
@@ -194,6 +312,8 @@ impl Waves {
             }
             let t = c.team as usize;
             let human = c.human;
+            if t >= TEAM_COUNT { continue; }
+            let clock = self.team_clock(t, s.spawning.wave);
             let limit = army_limit.filter(|_| matches!(t, 1 | 2));
             let time = sp(c).timer;
             // A parked place never counts down: it waits for a player to take it.
@@ -211,24 +331,34 @@ impl Waves {
                 // A new life prepares after its personal death wait.
                 if human || limit.is_none() || !sp(ch(s, r)).ready {
                     prepare_with_scratch(s, r, strings, world, random, scratch);
+                    if self.team_waves[t].is_some() {
+                        sp_mut(ch_mut(s, r)).wave = Some(clock.number + 1.0);
+                    }
                 }
             }
             let c = ch(s, r);
             // The game holds back only its bots while their team's tickets are at or under its living count. A
             // player is never held by it: a death takes a ticket and a living soldier together, so a team that
             // gets there never gets out, and its players would not spawn again in the battle.
-            if t >= TEAM_COUNT
+            if (!human && self.ai_spawn_disabled[t])
                 || !sp(c).ready
                 || (!human && spawn_tickets(s, t as f64, world) <= team(&s.spawning, t as f64).living)
             {
                 continue;
             }
             if (!human || self.player_waves)
-                && (num(sp(c).wave) > s.spawning.wave || self.next_slot[t] > self.tick)
+                && (num(sp(c).wave) > clock.number || self.next_slot[t] > self.tick)
             {
                 continue;
             }
-            let post = choose_post_with_scratch(s, r, world, random, scratch);
+            let post = choose_post_with_scratch(s, r, world, random, scratch).or_else(|| {
+                // The human picker ranks spawns by distance to an enemy post.
+                // Some missions open with only friendly and neutral posts until
+                // the player enters a region. Use the first eligible spawn then.
+                if !human { return None; }
+                scratch.views.iter().position(|view| friendly_spawn(&s.spawning, view, t as f64))
+                    .map(|i| scratch.ids[i])
+            });
             change_post(s, r, post);
             if post.is_none() {
                 continue;
@@ -257,7 +387,7 @@ impl Waves {
                     full[t] = true;
                     sp_mut(ch_mut(s, r)).timer = 5.0;
                     if !self.network {
-                        self.next_slot[t] = self.tick.saturating_add(self.stagger);
+                        self.next_slot[t] = self.tick.saturating_add(clock.stagger);
                     }
                     continue;
                 };
@@ -291,7 +421,7 @@ impl Waves {
                 sp_mut(ch_mut(s, r)).ready = false;
             }
             if !human || self.player_waves {
-                self.next_slot[t] = self.tick.saturating_add(self.stagger);
+                self.next_slot[t] = self.tick.saturating_add(clock.stagger);
             }
         }
     }
@@ -327,6 +457,31 @@ fn player_held(c: &crate::gen::Character) -> bool {
 }
 
 impl Waves {
+    pub(crate) fn can_spawn_scripted(
+        &self, s: &Store, team: usize, pick: Option<crate::battle::rules::events::ScriptClass>,
+    ) -> bool {
+        use crate::battle::rules::events::ScriptClass;
+        let roster = &s.spawning.teams[team];
+        let alive = population(s, team);
+        if matches!(team, 1 | 2) && self.live_bot_limit.is_some_and(|limit| alive.bots >= limit.fielded()) {
+            return false;
+        }
+        match pick {
+            // The existing campaign ambush uses its own AI spawn timing.
+            None => true,
+            Some(ScriptClass::Ordinary(i)) => {
+                let Some(class) = roster.classes.get(i).filter(|_| i < CLASS_CAPACITY) else { return false };
+                let max = self.class_limits[team].get(i).map_or(usize::MAX, |limit| limit.maximum);
+                alive.by_class[i] < max && bot_may_take(class.hero, holds_places(self.tick, alive.has_player), alive.by_class[i], max)
+            }
+            // Never preempt a native hero award or duplicate a living scripted hero.
+            Some(ScriptClass::Hero(_)) => matches!(team, 1 | 2) && roster.hero_class.is_none()
+                && !roster.classes.iter().any(|k| k.hero)
+                && !roster.characters.iter().any(|&r| ch(s, r).unit.and_then(|u| s.unit.get(u))
+                    .is_some_and(|u| u.hero && u.alive && !u.combat.dead)),
+        }
+    }
+
     fn class_index(s: &Store, team: usize, class: StrId) -> Option<usize> {
         s.spawning.teams.get(team)?.classes.iter().take(CLASS_CAPACITY).position(|c| c.name == class)
     }
@@ -475,6 +630,49 @@ mod tests {
         assert!(holds_places(minute, true), "a player on the team keeps holding them");
         assert!(!bot_may_take(false, holds_places(minute / 2, false), 1, 2), "a class of two takes one bot in that minute");
         assert!(bot_may_take(false, holds_places(minute, false), 1, 2), "and its second after it");
+    }
+
+    #[test]
+    fn changing_the_mission_delay_preserves_host_and_team_clocks() {
+        let mut s = Store::default();
+        let mut local = waves(0, 6);
+        local.retime(0., 8., 0.2);
+        let mut delays = [None; TEAM_COUNT];
+        delays[1] = Some((2., 0.25));
+        local.configure_teams(0., &delays, [false; TEAM_COUNT]);
+        for _ in 0..10 { local.advance(&mut s); }
+        assert_eq!((s.spawning.wave, local.next_wave), (1., 486));
+        local.retime(s.spawning.wave, 3., 0.);
+        assert_eq!((local.next_wave, local.stagger, local.next_slot[2]), (190, 0, 10));
+        assert_eq!((local.team_clock(1, s.spawning.wave).next, local.next_slot[1]), (126, 21));
+        local.advance(&mut s);
+        local.retime(s.spawning.wave, 3., 0.);
+        assert_eq!(local.next_wave, 190);
+        let mut online = Waves::hosted(20., 2., true, Some(10), &Default::default());
+        online.retime(0., 4., 0.5);
+        assert_eq!((online.period, online.next_wave, online.stagger), (600, 6, 30));
+    }
+
+    #[test]
+    fn team_delays_keep_independent_wave_numbers_and_respect_hosted_periods() {
+        let mut delays = [None; TEAM_COUNT];
+        delays[1] = Some((2.0, 0.25));
+        delays[2] = Some((1.0, 0.0));
+        let mut s = Store::default();
+        let mut local = waves(0, 6);
+        for _ in 0..66 {
+            local.configure_teams(s.spawning.wave, &delays, [false; TEAM_COUNT]);
+            local.advance(&mut s);
+        }
+        let first = local.team_clock(1, s.spawning.wave);
+        let second = local.team_clock(2, s.spawning.wave);
+        assert_eq!((first.number, first.next, local.next_slot[1]), (1., 126, 21));
+        assert_eq!((second.number, second.next, local.next_slot[2]), (2., 126, 66));
+        assert_eq!(local.team_clock(3, s.spawning.wave).next, 1206);
+        let mut hosted = Waves::hosted(20., 2., true, Some(10), &Default::default());
+        hosted.configure_teams(0., &delays, [false; TEAM_COUNT]);
+        assert_eq!(hosted.team_clock(1, 0.).period, 600);
+        assert_eq!(hosted.team_clock(2, 0.).period, 600);
     }
 
     #[test]
@@ -639,8 +837,13 @@ mod tests {
 
     use crate::gen::{Building, MobilePost, Post, PostAi, SpawnPath};
 
-    struct Yard;
+    #[derive(Default)]
+    struct Yard {
+        transports: Vec<(usize, Ref<Post>)>,
+        spawned: Option<(SpawnPost, [f64; 3], Option<f64>)>,
+    }
     impl crate::battle::world::PostsWorld for Yard {
+        fn space_posts(&self) -> &[(usize, Ref<Post>)] { &self.transports }
         fn capture_team(&mut self, team: f64) -> f64 { team }
         fn building_alive(&mut self, _: Ref<Building>) -> bool { true }
         fn pad(&mut self, _: &Store, _: f64) -> crate::battle::mobile::Pad { unreachable!("no hull") }
@@ -653,13 +856,120 @@ mod tests {
         fn request_objective(&mut self, _: &mut Store, _: Ref<Character>) {}
         fn republish(&mut self, _: &mut Store, _: Ref<Character>) {}
         fn hero_name(&mut self, _: StrId) -> Option<StrId> { None }
-        fn spawn_unit(&mut self, s: &mut Store, r: Ref<Character>, class: Option<StrId>, _: SpawnPost, _: [f64; 3], _: Option<f64>) -> Option<Ref<Unit>> {
+        fn spawn_unit(&mut self, s: &mut Store, r: Ref<Character>, class: Option<StrId>, post: SpawnPost, at: [f64; 3], yaw: Option<f64>) -> Option<Ref<Unit>> {
+            self.spawned = Some((post, at, yaw));
             let team = ch(s, r).team;
             Some(s.unit.insert(Unit { alive: true, team, class_name: class.unwrap(), ..Default::default() }))
         }
     }
+    #[test]
+    fn capture_restrictions_apply_to_named_posts_and_bots_only() {
+        use crate::battle::{posts::{self, Capturer}, regions};
+        let shape = regions::region_desc(crate::gen::RegionType::Sphere, None, Some(&[0.; 3]), [3., 0., 0.]);
+        let mut store = Store::default();
+        let [first, other] = std::array::from_fn(|_| {
+            let post = store.post.insert(Post {
+                active: true, capture: Some(regions::build_region(&shape)),
+                capture_time: 10., neutralize_time: 10., ..Default::default()
+            });
+            store.command_posts.posts.push(post);
+            post
+        });
+        let bot = Capturer { team: 2., bot: true, position: three::Vector3::default() };
+        let human = Capturer { bot: false, ..bot };
+        let ally = Capturer { team: 3., ..bot };
+        let mut yard = Yard::default();
+        posts::update_filtered(&mut store, 0.1, &[human, bot, ally], &mut yard, &[("first".into(), Some(first), 1 << 2)]);
+        let count = |r, team| store.post.get(r).unwrap().counts.get(&team).copied();
+        assert_eq!(count(first, 2.), Some(1.));
+        assert_eq!(count(first, 3.), Some(1.));
+        assert_eq!(count(other, 2.), Some(2.));
+        posts::update_filtered(&mut store, 0.1, &[bot], &mut yard, &[]);
+        assert_eq!(store.post.get(first).unwrap().counts.get(&2.), Some(&1.));
+    }
+
     struct Zero;
     impl Draws for Zero { fn next(&mut self) -> f64 { 0.0 } }
+
+    #[test]
+    fn space_transport_wave_uses_the_landed_point_or_falls_back_if_the_ship_left() {
+        for network in [false, true] {
+            for left in [false, true] {
+                let (mut s, mut strings) = (Store::default(), Strings::default());
+                let class = strings.intern_str("pilot");
+                s.spawning.teams = make_teams(8.);
+                s.spawning.teams[1].classes.push(SpawnClass { name: class, target: 1., hero: false });
+                let mut post = |name, point: [f64; 4]| s.post.insert(Post {
+                    name: strings.intern_str(name), active: true, team: 1.,
+                    ai: Some(PostAi { class_spawn_points: 1., class_spawn_world: vec![point], ..Default::default() }),
+                    ..Default::default()
+                });
+                let hangar = post("hangar", [0.; 4]);
+                let ship = post("space-transport-7", [11., 2., 900., 0.7]);
+                s.command_posts.posts.push(hangar);
+                let mut yard = Yard { transports: vec![(7, ship)], ..Default::default() };
+                let human = s.character.insert(Character { team: 1., human: true,
+                    spawn: Some(Spawn { timer: 0., ordinal: Some(-1.), wave: Some(1.), ..Default::default() }),
+                    ..Default::default() });
+                s.spawning.characters.push(human);
+                s.spawning.teams[1].characters.push(human);
+                prepare_runtime(&mut s, 2, 1);
+                let mut waves = Waves::new(10., 0.5, network, &Default::default());
+                on_human_ready_named(&mut s, human, HumanChoice { class_name: Some(class),
+                    post: Some(Some(SpawnPost::Post(ship))), ..Default::default() }, &strings, |_| None);
+                s.post.get_mut(ship).unwrap().active = !left;
+                let mut scratch = Scratch::default();
+                let due = waves.opens_in(&s, ch(&s, human)).unwrap().max(1);
+                for tick in 1..=due {
+                    waves.advance(&mut s);
+                    waves.update(&mut s, &strings, &mut yard, &mut Zero, &mut scratch, &[]);
+                    assert_eq!(yard.spawned.is_some(), tick == due);
+                }
+                let expected = if left { (SpawnPost::Post(hangar), [0.; 3], Some(0.)) }
+                    else { (SpawnPost::Post(ship), [11., 2., 900.], Some(0.7)) };
+                assert_eq!(yard.spawned, Some(expected), "network {network}, left {left}");
+            }
+        }
+    }
+
+    #[test]
+    fn scripted_bots_observe_the_live_limit_held_class_places_and_native_hero_awards() {
+        use crate::battle::rules::events::ScriptClass;
+        let (mut s, mut strings) = (Store::default(), Strings::default());
+        let scout = strings.intern_str("scout");
+        let champion = strings.intern_str("champion");
+        s.spawning.teams = make_teams(8.);
+        s.spawning.teams[1].classes.push(SpawnClass { name: scout, target: 2., hero: false });
+        let bot = insert(&mut s, 1., false, -1., scout, &mut strings).unwrap();
+        let mut waves = Waves::new(10., 0.25, true, &Default::default());
+        waves.class_limits[1] = vec![ClassLimit { minimum: 0, maximum: 1, points: 0 }];
+        let ordinary = Some(ScriptClass::Ordinary(0));
+        let hero = Some(ScriptClass::Hero(champion));
+        assert!(!waves.can_spawn_scripted(&s, 1, ordinary), "hold the last spot for a player");
+        assert!(!waves.can_spawn_scripted(&s, 1, Some(ScriptClass::Ordinary(1))));
+        waves.tick = ticks(OPENING_SECONDS);
+        assert!(waves.can_spawn_scripted(&s, 1, ordinary));
+        s.spawning.teams[1].classes[0].hero = true;
+        assert!(!waves.can_spawn_scripted(&s, 1, ordinary));
+        assert!(!waves.can_spawn_scripted(&s, 1, hero));
+        s.spawning.teams[1].classes[0].hero = false;
+        s.spawning.teams[1].hero_class = Some(champion);
+        assert!(!waves.can_spawn_scripted(&s, 1, hero));
+        s.spawning.teams[1].hero_class = None;
+        assert!(waves.can_spawn_scripted(&s, 1, hero));
+        let unit = s.unit.insert(crate::gen::Unit { class_name: scout, alive: true, ..Default::default() });
+        s.character.get_mut(bot).unwrap().unit = Some(unit);
+        assert!(!waves.can_spawn_scripted(&s, 1, ordinary), "the class is full");
+        waves.class_limits[1][0].maximum = 2;
+        assert!(waves.can_spawn_scripted(&s, 1, ordinary));
+        waves.live_bot_limit = Some(BotLimit { per_team: 1, unit_scale: 1. });
+        for pick in [ordinary, hero, None] {
+            assert!(!waves.can_spawn_scripted(&s, 1, pick));
+        }
+        waves.live_bot_limit = None;
+        s.unit.get_mut(unit).unwrap().hero = true;
+        assert!(!waves.can_spawn_scripted(&s, 1, hero), "only one live hero per team");
+    }
 
     #[test]
     fn battle_size_scales_the_ai_allowance_and_zero_disables_ordinary_bots() {
@@ -682,7 +992,7 @@ mod tests {
             let [fielded, reserve] = ["first", "second"].map(|name| {
                 let name = strings.intern_str(name);
                 let r = insert(&mut s, 1., false, -1., name, &mut strings).unwrap();
-                set_class(&mut s, r, 0., &strings, &mut Yard);
+                set_class(&mut s, r, 0., &strings, &mut Yard::default());
                 r
             });
             prepare_runtime(&mut s, 1, 2);
@@ -692,12 +1002,12 @@ mod tests {
             let mut retry = None;
             for tick in 1..=330 {
                 waves.advance(&mut s);
-                waves.update(&mut s, &strings, &mut Yard, &mut Zero, &mut scratch, &[]);
+                waves.update(&mut s, &strings, &mut Yard::default(), &mut Zero, &mut scratch, &[]);
                 if retry.is_none() && sp(ch(&s, reserve)).timer == 5. {
                     assert!(ch(&s, fielded).unit.is_some());
                     assert_eq!(waves.opens_in(&s, ch(&s, reserve)), Some(300));
                     retry = Some(tick + 300);
-                    on_death(&mut s, fielded, &mut Yard);
+                    on_death(&mut s, fielded, &mut Yard::default());
                 }
                 if let Some(due) = retry {
                     assert_eq!(ch(&s, reserve).unit.is_some(), tick >= due, "tick {tick}, network {network}");
@@ -738,12 +1048,29 @@ mod tests {
                 on_human_ready_named(&mut s, human, HumanChoice { class_name: Some(scout), post: Some(Some(SpawnPost::Post(gate))), ..Default::default() }, &strings, |_| None);
             }
             meanwhile(tick, &mut s, &strings, human);
-            waves.update(&mut s, &strings, &mut Yard, &mut Zero, &mut scratch, &[]);
+            waves.update(&mut s, &strings, &mut Yard::default(), &mut Zero, &mut scratch, &[]);
             if let Some(unit) = ch(&s, human).unit {
                 return (tick, s.unit.get(unit).unwrap().class_name, sp(ch(&s, human)).post);
             }
         }
         panic!("he never deployed");
+    }
+
+    #[test]
+    fn a_mission_can_deploy_the_player_before_the_enemy_has_a_post() {
+        let gate = deploys(|_, _, _, _| {});
+        let automatic = deploys(|tick, s, _, human| {
+            if tick == 500 { change_post(s, human, None); }
+        });
+        assert_eq!(automatic, gate);
+        let keep = deploys(|tick, s, _, human| {
+            if tick == 500 {
+                change_post(s, human, None);
+                s.post.get_mut(s.command_posts.posts[0]).unwrap().team = 0.;
+            }
+        });
+        assert_eq!((keep.0, keep.1), (gate.0, gate.1));
+        assert_ne!(keep.2, gate.2);
     }
 
     // What he chooses while he waits changes what he deploys as, never when.
@@ -827,7 +1154,7 @@ mod tests {
         let mut scratch = Scratch::default();
         for _ in 0..90 {
             waves.advance(&mut s);
-            waves.update(&mut s, &strings, &mut Yard, &mut Zero, &mut scratch, &scores);
+            waves.update(&mut s, &strings, &mut Yard::default(), &mut Zero, &mut scratch, &scores);
             if let Some(unit) = ch(&s, human).unit {
                 assert_eq!(waves.earlier(human), None, "forgotten once he has a body");
                 return (Some(s.unit.get(unit).unwrap().class_name), sp(ch(&s, human)).ready);

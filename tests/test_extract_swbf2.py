@@ -201,6 +201,50 @@ class ExtractSwbf2Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, f"{fnv1a('absent'):08x}.*volcanic"):
                 extract_swbf2._load_sky_subarchive("spa9", "absent")
 
+    def test_mod_posts_distinguish_disabled_capture_from_real_regions_and_truncated_names(self):
+        from extract_swbf2 import _mod_capture_regions
+
+        def post(region):
+            return {"name": "gate", "captureRegion": region, "properties": [["CaptureRegion", region]]}
+
+        posts = [post("gate_xxx"), post("xxx"), post("GateCaptur"), post("Missing"), post("wild_xxx")]
+        layer = {"regions": [{"name": "wild_XXX"}, {"name": "hillCapture"}],
+                 "commandPosts": [post("xxxx"), post("hillcaptur"), post("gate_capturxxxxx")]}
+        regions = [{"name": "XXX"}, {"name": "GateCapture"}]
+        with mock.patch("builtins.print") as log:
+            _mod_capture_regions("test", posts, regions, [layer])
+        self.assertEqual([p["captureRegion"] for p in posts], [None, "xxx", "GateCapture", "Missing", "wild_xxx"])
+        self.assertEqual([p["captureRegion"] for p in layer["commandPosts"]], [None, "hillCapture", None])
+        self.assertEqual(posts[0]["properties"], [["CaptureRegion", "gate_xxx"]])
+        self.assertEqual(log.call_count, 5)
+
+    def test_mod_animation_keeps_valid_bindings_and_reports_a_broken_duplicate(self):
+        from extract_swbf2 import _omit_unresolved_duplicate_bindings
+
+        def binding(clip, obj="dish"):
+            return {"clip": clip, "object": obj}
+
+        base = {"clips": {"Turn": {}}, "groups": {
+            "scan": {"bindings": [binding("turn"), binding("trun", "DISH"), binding("raise"),
+                                  binding("absent", "tower")]},
+            "other": {"bindings": [binding("absent")]},
+        }}
+        layer = {"clips": {"Raise": {}}, "groups": {
+            "lift": {"bindings": [binding("turn"), binding("raise")]},
+        }}
+        with mock.patch("builtins.print") as log:
+            _omit_unresolved_duplicate_bindings("test", [base, layer])
+        self.assertEqual(base["groups"]["scan"]["bindings"],
+                         [binding("turn"), binding("raise"), binding("absent", "tower")])
+        self.assertEqual(base["groups"]["other"]["bindings"], [binding("absent")])
+        self.assertEqual(layer["groups"]["lift"]["bindings"], [binding("turn"), binding("raise")])
+        log.assert_called_once()
+        self.assertIn("trun", log.call_args.args[0])
+
+    def test_block_animation_blend_spelling_uses_the_standard_clip_transition(self):
+        self.assertEqual(zero_swbf2.COMBO_KEYS[0x30abef46], "BlendTimeTo")
+        self.assertEqual(zero_swbf2.COMBO_KEYS[fnv1a("BlendTimeTo")], "BlendTimeTo")
+
     def test_combo_state_timing_uses_this_hero_and_lists_missing_animations(self):
         from extract_swbf2 import _combo_bindings
         from zero_hash import crc
@@ -250,8 +294,46 @@ class ExtractSwbf2Tests(unittest.TestCase):
         self.assertEqual(a["blades"][0]["trailColor"], [9, 18, 32, 71])
         self.assertEqual(b["attachment"], {"name": "thumb", "skeleton": "hand", **joint})
         self.assertEqual([(e["socket"], e["texture"], e["width"]) for e in b["blades"]], [("c", "Mint", 0.031)])
+        # A hilt without the named point (a mod's model) sends its blade from the hilt's own root.
+        _, moved = saber_hilts(weapon, hand, animation, rigs, {**rigs, "cup": rigs["bar"]}, images)
+        self.assertEqual([e["transform"] for e in moved["blades"]], [turn])
+        self.assertEqual(moved["blades"][0]["unresolvedSocket"], "c")
+        self.assertNotIn("unresolvedSocket", b["blades"][0])
+        # A different hilt's hp_fire is not evidence that it replaces point C.
+        replacement = {"names": ["hp_fire", "root"], "model": [turn, IDENTITY], "parents": ["root", ""]}
+        _, moved = saber_hilts(weapon, hand, animation, rigs, {**rigs, "cup": replacement}, images)
+        self.assertEqual(moved["blades"][0]["transform"], IDENTITY)
+        ambiguous = {**replacement, "parents": ["", ""]}
+        kept, = saber_hilts(weapon, hand, animation, rigs, {**rigs, "cup": ambiguous}, images)
+        self.assertEqual(kept, a)
         with self.assertRaisesRegex(ValueError, "foil: missing hilt socket cup/c"):
             saber_hilts(weapon, hand, animation, rigs, {**rigs, "cup": rigs["bar"]}, images)
+
+    def test_a_saber_can_mount_on_the_rig_named_only_by_the_animation_bank(self):
+        from extract_swbf2 import _attachment_rig
+        from zero_hash import crc
+        from zero_saber import saber_hilts
+        from xform import IDENTITY
+
+        mount = {"boneCrc": f"{crc('hp_weapons'):08x}", "parentCrc": f"{crc('bone_r_hand'):08x}",
+                 "position": [0, 1, 0], "rotation": [0, 0, 0, 1]}
+        rigs = {"duelist": {"name": "duelist", "joints": [mount]}, "other": {"name": "other", "joints": []}}
+        mesh = {"names": ["bone_r_hand"], "parents": ["wrist"], "local": [IDENTITY]}
+        hilts = {"foil": {"names": ["hp_fire"], "model": [IDENTITY]}}
+        weapon = {"class": "blade", "properties": [("GeometryName", "foil"), ("LightSaberTexture", "green")]}
+        images = {"green": (1, 1, bytes([0, 255, 0, 255]))}
+        rig = _attachment_rig({"AnimationName": "Duelist"}, rigs)
+        hilt, = saber_hilts(weapon, mesh, rig, hilts, hilts, images)
+        self.assertEqual(hilt["attachment"], {"name": "hp_weapons", "skeleton": "duelist", **mount})
+        explicit = _attachment_rig({"SkeletonName": "Other", "AnimationName": "Duelist"}, rigs)
+        with self.assertRaisesRegex(ValueError, "missing actor attachment hp_weapons"):
+            saber_hilts(weapon, mesh, explicit, hilts, hilts, images)
+
+    def test_melee_weapon_can_clear_an_inherited_trail_color(self):
+        from zero_saber import _fire_points
+        props = [("LightSaberTrailColor", "0 0 255 80"), ("LightSaberTrailColor", "clear")]
+        (_, _, _, blade), = _fire_points(props)
+        self.assertEqual(blade["trailColor"], [0, 0, 0, 0])
 
     def test_fire_points_without_a_blade_texture_are_damage_edges_of_their_own(self):
         from zero_hash import crc
@@ -478,6 +560,98 @@ class ExtractSwbf2Tests(unittest.TestCase):
             for key, expected in (("tint", (1, 0, 0, 1)), ("lit", (0, 1, 0, 1)),
                                   ("tangent", (1, 0, 0)), ("binormal", (0, 0, 1))):
                 self.assertEqual(struct.unpack_from(f"<{len(expected)}f", attrs, part["vertexStreams"][key]), expected)
+
+    def test_extract_map_loads_the_other_worlds_a_mods_missions_read_beside_its_own(self):
+        """A mod's "qq12" fought in the game's QQQ\\qq8.lvl, its missions also reading their add-on's
+        QQ9\\extra.lvl, whose layer shares a name with one of qq8's and whose other layer nobody asks for."""
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp) / "SWBF2/GameData/data/_lvl_pc"
+            own = Path(tmp) / "mods/pack/QQ9/data/_LVL_PC"
+            out = Path(tmp) / "out"
+            write(game / "core.lvl", locl_archive(english={"entity.all.hero_test": "Test Hero"}))
+            write(game / "common.lvl", ucfb())
+            write(game / "ingame.lvl", ucfb())
+            import zlib
+            from test_scripts2 import body, script
+            write(own / "mission.lvl", ucfb(script("qq12g_ass", body("loom")), script("qq12g_ctf", body("weft"))))
+
+            def graph(label):
+                def hub(x):
+                    return struct.pack("<16s4f8B5x", label, x, 0, 0, 2, 0, *([255] * 7))
+
+                nodes = chunk(b"NODE", hub(0) + hub(1))
+                arc = chunk(b"ARCS", struct.pack("<16sBBII", label, 0, 1, 1, 0))
+                plan = chunk(b"plan", chunk(b"INFO", struct.pack("<HHH", 2, 1, 5)) + nodes + arc)
+                packed = zlib.compress(label)
+                groups = struct.pack("<BBBI2I", 1, 1, 1, fnv1a(label.decode()), len(label), len(packed))
+                return plan + chunk(b"plnp", groups + packed)
+
+            hull = _make_entc("qq_hull", "prop", [("GeometryName", "qq_hull")])
+            post = _make_entc("qq_cp", "commandpost", [("GeometryName", "qq_hull")])
+
+            def world(name, *items):
+                return chunk(b"wrld", chunk(b"NAME", name.encode() + b"\x00") + b"".join(items))
+            write(game / "qqq/qq8.lvl", ucfb(
+                _make_tex("hull_tex"), _make_modl_swbf2("qq_hull", "hull_tex"), hull, post,
+                world("qq8", _make_inst("qq_hull", "near_hull", (10.0, 0.0, 0.0))),
+                graph(b"base"),
+                lvl("qq8_ass", graph(b"primary"), world("qq8_ass", _make_inst("qq_cp", "cp1", (0.0, 0.0, 5.0)))),
+            ))
+            write(own / "QQ9/extra.lvl", ucfb(
+                world("extra", _make_inst("qq_hull", "far_hull", (400.0, 0.0, 0.0))),
+                graph(b"other"),
+                lvl("qq8_ass", graph(b"secondary"), world("qq8_ass", _make_inst("qq_cp", "cp2", (400.0, 0.0, 5.0)))),
+                lvl("nobody_asks", world("unrelated", _make_inst("qq_hull", "odd_hull", (0.0, 90.0, 0.0)))),
+            ))
+            plan = {"qq12": {"worlds": [{"read": "qqq/qq8.lvl", "path": str(game / "qqq/qq8.lvl"), "key": None},
+                                        {"read": "dc:qq9/extra.lvl", "path": str(own / "QQ9/extra.lvl"),
+                                         "key": "world.qq9.extra"}],
+                             "sky": None, "mission": str(own / "mission.lvl")}}
+            write(Path(tmp) / "worlds.json", json.dumps(plan).encode())
+            manifest = {"script": "qq12g_ass", "calls": [
+                {"name": "ReadDataFile", "args": ["QQQ\\qq8.lvl", "qq8_ass"]},
+                {"name": "ReadDataFile", "args": ["dc:QQ9\\extra.lvl", "qq8_ass", "extra_gone"]},
+            ]}
+
+            reverse = {"script": "qq12g_ctf", "calls": list(reversed(manifest["calls"]))}
+            import extract_swbf2
+            import extract as extract_mod
+            import zero_addon
+            env = {"BFE_FAMILY": "swbf2", zero_addon.MOD_WORLDS: str(Path(tmp) / "worlds.json")}
+            try:
+                with mock.patch.dict(os.environ, env), \
+                     mock.patch.object(extract_swbf2, "GAME", game), \
+                     mock.patch.object(extract_swbf2, "PUBLIC", out), \
+                     mock.patch.object(extract_mod, "GAME", game), \
+                     mock.patch.object(extract_mod, "PUBLIC", out):
+                    extract_swbf2.extract_map_swbf2("qq12", [], manifests=[manifest, reverse])
+            finally:
+                zero_addon._MOD_WORLDS.clear()
+
+            mj = json.loads((out / "maps/qq12/map.json").read_text())
+            layers = mj["layers"]
+            self.assertEqual(sorted(layers), ["qq8_ass", "world.qq9.extra", "world.qq9.extra.qq8_ass"])
+            self.assertEqual([i["name"] for i in layers["world.qq9.extra"]["instances"]], ["far_hull"])
+            self.assertEqual([p["name"] for p in layers["world.qq9.extra.qq8_ass"]["commandPosts"]], ["cp2"])
+            self.assertEqual([p["name"] for p in layers["qq8_ass"]["commandPosts"]], ["cp1"])
+            self.assertEqual(mj["layerIndex"], {f"{fnv1a('qq8_ass'):08x}": "qq8_ass"})
+            self.assertEqual(mj["missions"]["qq12g_ass"]["layers"],
+                             ["qq8_ass", "world.qq9.extra", "world.qq9.extra.qq8_ass"])
+
+
+            self.assertEqual(mj["missions"]["qq12g_ass"]["planningOrder"],
+                             [None, "qq8_ass", "world.qq9.extra", "world.qq9.extra.qq8_ass"])
+            self.assertEqual(mj["missions"]["qq12g_ctf"]["planningOrder"],
+                             ["world.qq9.extra", "world.qq9.extra.qq8_ass", None, "qq8_ass"])
+            paths = set()
+            for name, scope in [("base", mj), ("primary", layers["qq8_ass"]), ("other", layers["world.qq9.extra"]),
+                                ("secondary", layers["world.qq9.extra.qq8_ass"])]:
+                self.assertEqual(scope["plan"]["arcs"][0]["name"], name)
+                groups = scope["planningGroups"]
+                self.assertEqual(groups["connectionHashes"], [f"{fnv1a(name):08x}"])
+                paths.add(groups["data"])
+                self.assertEqual(zlib.decompress((out / "maps/qq12" / groups["data"]).read_bytes()), name.encode())
+            self.assertEqual(len(paths), 4)
 
     def test_extract_side_resolves_2005_inheritance_and_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:

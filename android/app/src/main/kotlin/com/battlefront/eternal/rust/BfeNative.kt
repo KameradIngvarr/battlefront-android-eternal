@@ -23,6 +23,7 @@ object BfeNative {
     const val ACTION_BLOCK = 13
     const val ACTION_HERO_ACCEPT = 14
     const val ACTION_HERO_DECLINE = 15
+    const val ACTION_MAP = 16
 
     const val UI_REQ_NONE = 0
     const val UI_REQ_IMPORT_PACK = 1
@@ -48,6 +49,7 @@ object BfeNative {
     external fun nativeSetTouchAimAssist(enabled: Boolean)
     external fun nativeGameplayLook(dx: Float, dy: Float)
     external fun nativeGameplayAction(actionCode: Int, down: Boolean)
+    external fun nativeIsMapTouch(x: Float, y: Float): Boolean
     external fun nativeIsInGameplay(): Boolean
     external fun nativeTouchContext(): Int
     external fun nativeGetHeroOffer(): String

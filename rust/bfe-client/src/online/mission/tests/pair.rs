@@ -442,7 +442,7 @@ impl Judge {
     /// for the 2005 HUD: ticks with a hit marker, with a critical one, with a
     /// power lock, the lock values, and kills by an unmanned ship gun.
     fn shown(&self) -> [usize; 5] {
-        let marked = |critical: bool| self.local.values().filter(|l| l.fields.get("hit_marker").is_some_and(|m| m.ends_with(&format!(", {critical}))")))).count();
+        let marked = |critical: bool| self.local.values().filter(|l| l.fields.get("hit_marker").is_some_and(|m| m.contains(&format!("critical: {critical}")))).count();
         let locked = self.local.values().filter(|l| l.lock.is_some()).count();
         let targets = self.local.values().filter_map(|l| l.fields.get("locked")).filter(|l| *l != "None").collect::<std::collections::BTreeSet<_>>().len();
         let guns = self.local.values().flat_map(|l| &l.notices)
@@ -657,10 +657,144 @@ fn an_online_client_observes_what_the_local_world_shows_in_the_launcher_alive_an
     judge.verdict(300);
 }
 
+#[test]
+fn the_local_view_shows_a_new_soldier_on_the_tick_he_spawns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = common::minimal_content_dir(dir.path());
+    common::invented_mission(&GameFamily::Swbf2.content_dir(&root), &["cw"]);
+    let mut pair = Pair::start(&root, "?map=swbf2/yard&side=rep&ai=off&seed=1&mode=eli", "yard");
+    for _ in 0..60 { pair.turn(&[], vec![]); }
+    let place = pair.host.context.owned(|w| w.probe_place_named("One")).unwrap().unwrap();
+    let classes = pair.host.registry_descriptor["classes"].as_array().unwrap();
+    let class = classes.iter().find(|entry| entry[1].as_str() == Some(pair.class.as_str())).unwrap()[0].as_u64().unwrap() as u16;
+    pair.turn(&[], vec![(3, [class.to_le_bytes(), 0u16.to_le_bytes()].concat())]);
+    for _ in 0..120 {
+        if let Some(soldier) = pair.host.context.owned(|w| w.probe_soldier(place)).unwrap() {
+            let view = &pair.history.as_ref().unwrap().current;
+            let body = view.bodies.iter().find(|b| b.human && b.alive && b.life.generation == soldier.generation as u32)
+                .expect("the soldier is visible before his first movement step");
+            assert_eq!(body.now.position, [soldier.position[0] as f32, soldier.position[2] as f32]);
+            assert_eq!(body.now.energy, body.max_energy);
+            assert!(!body.guarding);
+            return;
+        }
+        pair.turn(&[], vec![]);
+    }
+    panic!("the soldier never deployed");
+}
+
+#[test]
+fn scripted_max_health_follows_own_body_and_power_lock_until_respawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = common::minimal_content_dir(dir.path());
+    common::invented_mission(&GameFamily::Swbf2.content_dir(&root), &["cw"]);
+    let mut pair = Pair::start(&root, "?map=swbf2/yard&side=rep&ai=off&seed=1&mode=eli", "yard");
+    for _ in 0..12 { pair.turn(&[], vec![]); }
+
+    // The own correction is newer than the shared soldier record. Both
+    // soldiers have a script-assigned maximum on their current lives.
+    let receiver = &mut pair.receiver;
+    receiver.own.alive = true;
+    receiver.own.id = 45.;
+    receiver.own.generation = 7.;
+    receiver.own.health = 2000.;
+    receiver.own.power_lock = Some((44, 2));
+    let soldier = |slot, life, health| {
+        let mut row = [0.; r::STRIDE];
+        row[r::KIND] = f64::from(k::SOLDIER);
+        row[r::ID] = f64::from(slot);
+        row[r::GENERATION] = f64::from(life);
+        row[r::CLASS_ID] = 1.;
+        row[r::HEALTH] = health;
+        row
+    };
+    for (slot, life, health) in [(44, 2, 2000.), (45, 7, 1900.)] {
+        receiver.set_test_row(slot as usize, soldier(slot, life, health));
+        receiver.insert_swbf2_max_health(slot, life, 4000);
+    }
+    receiver.observe_mission(&pair.panel, &pair.replay);
+    let view = receiver.mission_view.as_deref().unwrap();
+    for slot in [44, 45] {
+        let body = view.bodies.iter().find(|b| b.life.slot == slot).unwrap();
+        assert_eq!((body.now.health, body.max_health), (2000., 4000.));
+    }
+    let locked = view.locked.unwrap();
+    assert_eq!((locked.now.health, locked.max_health), (2000., 4000.));
+
+    // Reuse the target's slot without a fresh override. The test panel
+    // supplies a class maximum of one for every class.
+    receiver.set_test_row(44, soldier(44, 3, 1.));
+    receiver.own.power_lock = Some((44, 3));
+    receiver.observe_mission(&pair.panel, &pair.replay);
+    let view = receiver.mission_view.as_deref().unwrap();
+    assert_eq!(view.bodies.iter().find(|b| b.life.slot == 44).unwrap().max_health, 1.);
+    assert_eq!(view.locked.unwrap().max_health, 1.);
+}
+
+#[test]
+fn a_zero_health_snapshot_keeps_a_living_soldier_and_his_name_until_death() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = common::minimal_content_dir(dir.path());
+    common::invented_mission(&GameFamily::Swbf2.content_dir(&root), &["cw"]);
+    let mut pair = Pair::start(&root, "?map=swbf2/yard&side=rep&ai=off&seed=1&mode=eli", "yard");
+    for _ in 0..12 { pair.turn(&[], vec![]); }
+
+    // A fraction of a point and a corpse both have zero health in a shared snapshot.
+    for (kind, slot, states) in [
+        (k::SOLDIER, 44, [(0., 0., true), (6., 0., true), (7., 0., false), (8., 0., false)]),
+        (k::DROIDEKA, 45, [(0., 0., true), (0., 1., false), (7., 0., false), (7., 1., false)]),
+    ] {
+        pair.panel.units.insert(slot, (2, 1));
+        for (state, dead, alive) in states {
+            let mut row = [0.; r::STRIDE];
+            row[r::KIND] = f64::from(kind);
+            row[r::ID] = f64::from(slot);
+            row[r::GENERATION] = 2.;
+            row[r::STATE] = state;
+            row[r::DEAD] = dead;
+            pair.receiver.set_test_row(slot as usize, row);
+            pair.receiver.observe_mission(&pair.panel, &pair.replay);
+            let view = pair.receiver.mission_view.as_deref().unwrap();
+            let body = view.bodies.iter().find(|body| body.life.slot == slot).unwrap();
+            assert_eq!((body.now.health, body.alive), (0., alive), "kind {kind}, state {state}, dead {dead}");
+            assert_eq!(view.name_points.iter().any(|name| name.life == body.life), alive);
+        }
+    }
+}
+
 /// The prepared 2005 content's root (`BFE_SWBF2_PREPARED` names its `swbf2/.content`).
 fn prepared_root() -> std::path::PathBuf {
     let prepared = std::path::PathBuf::from(std::env::var_os("BFE_SWBF2_PREPARED").expect("BFE_SWBF2_PREPARED"));
     prepared.parent().and_then(std::path::Path::parent).expect("BFE_SWBF2_PREPARED names <root>/swbf2/.content").to_path_buf()
+}
+
+#[test]
+#[ignore = "requires BFE_SWBF2_PREPARED"]
+fn coruscant_rifle_hits_mark_enemies_in_both_views() {
+    let query = "?map=swbf2/cor1&side=rep&era=cw&mode=con&seed=1&unit=rep_inf_ep3_rifleman";
+    let mut pair = Pair::start(&prepared_root(), query, "cor1");
+    for _ in 0..120 {
+        pair.turn(&[], vec![]);
+    }
+    let classes = pair.host.registry_descriptor["classes"].as_array().unwrap();
+    let class = classes.iter().find(|entry| entry[1].as_str() == Some(pair.class.as_str())).unwrap()[0].as_u64().unwrap() as u16;
+    pair.turn(&[], vec![(3, [class.to_le_bytes(), 0u16.to_le_bytes()].concat())]);
+    let mut fighter = Fighter::default();
+    let mut seen = std::collections::BTreeMap::new();
+    for tick in 0..3600 {
+        pair.act(&fight(&pair, &mut fighter, tick));
+        if let Some(hit) = pair.history.as_ref().unwrap().current.hit_marker {
+            seen.insert(hit.tick, hit);
+        }
+        if let Some(hit) = pair.receiver.mission_view.as_deref().and_then(|v| v.hit_marker) {
+            if hit.relation == bfe_battle_ui::battle2::AimRelation::Enemy && seen.contains_key(&hit.tick) {
+                assert_eq!(seen[&hit.tick], hit);
+                eprintln!("Coruscant confirmed {hit:?}");
+                return;
+            }
+        }
+    }
+    panic!("no matching enemy hit for {}: {seen:?}", pair.class);
 }
 
 // Mos Eisley's hero battle with its bots: a hero in the launcher, alive and
@@ -798,12 +932,57 @@ fn an_online_empire_player_starts_on_hoth_before_and_after_step_one() {
 // A hosted ground battle with hulls and its bots, one client in the launcher: what reaches the client of each hull
 // the server's world has (its row and its place), of the seats its bots hold (the soldiers' seat fields) and of a
 // hull's life. One `ONLINE` line says how many of each the server had and the client saw, tick by tick at the end.
+// Read the two registries independently. The ordinary server query omits the
+// selected unit and script that a developer rotation can supply explicitly.
+fn assert_join_registry(host: &NativeWorldHost, bare: &str) {
+    let content_query = bfe_family::swbf2::content_query(&host.query, bare).unwrap();
+    let textures = crate::scene::TextureOptions { compressed: false, max_size: 4096, capabilities: 0 };
+    let folder = GameFamily::Swbf2.content_dir(&prepared_root());
+    let content = crate::scene::Scene::online_content_swbf2(&folder, bare, &content_query, textures, None).unwrap();
+    let defs = content.defs().unwrap();
+    let client = crate::online::replicas::registry_descriptor(&defs.registry, GameFamily::Swbf2);
+    fn differences(server: &serde_json::Value, client: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+        use serde_json::Value::{Array, Object};
+        match (server, client) {
+            (Object(a), Object(b)) => {
+                for key in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
+                    match (a.get(key), b.get(key)) {
+                        (Some(x), Some(y)) => differences(x, y, &format!("{path}/{key}"), out),
+                        (Some(_), None) => out.push(format!("{path}/{key}: server only")),
+                        _ => out.push(format!("{path}/{key}: client only")),
+                    }
+                }
+            }
+            (Array(a), Array(b)) => {
+                if a.len() != b.len() { out.push(format!("{path}: {} entries on the server, {} on the client", a.len(), b.len())); }
+                for (i, (x, y)) in a.iter().zip(b).enumerate() { differences(x, y, &format!("{path}[{i}]"), out); }
+            }
+            (a, b) if a != b => out.push(format!("{path}: server {a} client {b}")),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    differences(&host.registry_descriptor, &client, "", &mut out);
+    out.truncate(24);
+    assert!(out.is_empty(), "{}: {}", host.query, out.join(" | "));
+}
+
+#[test]
+#[ignore = "requires BFE_SWBF2_PREPARED (a folder's prepared swbf2/.content)"]
+fn dedicated_mission_query_matches_the_joining_clients_registry() {
+    let bare = std::env::var("BFE_ONLINE_MAP").unwrap_or_else(|_| "kas2".into());
+    let mode = std::env::var("BFE_ONLINE_MODE").unwrap_or_else(|_| "con".into());
+    let era = std::env::var("BFE_ONLINE_ERA").unwrap_or_else(|_| "cw".into());
+    let side = if era == "cw" { "rep" } else { "all" };
+    let query = format!("?map=swbf2/{bare}&side={side}&ai=classic&seed=1&mode={mode}&heroes=1");
+    let host = NativeWorldHost::load_battle(&prepared_root(), GameFamily::Swbf2, &query, 1, OPEN).unwrap();
+    assert_join_registry(&host, &bare);
+}
+
 #[test]
 #[ignore = "requires BFE_SWBF2_PREPARED (a folder's prepared swbf2/.content)"]
 fn an_online_client_is_shown_the_hulls_their_seats_and_a_boarded_bot() {
     use bfe_sim::world::admit::{mission::{MissionPreferences, MissionSelection}, Bots, Options};
-    // The released server hosts only the hero assault and the space assault through a mission's own admission, and
-    // no mission with ground craft is one of them: the hull battle is hosted as a developer's rotation hosts it.
     let (bare, mode, era) = (std::env::var("BFE_ONLINE_MAP").unwrap_or_else(|_| "kas2".into()),
         std::env::var("BFE_ONLINE_MODE").unwrap_or_else(|_| "con".into()), std::env::var("BFE_ONLINE_ERA").unwrap_or_else(|_| "cw".into()));
     let options = Options { family: GameFamily::Swbf2, map: bare.clone(), mode: mode.clone(), side: if era == "cw" { "rep" } else { "all" }.into(), seed: 1,
@@ -812,43 +991,7 @@ fn an_online_client_is_shown_the_hulls_their_seats_and_a_boarded_bot() {
     let content = std::path::PathBuf::from(std::env::var_os("BFE_SWBF2_PREPARED").expect("BFE_SWBF2_PREPARED"));
     let host = NativeWorldHost::developer_mission(&content, &options, &selection, MissionPreferences { bots_per_team: Some(8), ..Default::default() }, 1).unwrap();
     let query = host.query.clone();
-    // The client makes its registry from the content it loads for the same battle: where it differs from the
-    // server's, the join is refused ("entity content/input registry mismatch"), and what differs is said.
-    {
-        let content_query = bfe_family::swbf2::content_query(&query, &bare).unwrap();
-        let textures = crate::scene::TextureOptions { compressed: false, max_size: 4096, capabilities: 0 };
-        let folder = GameFamily::Swbf2.content_dir(&prepared_root());
-        let content = crate::scene::Scene::online_content_swbf2(&folder, &bare, &content_query, textures, None).unwrap();
-        let defs = content.defs().unwrap();
-        let client = crate::online::replicas::registry_descriptor(&defs.registry, GameFamily::Swbf2);
-        fn differences(server: &serde_json::Value, client: &serde_json::Value, path: &str, out: &mut Vec<String>) {
-            use serde_json::Value::{Array, Object};
-            match (server, client) {
-                (Object(a), Object(b)) => {
-                    for key in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
-                        match (a.get(key), b.get(key)) {
-                            (Some(x), Some(y)) => differences(x, y, &format!("{path}/{key}"), out),
-                            (Some(_), None) => out.push(format!("{path}/{key}: server only")),
-                            _ => out.push(format!("{path}/{key}: client only")),
-                        }
-                    }
-                }
-                (Array(a), Array(b)) => {
-                    if a.len() != b.len() { out.push(format!("{path}: {} entries on the server, {} on the client", a.len(), b.len())); }
-                    for (i, (x, y)) in a.iter().zip(b).enumerate() { differences(x, y, &format!("{path}[{i}]"), out); }
-                }
-                (a, b) if a != b => out.push(format!("{path}: server {a} client {b}")),
-                _ => {}
-            }
-        }
-        let mut out = Vec::new();
-        differences(&host.registry_descriptor, &client, "", &mut out);
-        out.truncate(24);
-        println!("REGISTRY differences: {}", out.join(" | "));
-        // The client puts the map's craft on their pads for the factions the mission's load scripts name, as the
-        // server's admission does: the two registries are one.
-        assert!(out.is_empty(), "the client's registry is the server's");
-    }
+    assert_join_registry(&host, &bare);
     let mut pair = Pair::join_as(host, &prepared_root(), &query, &bare, 1000., false);
     let (mut server_hulls, mut client_hulls, mut matched, mut server_seats, mut client_seats, mut seated_matched) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     let (mut most_server_seats, mut most_client_seats, mut worst_place) = (0u32, 0u32, 0.0_f64);

@@ -550,6 +550,7 @@ mod tests {
                 far: false,
                 texture: None,
                 bump: None,
+                detail: None,
                 record: serde_json::Value::Null,
             },
         }

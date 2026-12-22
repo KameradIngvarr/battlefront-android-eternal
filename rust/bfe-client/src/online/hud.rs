@@ -1,6 +1,6 @@
 //! Battle HUD admission and raw network facts. HudModel retains all display
 //! clocks, panel fills, colours, text layout, radar and interface geometry.
-use super::{receiver::Receiver, replay::Replay};
+use super::{hud_target::Hovered, mission::Panel, receiver::Receiver, replay::Replay};
 use crate::render_bridge::Bridge;
 use bfe_content_native::{loader::authored_json, BattleContent};
 use bfe_presentation::network_layout::{net_kind as k, net_record as r};
@@ -140,6 +140,9 @@ pub fn post_change_line(strings: &HashMap<String, String>, change: &PostChange, 
 
 #[derive(Clone, Debug)]
 pub struct HudPostMeta {
+    /// The large chart prints the authored HUD index, or the zero-based
+    /// mission order when the post opts in without assigning a number.
+    pub map_number: Option<u32>,
     pub id: usize,
     pub name: String,
     pub display_name: String,
@@ -151,6 +154,16 @@ pub struct HudPostMeta {
     /// It names a spawn path or spawn points (a post its team spawns at). The one shipped 2005 post a change could
     /// be asked at without one is Endor's bunker panel (a SwitchClassRadius, no capture region, no spawn path).
     pub spawnable: bool,
+}
+
+/// A space transport has a permanent registry identity, but only appears on
+/// the launcher's map when its live fighter record offers a spawn point.
+pub(crate) struct SpacePost {
+    pub slot: usize,
+    pub id: usize,
+    pub name: String,
+    pub label_key: String,
+    pub label: String,
 }
 
 /// Decoded `Summaries::own` (`SCHEMA == 3.`) record for the local player's spawn screen state.
@@ -170,10 +183,66 @@ pub struct HudOwnSummary {
     pub ended: bool,
     pub dead_time: f64,
     pub post_count: usize,
-    pub posts: [u16; 32],
+    /// The full wire eligibility list, including transports after the fixed posts.
+    pub posts: [u16; 64],
     pub class_count: usize,
     pub classes: [u16; 32],
     pub slot: u8,
+}
+
+impl HudOwnSummary {
+    /// The schema 3 summary has a 24-byte header followed by optional
+    /// pending requests, the player's eligible posts and classes, and slot.
+    pub(crate) fn read(&mut self, bytes: &[u8]) {
+        if bytes.len() < 24 { return; }
+        self.valid = true;
+        self.unit_id = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        self.generation = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        self.team = bytes[8];
+        self.phase = bytes[9];
+        self.class_id = u16::from_le_bytes([bytes[10], bytes[11]]);
+        self.post_id = u16::from_le_bytes([bytes[12], bytes[13]]);
+        (self.spawned_once, self.spawn_protected) =
+            decode_own_spawn_flags(bytes[14]);
+        self.ended = bytes[15] != 0;
+        self.dead_time = f64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let mut at = 24usize;
+        // Pending requests carry class and post. Auto-spawn also carries the team.
+        for size in [4, 5] {
+            if let Some(&present) = bytes.get(at) {
+                at += 1 + if present != 0 { size } else { 0 };
+            }
+        }
+        if let Some(&pcount) = bytes.get(at) {
+            at += 1;
+            let n = (pcount as usize).min(self.posts.len()).min(bytes.len().saturating_sub(at) / 2);
+            self.post_count = n;
+            for i in 0..n {
+                self.posts[i] =
+                    u16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]);
+            }
+            at += (pcount as usize) * 2;
+        }
+        if let Some(&ccount) = bytes.get(at) {
+            at += 1;
+            let n = (ccount as usize).min(self.classes.len()).min(bytes.len().saturating_sub(at) / 2);
+            self.class_count = n;
+            for i in 0..n {
+                self.classes[i] =
+                    u16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]);
+            }
+            at += (ccount as usize) * 2;
+        }
+        if let Some(&slot) = bytes.get(at) {
+            self.slot = slot;
+        }
+    }
+
+    /// A missing list means the team is being previewed. An empty list
+    /// means the authority has closed every post for this player.
+    pub(crate) fn listed_posts(&self, team: u8) -> Option<&[u16]> {
+        (self.valid && self.team == team).then(|| &self.posts[..self.post_count.min(self.posts.len())])
+    }
 }
 
 impl Default for HudOwnSummary {
@@ -191,7 +260,7 @@ impl Default for HudOwnSummary {
             ended: false,
             dead_time: 0.0,
             post_count: 0,
-            posts: [0; 32],
+            posts: [0; 64],
             class_count: 0,
             classes: [0; 32],
             slot: 0,
@@ -285,6 +354,17 @@ impl Post {
         self.row[P::ACTIVE]!=0.&&self.region.as_ref().is_some_and(|region|bfe_sim::vehicles::native::in_region(region,&three::Vector3::new(at[0],at[1],at[2])))
     }
 }
+
+/// Team previews can precede the player's own eligibility list. A 2005
+/// walker needs authored chassis points even then. The 2004 game gets
+/// its command vehicles' points separately from the mission.
+fn mobile_spawn_class(family: bfe_family::GameFamily, class: &bfe_content::Value) -> bool {
+    use bfe_content::Value as V;
+    matches!(class.get("base").and_then(V::as_str), Some("commandwalker" | "commandhover"))
+        && (family == bfe_family::GameFamily::Swbf1 || class.get("commandPost")
+            .and_then(|post| post.get("spawnPoints")).and_then(V::as_array).is_some_and(|points| !points.is_empty()))
+}
+
 // PlayerCombat.updateHud uses the mounted object's authored health/icon;
 // vehicle seats also name their position independently of their weapons.
 /// The most seats the 2005 screens chart for one hull.
@@ -317,6 +397,16 @@ pub(crate) struct SeatWeapon {
     pub reload_time: f64,
     pub charging: bool,
     pub charge: f64,
+}
+
+/// The 2005 droid's instruments take over while the soldier stays in the world.
+pub(crate) struct ReconHud {
+    pub remote: (u16, u32, usize),
+    pub position: [f32; 2],
+    pub yaw: f32,
+    pub health: f32,
+    pub max_health: f32,
+    pub weapons: [Option<SeatWeapon>; 2],
 }
 
 /// The seat of a ground hull the player holds (see [`Hud::ground_seat`]).
@@ -378,6 +468,7 @@ pub struct Prepared {
     class_meta: Vec<HudClassMeta>,
     jet_threshold: Vec<f32>,
     post_meta: Vec<HudPostMeta>,
+    space_posts: Vec<SpacePost>,
     record_names: RecordNames,
     feed: super::hud_feed::Tables,
     team_names: [String; 8],
@@ -401,8 +492,40 @@ pub struct Prepared {
 #[derive(Clone, Copy)]
 pub struct Aim {
     pub point: [f64; 3],
-    pub project_x: bool,
+    pub horizontal: AimHorizontal,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AimHorizontal {
+    Center,
+    Point,
+    Sight([f64; 3]),
+}
+
+impl Aim {
+    pub fn new(point: [f64; 3], project_x: bool) -> Self {
+        let horizontal = if project_x { AimHorizontal::Point } else { AimHorizontal::Center };
+        Self { point, horizontal }
+    }
+
+    fn anchor(self, view: &crate::scene::View) -> Option<[f64; 2]> {
+        let [point_x, y] = aim_anchor(view, self.point)?;
+        let x = match self.horizontal {
+            AimHorizontal::Center => MOUNTED_RETICLE[0],
+            AimHorizontal::Point => point_x,
+            AimHorizontal::Sight(sight) => aim_anchor(view, sight).map_or(MOUNTED_RETICLE[0], |anchor| anchor[0]),
+        };
+        Some([x, y])
+    }
+}
+/// The two health bars can change owners independently of the camera or seat number.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HealthSubject {
+    soldier: (u32, u32),
+    remote: Option<(u16, u32)>,
+    mount: Option<(u32, u32, u32)>,
+}
+
 pub struct Hud {
     // What a 2005 battle's screens call each weapon, by definition; empty in a
     // 2004 battle.
@@ -415,9 +538,7 @@ pub struct Hud {
     pub quads: usize,
     pub frames: u64,
     pub teams: [[f64; 4]; 8],
-    // What he sat in when the HUD was last told (kind, id, life); the outer
-    // None is a battle whose HUD has not been woken yet.
-    seat: Option<Option<(u32, u32, u32)>>,
+    health_subject: Option<HealthSubject>,
     radar: super::radar::Teams,pub map:Option<[f64;5]>,posts:Vec<Post>,max_health:Vec<f64>,unit_defs:Vec<[f64;U::WORDS]>,
     pub countdown:f64,
     // The host's spawn protection seconds left for the player's own soldier.
@@ -431,6 +552,7 @@ pub struct Hud {
     // The end of battle's picture where the content has it, else 0 and the words show.
     end_picture: u32,
     pub names: HashMap<String, u32>,
+    map_icons: Vec<String>,
     pub strings: HashMap<String, String>,
     /// The latest command post changes (newest last), for a message list that words them itself.
     pub post_changes: Vec<PostChange>,
@@ -439,6 +561,7 @@ pub struct Hud {
     /// the HUD shows; NaN for every other class.
     pub jet_threshold: Vec<f32>,
     pub post_meta: Vec<HudPostMeta>,
+    pub(crate) space_posts: Vec<SpacePost>,
     pub record_names: RecordNames,
     pub own_summary: HudOwnSummary,
     pub auto_build: bool,
@@ -469,6 +592,7 @@ pub struct Hud {
     // The world heading of the manned turret's aim as this frame shows it (online/turrets.rs),
     // for the 2005 seat's small map; none out of a turret.
     pub(crate) gunner_yaw: Option<f64>,
+    pub(crate) recon: Option<ReconHud>,
     infantry_weapons: usize,
     no_enter: Vec<bool>,
     enterable_mount: Option<bfe_sim::units::infantry::screen::EnterableMount>,
@@ -518,6 +642,7 @@ impl Prepared {
             class_meta: vec![],
             jet_threshold: vec![],
             post_meta: vec![],
+            space_posts: vec![],
             record_names: RecordNames::default(),
             feed: super::hud_feed::Tables::new(&defs, &bfe_sim::world::admit::rows::props::live_sources(&content.content.battle)),
             reticles: vec![],
@@ -858,7 +983,8 @@ impl Prepared {
             .unwrap_or("Command Post")
             .to_string();
         let map_name = content.content.battle.world.get("name").and_then(bfe_content::Value::as_str).unwrap_or("");
-        let post_names = super::post_names::post_names(family, map_name, &descs.iter().map(super::post_names::facts).collect::<Vec<_>>(), &word);
+        let facts = descs.iter().map(super::post_names::facts).collect::<Vec<_>>();
+        let post_names = super::post_names::post_names(family, map_name, &facts, &word);
         let ai_mission = bfe_content::mission::select_ai_mission(
             content.content.battle.ai_mission.as_ref(),
             content.content.battle.world.get("mission"),
@@ -912,7 +1038,8 @@ impl Prepared {
             }
         };
         let is_swbf2 = content.content.battle.family == bfe_family::GameFamily::Swbf2;
-        for (index,desc) in descs.iter().enumerate().take(hud_model::MAX_POSTS){let name=desc.get("name").and_then(bfe_content::Value::as_str).map(str::to_string).unwrap_or_else(||format!("#{index}"));let Some(id)=defs.registry.posts.iter().position(|n|*n==name).map(|i|i+1)else{continue;};let d=authored_json(desc);let mut row=[0.;P::WORDS];row[P::X]=d["matrix"][12].as_f64().unwrap_or(0.);row[P::Z]=d["matrix"][14].as_f64().unwrap_or(0.);row[P::MAPPED]=(d.get("mapTexture").is_none()||(d["mapTexture"].as_str().is_some_and(|s|!s.is_empty())&&d["mapScale"].as_f64().unwrap_or(1.)>0.))as u8 as f64;row[P::ACTIVE]=1.;row[P::TEAM]=d["team"].as_f64().unwrap_or(0.);row[P::TEXTURE]=asset(d["mapTexture"].as_str().unwrap_or(""),&mut result)?as f64;row[P::SCALE]=d["mapScale"].as_f64().unwrap_or(2.5);let region=desc.get("capture").filter(|v|v.truthy()).map(bfe_content::regions::build_region);let named=post_names[index].clone();let label=named.title;let y=d["matrix"][13].as_f64().unwrap_or(0.);let position=[row[P::X],y,row[P::Z]];result.post_meta.push(HudPostMeta{id,name:name.clone(),display_name:label.clone(),position,team:row[P::TEAM]as u8,active:true,switch_radius:if is_swbf2{d["switchClassRadius"].as_f64().unwrap_or(0.)}else{0.},spawnable:post_spawnable(desc,index,position)});let building=!name.starts_with('#')&&objectives.contains(&name.as_str());result.posts.push(Post{id,row,label,map:named.map,region,counts:[[0.;PC::WORDS];8],count:0,building,seen:None,mobile:None});}
+        for (index,desc) in descs.iter().enumerate().take(hud_model::MAX_POSTS){let name=desc.get("name").and_then(bfe_content::Value::as_str).map(str::to_string).unwrap_or_else(||format!("#{index}"));let Some(id)=defs.registry.posts.iter().position(|n|*n==name).map(|i|i+1)else{continue;};let d=authored_json(desc);let mut row=[0.;P::WORDS];row[P::X]=d["matrix"][12].as_f64().unwrap_or(0.);row[P::Z]=d["matrix"][14].as_f64().unwrap_or(0.);row[P::MAPPED]=(d.get("mapTexture").is_none()||(d["mapTexture"].as_str().is_some_and(|s|!s.is_empty())&&d["mapScale"].as_f64().unwrap_or(1.)>0.))as u8 as f64;row[P::ACTIVE]=1.;row[P::TEAM]=d["team"].as_f64().unwrap_or(0.);row[P::TEXTURE]=asset(d["mapTexture"].as_str().unwrap_or(""),&mut result)?as f64;row[P::SCALE]=d["mapScale"].as_f64().unwrap_or(2.5);let region=desc.get("capture").filter(|v|v.truthy()).map(bfe_content::regions::build_region);let named=post_names[index].clone();let label=named.title;let y=d["matrix"][13].as_f64().unwrap_or(0.);let position=[row[P::X],y,row[P::Z]];let map_number = facts[index].show_index.then_some(facts[index].index.unwrap_or(index as u32));
+            result.post_meta.push(HudPostMeta{map_number,id,name:name.clone(),display_name:label.clone(),position,team:row[P::TEAM]as u8,active:true,switch_radius:if is_swbf2{d["switchClassRadius"].as_f64().unwrap_or(0.)}else{0.},spawnable:post_spawnable(desc,index,position)});let building=!name.starts_with('#')&&objectives.contains(&name.as_str());result.posts.push(Post{id,row,label,map:named.map,region,counts:[[0.;PC::WORDS];8],count:0,building,seen:None,mobile:None});}
         // Vehicle pads reserve transport-N identities in the same registry as
         // placed posts. Their live position and owner come from hull records;
         // capture summaries only describe placed posts.
@@ -926,10 +1053,10 @@ impl Prepared {
             for (_, name) in variants.entries() {
                 let Some(name) = name.as_str() else { continue };
                 let Some(class) = defs.vehicles.iter().find(|v| defs.names.text(v.name) == name) else { continue };
-                let base = class.record.get("base").and_then(bfe_content::Value::as_str);
-                let transport = matches!(base, Some("flyer" | "commandflyer"))
+                let transport = family == bfe_family::GameFamily::Swbf1
+                    && matches!(class.record.get("base").and_then(bfe_content::Value::as_str), Some("flyer" | "commandflyer"))
                     && bfe_sim::flight::config::flight_class(name) == bfe_sim::gen::FlightClass::Transport;
-                if !transport && !matches!(base, Some("commandwalker" | "commandhover")) { continue; }
+                if !transport && !mobile_spawn_class(family, &class.record) { continue; }
                 let Some(id) = class.registry_id else { continue };
                 let label = class.record.get("label").and_then(bfe_content::Value::as_str).unwrap_or(name).to_string();
                 classes.push((id as usize, label, transport));
@@ -943,35 +1070,43 @@ impl Prepared {
             // Mobile posts are additional spawn choices, not a second icon.
             row[P::MAPPED] = 0.;
             row[P::SCALE] = 2.5;
-            result.post_meta.push(HudPostMeta { id, name, display_name: label.clone(), position: [0.; 3], team: 0, active: false, switch_radius: 0., spawnable: true });
+            result.post_meta.push(HudPostMeta { map_number: None, id, name, display_name: label.clone(), position: [0.; 3], team: 0, active: false, switch_radius: 0., spawnable: true });
             result.posts.push(Post { id, row, map: label.clone(), label, region: None, counts: [[0.; PC::WORDS]; 8], count: 0,
                 building: false, seen: None, mobile: Some((slot, classes)) });
         }
-        for name in bfe_content::registry::space_transport_post_names(&content.content.battle) {
-            let Some(id) = defs.registry.posts.iter().position(|post| *post == name).map(|index| index + 1) else { continue };
-            result.post_meta.push(HudPostMeta { id, name, display_name: "GUNSHIP".into(), position: [0.; 3], team: 0, active: false, switch_radius: 0., spawnable: true });
+        for craft in bfe_content::vehicle_swbf2::space_transports(&content.content.battle) {
+            let Some(id) = defs.registry.posts.iter().position(|n| *n == craft.name).map(|i| i + 1) else { continue };
+            let label = craft.unit.get("displayName").and_then(bfe_content::Value::as_str)
+                .map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Transport");
+            result.space_posts.push(SpacePost {
+                slot: craft.slot, id, name: craft.name,
+                label_key: format!("entity.{}", craft.class.replacen('_', ".", 1)), label: label.to_owned(),
+            });
         }
         let definitions = defs
             .weapons
             .iter()
-            .map(|w| (&w.record, None))
+            .map(|w| (&w.record, None, false))
             .chain(
                 defs.vehicles
                     .iter()
-                    .flat_map(|v| v.seats.iter())
-                    .flat_map(|s| s.weapons.iter().enumerate())
-                    .filter_map(|(channel, w)| w.get("def").map(|def| (def, Some(channel)))),
+                    .flat_map(|v| v.seats.iter().enumerate().flat_map(move |(seat, s)| {
+                        let pilot = seat == 0 && v.record.get("base").and_then(bfe_content::Value::as_str) == Some("flyer");
+                        s.weapons.iter().enumerate().filter_map(move |(channel, w)| {
+                            w.get("def").map(|def| (def, Some(channel), pilot))
+                        })
+                    })),
             )
             .chain(
                 defs.props
                     .iter()
                     .filter(|p| p.base.map(|n| defs.names.text(n)) == Some("armedbuilding"))
-                    .filter_map(|p| p.record.get("weapon").map(|def| (def, Some(0)))),
+                    .filter_map(|p| p.record.get("weapon").map(|def| (def, Some(0), false))),
             );
         let family = content.content.battle.family;
         // Vehicle.current indexes its seat weapons by trigger channel; the
         // nested weapon definition only supplies the common firing constants.
-        for (index, (weapon, mounted_channel)) in definitions.enumerate() {
+        for (index, (weapon, mounted_channel, pilot)) in definitions.enumerate() {
             if family == bfe_family::GameFamily::Swbf2 {
                 result.loadouts.push(super::mission::Loadout::of(weapon));
             }
@@ -989,6 +1124,13 @@ impl Prepared {
             result.labels.push(d["label"].as_str().unwrap_or("").into());
             for (at, value) in fields.stats {
                 row[at] = value;
+            }
+            if pilot && family == bfe_family::GameFamily::Swbf1 {
+                if let Some(seeker) = bfe_sim::flight::config::PilotMissile::read(weapon) {
+                    row[W::LOCK] = 1.;
+                    row[W::LOCK_TIME] = seeker.dwell;
+                    row[W::LOCK_OFF_ANGLE] = seeker.retain;
+                }
             }
             result.reticles.push(super::hud_target::Reticle::new_for_family(family, weapon));
             result.weapons.push(Weapon {
@@ -1012,11 +1154,13 @@ impl Prepared {
             )?;
             let mut rem_weapons = [None, None];
             // A 2005 droid's guns are kept beside the registry (DEPLOYED_KEY).
-            let guns = def.get("weapons").filter(|v| v.truthy()).or_else(|| {
-                def.get(bfe_content::battle::DEPLOYED_KEY).and_then(|d| d.get("weapons")).filter(|v| v.truthy())
-            });
+            let guns = bfe_sim::world::admit::rows::recon::droid_guns(def);
             if let Some(w_list) = guns.and_then(bfe_content::Value::as_array) {
                 for (slot, weapon) in w_list.iter().enumerate().take(2) {
+                    if family == bfe_family::GameFamily::Swbf2 {
+                        result.loadouts.push(super::mission::Loadout::of(weapon));
+                        result.reticles.push(super::hud_target::Reticle::new_for_family(family, weapon));
+                    }
                     let d = authored_json(weapon);
                     let index = result.weapons.len();
                     let mut row = [0.; W::WORDS];
@@ -1150,6 +1294,14 @@ impl Prepared {
         input[render::IN_VIEWPORT..render::IN_VIEWPORT + 2].copy_from_slice(&[size[0] as f64, size[1] as f64]);
         let mut posts=self.posts;for post in &mut posts{post.row[P::LABEL]=if post.map.is_empty(){0.}else{bridge.hud_model_text(&post.map,true)as f64};}
         let names: HashMap<String, u32> = self.names.into_iter().collect();
+        // The shared HUD addresses pictures by handle, the 2005 map by name.
+        let icon_names: HashMap<_, _> = names.iter().map(|(name, id)| (*id, name.to_ascii_lowercase())).collect();
+        let map_icons = self.unit_defs.iter().map(|row| {
+            if row[U::HAS_MAP_TEXTURE] == 0. || row[U::TEXTURE] == 0. {
+                return String::new();
+            }
+            icon_names.get(&(row[U::TEXTURE] as u32)).cloned().unwrap_or_default()
+        }).collect();
         let mut strings = HashMap::new();
         if let Some(obj) = self.strings.as_object() {
             for (k, v) in obj {
@@ -1174,17 +1326,19 @@ impl Prepared {
             quads: 0,
             frames: 0,
             teams: [[0.; 4]; 8],
-            seat: None,radar:self.radar,map:self.map,posts,max_health:self.max_health,unit_defs:self.unit_defs,countdown:f64::NAN,spawn_countdown:SpawnCountdown::default(),losing:false,
+            health_subject: None,radar:self.radar,map:self.map,posts,max_health:self.max_health,unit_defs:self.unit_defs,countdown:f64::NAN,spawn_countdown:SpawnCountdown::default(),losing:false,
             over: false,
             game_over: false,
             finished: false,
             loser: 0,
             end_labels,
             names,
+            map_icons,
             strings,
             class_meta: self.class_meta,
             jet_threshold: self.jet_threshold,
             post_meta: self.post_meta,
+            space_posts: self.space_posts,
             record_names: self.record_names,
             own_summary: HudOwnSummary::default(),
             auto_build: true,
@@ -1209,6 +1363,7 @@ impl Prepared {
             locks: [None; 2],
             seat_weapons: [None; 2],
             gunner_yaw: None,
+            recon: None,
             infantry_weapons: self.infantry_weapons,
             no_enter: self.no_enter,
             enterable_mount: None,
@@ -1235,10 +1390,8 @@ impl Prepared {
 }
 /// The minimap's heading before the vehicles and turrets are placed (a seat's or a manned
 /// turret's shown aim replaces it then). On foot, as a droideka and at a predicted hull's
-/// controls it is the yaw of the view this frame shows. A recon droid keeps the yaw the server
-/// last gave it: the look preview turns like a soldier, a droid turns at its own rate and
-/// ignores the soldier's scope, so between corrections the preview would run at another speed
-/// and snap back. A seat that has no shown aim keeps the body's own yaw.
+/// controls it is the yaw of the view this frame shows. A remote without a predicted
+/// droid pose keeps its last corrected heading. A seat without a shown aim keeps the body's yaw.
 fn heading(own: &super::receiver::Own, piloting: bool, view_yaw: f64) -> f64 {
     if own.remote.is_some() {
         own.remote_yaw
@@ -1389,10 +1542,21 @@ impl Hud {
         let at = (definition as usize).checked_sub(1)?;
         Some((*self.loadouts.get(at)?, self.weapons.get(at)?.channel))
     }
-    /// The roster slot of a unit life's character, from the unit summaries.
+    /// The radar texture and scale admitted with this class.
+    pub(crate) fn map_icon(&self, class: usize) -> (&str, f32) {
+        let Some(icon) = self.map_icons.get(class) else { return ("", 1.) };
+        let scale = self.unit_defs[class][U::SCALE] as f32;
+        (icon, if scale.is_finite() && scale > 0. { scale } else { 1. })
+    }
+
     /// A class's CollisionRootScale as the reticle's targets take it (1 for one it does not know).
     pub(crate) fn class_scale(&self, class: usize) -> f64 {
         self.targets.class(class).scale
+    }
+    /// Placed map posts followed by command vehicles in pad order. A pad
+    /// stays in the HUD even while its vehicle is awaiting a respawn.
+    pub(crate) fn ground_posts(&self) -> (&[HudPostMeta], &[HudPostMeta]) {
+        self.post_meta.split_at(self.posts.partition_point(|post| post.mobile.is_none()))
     }
     /// The roster slot of the player whose unit this is, as the unit summaries say.
     pub(crate) fn player_slot(&self, id: u32, generation: u32) -> Option<usize> {
@@ -1483,6 +1647,9 @@ impl Hud {
     pub fn team_count_words() -> (usize, usize) {
         (PC::TEAM, PC::COUNT)
     }
+    pub(super) fn damage_relation(&self, attacker: i32, target: i32) -> f64 {
+        self.radar.relation(attacker as u8, target as usize)
+    }
     pub fn team_look(&self, viewer: u8, team: usize) -> usize {
         self.radar.color_relation(viewer, team) as usize
     }
@@ -1551,6 +1718,17 @@ impl Hud {
     }
 
     pub fn frame(&mut self, bridge: &mut Bridge, receiver: &Receiver, prediction: &Replay, dt: f64) {
+        // Reset before this frame's events, so a new life, remote or hull starts
+        // with its own health baseline. Changing seats on the same hull keeps it.
+        let subject = HealthSubject {
+            soldier: (receiver.own.id as u32, receiver.own.generation as u32),
+            remote: receiver.own.remote.map(|(id, generation, _)| (id, generation)),
+            mount: receiver.own.mount.map(|(id, generation, _)| (receiver.own.mount_kind, id, generation)),
+        };
+        if self.health_subject != Some(subject) {
+            self.health_subject = Some(subject);
+            bridge.hud_model_observe(C::WAKE, 0., 0., 0., 0.);
+        }
         // Received combat facts raise their HUD events first, as the client
         // applies its packets before the frame's own HUD update.
         self.feed.frame(&mut bridge.hud_model, receiver, &self.radar);
@@ -1673,47 +1851,8 @@ impl Hud {
                             u16::from_le_bytes([bytes[24 + i * 3], bytes[25 + i * 3]]) as f64;
                     }
                 }
-            } else if field.row[r::SCHEMA] == 3. && bytes.len() >= 24 {
-                self.own_summary.valid = true;
-                self.own_summary.unit_id = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-                self.own_summary.generation = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-                self.own_summary.team = bytes[8];
-                self.own_summary.phase = bytes[9];
-                self.own_summary.class_id = u16::from_le_bytes([bytes[10], bytes[11]]);
-                self.own_summary.post_id = u16::from_le_bytes([bytes[12], bytes[13]]);
-                (self.own_summary.spawned_once, self.own_summary.spawn_protected) =
-                    decode_own_spawn_flags(bytes[14]);
-                self.own_summary.ended = bytes[15] != 0;
-                self.own_summary.dead_time = f64::from_le_bytes(bytes[16..24].try_into().unwrap());
-                let mut at = 24usize;
-                for _ in 0..2 {
-                    if let Some(&present) = bytes.get(at) {
-                        at += 1 + if present != 0 { 5 } else { 0 };
-                    }
-                }
-                if let Some(&pcount) = bytes.get(at) {
-                    at += 1;
-                    let n = (pcount as usize).min(32).min(bytes.len().saturating_sub(at) / 2);
-                    self.own_summary.post_count = n;
-                    for i in 0..n {
-                        self.own_summary.posts[i] =
-                            u16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]);
-                    }
-                    at += (pcount as usize) * 2;
-                }
-                if let Some(&ccount) = bytes.get(at) {
-                    at += 1;
-                    let n = (ccount as usize).min(32).min(bytes.len().saturating_sub(at) / 2);
-                    self.own_summary.class_count = n;
-                    for i in 0..n {
-                        self.own_summary.classes[i] =
-                            u16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]);
-                    }
-                    at += (ccount as usize) * 2;
-                }
-                if let Some(&slot) = bytes.get(at) {
-                    self.own_summary.slot = slot;
-                }
+            } else if field.row[r::SCHEMA] == 3. {
+                self.own_summary.read(bytes);
             }
         }
         for (i, post) in self.posts.iter_mut().enumerate() {
@@ -1758,7 +1897,7 @@ impl Hud {
             }
         }
         // Wire health is in authored damage units. HudModel's fill and blink
-        // rules consume fractions, so retain class maximum health at admission.
+        // rules consume fractions of the current life's maximum.
         // A mounted hull has its own class and damage scale, independent of
         // the occupant's infantry maximum and its separately displayed bar.
         // A piloted recon droid shows its own health on the top bar.
@@ -1766,10 +1905,18 @@ impl Hud {
             .own
             .remote
             .and_then(|(_, _, rdef)| self.remotes.iter().find(|r| r.def_id == rdef));
+        self.recon = prediction.recon.map(|view| ReconHud {
+            remote: view.remote,
+            position: [view.position[0] as f32, view.position[2] as f32],
+            yaw: view.aim[0] as f32,
+            health: receiver.own.remote_health as f32,
+            max_health: remote_hud.map_or(40., |d| d.health) as f32,
+            weapons: [None; 2],
+        });
         let health = if let Some(rem) = remote_hud {
             receiver.own.remote_health / rem.health
         } else {
-            receiver.own.health / self.max_health.get(receiver.own.class).copied().unwrap_or(300.)
+            receiver.own.health / self.unit_max_health(receiver, subject.soldier, receiver.own.class)
         };
         // presentBattle gives the HUD the local Character's
         // score every frame, and BattleHud.stats does nothing with numbers
@@ -1779,15 +1926,6 @@ impl Hud {
         if self.score != Some(score) {
             self.score = Some(score);
             self.feed.raise(&mut bridge.hud_model, "stats", C::STATS, score);
-        }
-        // PlayerCombat.updateHud: setVehicle first. Taking or leaving a
-        // vehicle or turret brings every panel back in, as does the first
-        // frame of a battle (BattleHud is woken once when the game is made).
-        // Another seat of the same vehicle is not a change.
-        let seat = receiver.own.mount.map(|lease| (receiver.own.mount_kind, lease.0, lease.1));
-        if self.seat != Some(seat) {
-            self.seat = Some(seat);
-            bridge.hud_model_observe(C::WAKE, 0., 0., 0., 0.);
         }
         // setPlayer runs every frame: HudModel compares against the health
         // it last showed, which a wake has just forgotten.
@@ -1908,7 +2046,7 @@ impl Hud {
         // The minimap's player is the body as this frame draws it (between
         // its ticks, turned by the newest mouse motion), as the camera is.
         let position = if receiver.own.remote.is_some() {
-            receiver.own.remote_position
+            prediction.recon.map_or(receiver.own.remote_position, |d| d.position)
         } else {
             prediction.displayed.as_ref().map_or_else(
                 || prediction.walker.map(|walker| walker.position).or_else(|| prediction.fleet.shown_position()).unwrap_or(receiver.own.position),
@@ -1916,7 +2054,10 @@ impl Hud {
             )
         };
         x[H::PLAYER_X] = position[0];x[H::PLAYER_Z] = position[2];
-        x[H::PLAYER_YAW] = heading(&receiver.own, prediction.fleet.identity.is_some(), prediction.view[0]);
+        x[H::PLAYER_YAW] = prediction.recon.map_or_else(
+            || heading(&receiver.own, prediction.fleet.identity.is_some(), prediction.view[0]),
+            |d| d.aim[0],
+        );
         x[H::PLAYER_TEAM] = receiver.own.team as f64;
         self.radar.publish(x, receiver, &self.teams);
         // Radar sensors originate at the controlled body or mounted hull.
@@ -2007,6 +2148,28 @@ impl Hud {
                     row[W::SPARE] = f64::INFINITY;
                     row[W::RESERVE] = f64::INFINITY;
                 }
+                if let Some(recon) = &mut self.recon {
+                    let state = receiver.own.remote_weapons[slot].as_ref().map(|(numbers, _, _)| numbers);
+                    self.aimed[slot] = self.reticles.get(idx).copied().map(|reticle| super::hud_target::Aimed {
+                        reticle,
+                        lock: state.map_or((-1., 0.), |n| (n[16], n[17])),
+                    });
+                    recon.weapons[slot] = Some(SeatWeapon {
+                        definition: (idx + 1) as u32,
+                        clip: state.map_or(1., |n| n[1]),
+                        reserve: row[W::RESERVE],
+                        bottomless,
+                        heats: row[W::HEAT_PER_SHOT] > 0.,
+                        heat: row[W::HEAT],
+                        overheated: row[W::OVERHEATED] != 0.,
+                        wait: row[W::WAIT],
+                        shot_delay: row[W::SHOT_DELAY],
+                        reload_left: row[W::RELOAD_LEFT],
+                        reload_time: row[W::RELOAD_TIME],
+                        charging: row[W::CHARGING] != 0.,
+                        charge: state.map_or(0., |n| n[12]),
+                    });
+                }
                 for panel in [slot, slot + 2] {
                     let at = hud_model::WEAPONS + panel * W::WORDS;
                     x[at..at + W::WORDS].copy_from_slice(&row);
@@ -2085,7 +2248,7 @@ impl Hud {
         self.scoped = receiver.own.alive
             && !turret
             && if receiver.own.remote.is_some() {
-                receiver.own.remote_zoom_step != 0
+                prediction.recon.map_or(receiver.own.remote_zoom_step != 0, |d| d.zoom > 1.)
             } else {
                 prediction.display_zoom(&receiver.own) > 1.
             };
@@ -2117,6 +2280,7 @@ impl Hud {
         let weapons = [self.aimed[0], self.aimed[1].filter(|_| seat)];
         let can_board = receiver.own.alive
             && receiver.own.mount.is_none()
+            && prediction.recon.is_none()
             && !receiver.own.walker
             && receiver.own.air == 0
             && !self.no_enter.get(receiver.own.class).copied().unwrap_or(false);
@@ -2142,19 +2306,10 @@ impl Hud {
         x[H::TARGET_RELATION] = found.as_ref().map_or(4., |found| found.relations[0]);
         x[H::SECOND_RELATION] = found.as_ref().map_or(4., |found| found.relations[1]);
         self.reticle_relation = x[H::TARGET_RELATION];
-        self.hover_target = found.as_ref().and_then(|found| found.hover);
-        if let Some((kind, source, health)) = found.and_then(|found| found.enemy) {
-            // enemyHealth: his health over his class's maximum,
-            // by the class's HealthTexture, or hud_health without one.
-            let (max, icon) = if kind == k::TURRET {
-                let mount = self.mounts.iter().find(|m| m.kind == k::TURRET as f64 && m.source == source);
-                (mount.map_or(1000., |m| m.health), mount.map_or(0, |m| m.target_icon))
-            } else {
-                (self.max_health.get(source).copied().unwrap_or(300.), self.target_icons.get(source).copied().unwrap_or(0))
-            };
-            let max = if max == 0. || max.is_nan() { 1. } else { max };
-            let icon = if icon == 0 { A::HUD_HEALTH } else { icon };
-            self.feed.raise(&mut bridge.hud_model, "enemy", C::ENEMY, [(health / max.max(1.)).clamp(0., 1.), icon as f64, 0., 0.]);
+        self.hover_target = found.and_then(|found| found.hover);
+        if let Some(target) = self.hover_target.filter(|h| h.relation == 2.) {
+            let (fill, icon) = self.enemy_bar(receiver, target);
+            self.feed.raise(&mut bridge.hud_model, "enemy", C::ENEMY, [fill, icon as f64, 0., 0.]);
         }
     }
 
@@ -2167,10 +2322,8 @@ impl Hud {
         x[H::RETICLE_X] = MOUNTED_RETICLE[0];
         x[H::RETICLE_Y] = MOUNTED_RETICLE[1];
         if let Some(point) = point.filter(|_| !centered) {
-            if let Some([ax, ay]) = aim_anchor(view, point.point) {
-                if point.project_x {
-                    x[H::RETICLE_X] = ax;
-                }
+            if let Some([ax, ay]) = point.anchor(view) {
+                x[H::RETICLE_X] = ax;
                 x[H::RETICLE_Y] = ay;
             } else {
                 x[H::RETICLE] = 0.;
@@ -2184,7 +2337,13 @@ impl Hud {
         // presentWeaponLock follows the target's drawn pose and this frame's
         // camera. Acquisition remains the weapon simulation's clock.
         x[H::MARKER] = 0.;
-        let channel = if x[hud_model::WEAPONS + 2 * W::WORDS + W::LOCK] != 0. { 0 } else { 1 };
+        // Flight copies a shared target to both trigger rows. Prefer the
+        // actual seeker over a primary cannon carrying the same target ID.
+        let channel = if self.locks[1].is_some() && self.locks[0].is_none() {
+            1
+        } else {
+            usize::from(x[hud_model::WEAPONS + 2 * W::WORDS + W::LOCK] == 0.)
+        };
         x[H::LOCK_CHANNEL] = channel as f64;
         // The authority's lock arrives a round trip after the aim it was
         // taken from. The 2004 game keeps a lock only inside the weapon's
@@ -2215,7 +2374,7 @@ impl Hud {
             eprintln!(
                 "[hud-aim] ret={} x={:.4} y={:.4} mounted={} vehicle={} project_x={} marker={} mx={:.4} my={:.4} lock={:?}",
                 x[H::RETICLE], x[H::RETICLE_X], x[H::RETICLE_Y], x[H::MOUNT], x[H::VEHICLE],
-                point.is_some_and(|p| p.project_x), x[H::MARKER], x[H::MARKER_X], x[H::MARKER_Y],
+                point.is_some_and(|p| p.horizontal != AimHorizontal::Center), x[H::MARKER], x[H::MARKER_X], x[H::MARKER_Y],
                 self.locks[channel].map(|lock| (lock.key, (lock.progress * 100.).round() / 100.)),
             );
         }
@@ -2228,6 +2387,10 @@ impl Hud {
             self.quads = bridge.hud_model.batch.count;
             self.frames += 1;
         }
+    }
+
+    pub(crate) fn scope_names(&self) -> impl Iterator<Item = &str> {
+        self.weapons.iter().filter_map(|w| resolve_scope_texture(&w.scope_name, w.sniper_scope))
     }
 
     pub fn active_scope(&self) -> Option<&str> {
@@ -2258,11 +2421,33 @@ impl Hud {
         Some(BuildingTarget { id, team, value: value as f32, maximum: maximum as f32, shielded: shield.is_some() })
     }
 
-    pub fn target_max_health(&self, kind: u32, source: usize) -> Option<f64> {
-        let max = if kind == k::TURRET {
-            self.buildings.get(source)?.0
+    // The enemy bar and the hover panel follow the same target life.
+    fn target_body_max_health(&self, receiver: &Receiver, target: Hovered) -> f64 {
+        if matches!(target.kind, k::SOLDIER | k::DROIDEKA) {
+            self.unit_max_health(receiver, target.key, target.source)
         } else {
-            self.class_health(source)
+            self.class_health(target.source)
+        }
+    }
+
+    fn enemy_bar(&self, receiver: &Receiver, target: Hovered) -> (f64, u32) {
+        let source = target.source;
+        let (max, icon) = if target.kind == k::TURRET {
+            let mount = self.mounts.iter().find(|m| m.kind == k::TURRET as f64 && m.source == source);
+            (mount.map_or(1000., |m| m.health), mount.map_or(0, |m| m.target_icon))
+        } else {
+            (self.target_body_max_health(receiver, target), self.target_icons.get(source).copied().unwrap_or(0))
+        };
+        let max = if max == 0. || max.is_nan() { 1. } else { max };
+        let icon = if icon == 0 { A::HUD_HEALTH } else { icon };
+        ((target.health / max.max(1.)).clamp(0., 1.), icon)
+    }
+
+    pub fn target_max_health(&self, receiver: &Receiver, target: Hovered) -> Option<f64> {
+        let max = if target.kind == k::TURRET {
+            self.buildings.get(target.source)?.0
+        } else {
+            self.target_body_max_health(receiver, target)
         };
         (max.is_finite() && max > 0.).then_some(max)
     }
@@ -2707,6 +2892,73 @@ mod spawn_countdown_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_deployment_keeps_the_list_of_authorized_walker_pads_aligned() {
+        let mut bytes = vec![0u8; 24];
+        bytes[8] = 1;
+        bytes.extend_from_slice(&[1, 5, 0, 17, 0]); // pending class and post
+        bytes.extend_from_slice(&[0]); // no automatic deployment
+        bytes.extend_from_slice(&[2, 17, 0, 22, 0, 1, 5, 0, 3]); // posts, classes, slot
+        let mut summary = HudOwnSummary::default();
+        summary.read(&bytes);
+        assert_eq!(summary.listed_posts(1), Some(&[17, 22][..]));
+        assert_eq!(summary.listed_posts(2), None);
+        assert_eq!(&summary.classes[..summary.class_count], &[5]);
+        assert_eq!(summary.slot, 3);
+    }
+
+    fn check_prepared_walker_pins(map: &str, era: &str, class: &str, count: usize) {
+        let root = std::path::PathBuf::from(std::env::var_os("BFE_SWBF2_PREPARED").expect("prepared 2005 content folder"));
+        for mode in ["con", "xl"] {
+            let query = format!("?map={map}&era={era}&mode={mode}&seed=1");
+            let textures = crate::scene::TextureOptions { compressed: false, max_size: 4096, capabilities: 0 };
+            let mut content = crate::scene::Scene::online_content_swbf2(&root, map, &query, textures, None).unwrap();
+            let hud = Prepared::new(&mut content).unwrap();
+            let defs = content.defs().unwrap();
+            let mut pads = Vec::new();
+            for (post, meta) in hud.posts.iter().zip(&hud.post_meta) {
+                let Some((slot, variants)) = &post.mobile else { continue };
+                assert!(variants.iter().any(|(id, _, _)| defs.registry.classes[id - 1].eq_ignore_ascii_case(class)));
+                assert_eq!(meta.name, format!("transport-{slot}"));
+                assert_eq!(defs.registry.posts[meta.id - 1], meta.name);
+                assert!(meta.spawnable && !meta.active && !meta.display_name.is_empty());
+                pads.push(meta.name.as_str());
+            }
+            assert_eq!(pads.len(), count, "{map} {mode} walker pads {pads:?}");
+            if map == "hot1" {
+                let zone = hud.post_meta.iter().find(|m| m.name == "com_bldg_invisible_controlzone").unwrap();
+                assert!(!zone.spawnable, "the probe droid zone has no infantry spawn path");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires prepared 2005 Hoth content in BFE_SWBF2_PREPARED"]
+    fn prepared_walker_pins_hot1() {
+        check_prepared_walker_pins("hot1", "gcw", "imp_walk_atat", 2);
+    }
+
+    #[test]
+    #[ignore = "requires prepared 2005 Geonosis content in BFE_SWBF2_PREPARED"]
+    fn prepared_walker_pins_geo1() {
+        check_prepared_walker_pins("geo1", "cw", "rep_walk_atte", 1);
+    }
+
+    #[test]
+    fn walker_team_preview_requires_a_spawn_point_on_the_2005_chassis() {
+        use bfe_family::GameFamily::{Swbf1, Swbf2};
+        let walker = bfe_content::json::parse(r#"{"base":"commandwalker"}"#).unwrap();
+        let empty = bfe_content::json::parse(r#"{"base":"commandwalker","commandPost":{"spawnPoints":[]}}"#).unwrap();
+        let valid = bfe_content::json::parse(r#"{"base":"commandwalker","commandPost":{"spawnPoints":[[4,0,3,5]]}}"#).unwrap();
+        let ordinary = bfe_content::json::parse(r#"{"base":"walker","commandPost":{"spawnPoints":[[4,0,3,5]]}}"#).unwrap();
+        assert!(mobile_spawn_class(Swbf1, &walker));
+        assert!(!mobile_spawn_class(Swbf2, &walker));
+        assert!(!mobile_spawn_class(Swbf2, &empty));
+        assert!(mobile_spawn_class(Swbf2, &valid));
+        assert!(!mobile_spawn_class(Swbf2, &ordinary));
+    }
+
     #[test]
     fn a_destroyed_post_shows_no_capture_gauge() {
         let capture = bfe_content::json::parse(r#"{"type":"box","center":[0,0,0],"size":[4,4,4]}"#).unwrap();
@@ -2825,6 +3077,10 @@ mod tests {
         assert_eq!(aim_anchor(&view, [0., -25., -100.]), Some([0.5, 0.75]));
         assert_eq!(aim_anchor(&view, [50., 0., -100.]), Some([0.75, 0.5]));
         assert_eq!(aim_anchor(&view, [0., 0., 100.]), None);
+        let mut aim = Aim { point: [50., 25., -100.], horizontal: AimHorizontal::Sight([0., 0., -100.]) };
+        assert_eq!(aim.anchor(&view), Some([0.5, 0.25]));
+        aim.horizontal = AimHorizontal::Sight([-10., 0., -100.]);
+        assert_eq!(aim.anchor(&view), Some([0.45, 0.25]));
     }
 
     #[test]
@@ -3098,13 +3354,36 @@ mod heading_tests {
 
     #[test]
     fn hover_health_uses_the_placed_guns_damage_scale() {
+        use super::{k, Hovered, Receiver};
         let mut hud = empty_hud();
         hud.max_health = vec![63., 320.];
         hud.buildings = vec![(f64::INFINITY, 0), (18., 0)];
-        assert_eq!(hud.target_max_health(super::k::TURRET, 1), Some(18.));
-        assert_eq!(hud.target_max_health(super::k::VEHICLE, 1), Some(320.));
-        assert_eq!(hud.target_max_health(super::k::TURRET, 0), None);
-        assert_eq!(hud.target_max_health(super::k::TURRET, 2), None);
+        let mut receiver = Receiver::new(serde_json::Value::Null);
+        receiver.insert_swbf2_max_health(7, 2, 4000);
+        let target = |kind, source| Hovered { key: (7, 2), kind, source, team: 2, health: 9., relation: 2. };
+        assert_eq!(hud.target_max_health(&receiver, target(k::TURRET, 1)), Some(18.));
+        assert_eq!(hud.target_max_health(&receiver, target(k::VEHICLE, 1)), Some(320.));
+        assert_eq!(hud.target_max_health(&receiver, target(k::TURRET, 0)), None);
+        assert_eq!(hud.target_max_health(&receiver, target(k::TURRET, 2)), None);
+    }
+
+    #[test]
+    fn reticle_and_hover_follow_the_scripted_maximum_for_one_unit_life() {
+        use super::{k, Hovered, Receiver};
+        let mut hud = empty_hud();
+        hud.max_health = vec![0., 150.];
+        let mut receiver = Receiver::new(serde_json::Value::Null);
+        receiver.insert_swbf2_max_health(7, 2, 4000);
+        for kind in [k::SOLDIER, k::DROIDEKA] {
+            let target = Hovered { key: (7, 2), kind, source: 1, team: 2, health: 2000., relation: 2. };
+            assert_eq!(hud.enemy_bar(&receiver, target).0, 0.5);
+            assert_eq!(hud.target_max_health(&receiver, target), Some(4000.));
+            for key in [(7, 3), (8, 2)] {
+                let other = Hovered { key, health: 75., ..target };
+                assert_eq!(hud.enemy_bar(&receiver, other).0, 0.5);
+                assert_eq!(hud.target_max_health(&receiver, other), Some(150.));
+            }
+        }
     }
 
     #[test]
@@ -3140,7 +3419,7 @@ mod heading_tests {
             quads: 0,
             frames: 0,
             teams: [[0.; 4]; 8],
-            seat: None,
+            health_subject: None,
             radar: super::super::radar::Teams::default(),
             map: None,
             posts: Vec::new(),
@@ -3155,10 +3434,12 @@ mod heading_tests {
             loser: 0,
             end_labels: [0, 0],
             names: std::collections::HashMap::new(),
+            map_icons: Vec::new(),
             strings: std::collections::HashMap::new(),
             class_meta: Vec::new(),
             jet_threshold: Vec::new(),
             post_meta: Vec::new(),
+            space_posts: Vec::new(),
             record_names: super::RecordNames::default(),
             own_summary: super::HudOwnSummary::default(),
             auto_build: false,
@@ -3184,6 +3465,7 @@ mod heading_tests {
             locks: [None, None],
             seat_weapons: [None, None],
             gunner_yaw: None,
+            recon: None,
             infantry_weapons: 0,
             no_enter: Vec::new(),
             enterable_mount: None,

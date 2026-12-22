@@ -69,8 +69,6 @@ pub struct Client {
     /// A 2005 join: the match asked for, the match joined once its signed
     /// answer checked out, and the messages that arrived before that check.
     swbf2: Option<Swbf2Join>,
-    /// Whether prediction took the 2005 match's flight ceiling from its welcome.
-    ceiling_applied: bool,
     /// Whether the server's signed answer gave this 2005 join the sit-out
     /// role: nothing more is read here, and the map-free session takes the
     /// connection (`hand_over`).
@@ -133,7 +131,7 @@ impl Client {
             watch_expected: false,
             receiver,
             replay,
-            sender: Box::new({let mut sender=Sender::new(&resources.turns);sender.set_swbf2_models(resources.swbf2_turn_models.clone());sender.aim_scene=Some(resources.shot_aim.clone());sender}),
+            sender: Box::new(Sender::for_battle(resources)),
             endpoint,
             camera: Box::new(camera),
             rotation_probe: None,
@@ -149,7 +147,6 @@ impl Client {
             connecting_at,
             frames: 0,
             swbf2: None,
-            ceiling_applied: false,
             sat_out: false,
         })
     }
@@ -318,12 +315,7 @@ impl Client {
             }
             receiver.pong_sent();
         }
-        // A 2005 match's welcome names the epoch's flight ceiling: prediction
-        // takes it before any predicted tick.
-        if let Some(ceiling) = receiver.flight_ceiling.filter(|_| !self.ceiling_applied) {
-            self.replay.set_flight_ceiling(ceiling);
-            self.ceiling_applied = true;
-        }
+        self.replay.apply_flight_welcome(receiver)?;
         // NetworkSession calls start after welcome; authentication alone does
         // not subscribe a client to the server's snapshot publication owner.
         if self.watch_expected && receiver.welcomed && !receiver.spectator {
@@ -472,25 +464,14 @@ impl World for Client {
         crate::app::trace_own_aim(&self.receiver, &self.sender, &self.replay);
         let mut own = self.receiver.own;
         own.zoom = self.replay.display_zoom(&self.receiver.own);
-        if let Some(hull) = &self.replay.fleet.state {
-            let offset = self.replay.fleet.offset();
-            own.position = std::array::from_fn(|i| hull.position[i] + offset[i]);
+        if let Some(position) = self.replay.fleet.shown_position() {
+            own.position = position;
         }
         if self.replay.fleet.identity.is_some() {
             self.sender.yaw = self.replay.fleet.aim[0];
             self.sender.pitch = self.replay.fleet.aim[1];
         }
-        if let Some(body) = &self.replay.displayed {
-            own.position = body.position;
-            own.posture = body.posture as usize;
-            own.air = body.air.map_or(0, |a| a as u8 + 1);
-            self.sender.yaw = body.aim_yaw;
-            self.sender.pitch = body.aim_pitch;
-        }
-        if let Some(walker) = &self.replay.walker {
-            own.position = walker.position;
-        }
-        self.replay.view = [self.sender.yaw, self.sender.pitch];
+        self.replay.follow(&self.receiver, &mut self.sender, &mut own, self.dt);
         // AimView supplies the canonical first-person eye for posture/air.
         // Preview replays only uncorrected pointer deltas on the checkpoint.
         if self.receiver.corrections != 0 {

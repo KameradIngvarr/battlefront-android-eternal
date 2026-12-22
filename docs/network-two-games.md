@@ -1,7 +1,7 @@
 # Network contract for both games
 
 The client and dedicated server in this release use application protocol 5
-and simulation revision `bfe-sim-48`. The previous revision was `bfe-sim-47`. Preview 464 used protocol 5 and
+and simulation revision `bfe-sim-53`. Previews 479 and 480 used `bfe-sim-52`. Preview 477 used `bfe-sim-51`. Preview 476 used `bfe-sim-50`. Preview 475 used `bfe-sim-49`. The preceding revision was `bfe-sim-48`. Preview 468 used `bfe-sim-47`. Preview 464 used protocol 5 and
 `bfe-sim-46`, the one before that (Preview 462) protocol 5 and `bfe-sim-45`, the one before that (Preview 460) protocol 5 and `bfe-sim-44`, the one before that (Preview 458) protocol 5 and `bfe-sim-43`, the one before that (Preview 457) protocol 5 and `bfe-sim-42`, the one before that (Preview 453) protocol 5 and `bfe-sim-41`, the one before that (Preview 445) protocol 5 and `bfe-sim-40`, the one before that (Preview 443) protocol 5 and `bfe-sim-39`, the one before that protocol 5 and `bfe-sim-38`, the one before that protocol 5 and `bfe-sim-37`, the one before that protocol 5 and `bfe-sim-36`, Preview 398 protocol 5 and `bfe-sim-35`, Preview 396 protocol 5 and `bfe-sim-34`, Preview 394 protocol 5 and `bfe-sim-33`, Preview 393 protocol 5 and `bfe-sim-31`; Preview 391 used protocol 4 and `bfe-sim-30`. Both programs must be from a compatible release to play
 online. Both games play online.
 
@@ -33,7 +33,7 @@ features will fill in without another protocol change.
 ## A 2004 battle
 
 A 2004 battle keeps its input and snapshot formats with protocol 5 and
-`bfe-sim-48`. This applies to
+`bfe-sim-53`. This applies to
 every rotation, including one that also plays 2005 maps.
 
 - The hellos, the admission and its refusal texts, `/info`, the LAN reply,
@@ -155,7 +155,7 @@ shared framing changes.
 | --- | ---: | --- | --- | --- | --- |
 | Input tables | 1 | client | revision 1 | yes | input packet actions and held codes |
 | Soldier own body | 2 | server | revision 1 | yes | own correction body `0x82` |
-| Soldier display | 3 | server | revision 1 | no | world field `0x0203` |
+| Soldier display | 3 | server | revision 2 | no | world field `0x0203` |
 | Combat checkpoint | 4 | server | draft | | checkpoint parts |
 | Combat display | 5 | server | revision 2 | no | world field `0x0205` |
 | Thrown saber | 6 | server | revision 1 | no | world field `0x0206` |
@@ -172,6 +172,15 @@ shared framing changes.
 | Sit-out score table | 27 | server | revision 1 | no | reliable record |
 | Mission roster | 28 | server | revision 1 | yes | record beside the entity registry |
 | Hero combo record | 38 | server | revision 1 | no | personal field `0x0226` in the hero's own datagram |
+| Soldier buffs | 39 | server | revision 1 | no | world field `0x0227` |
+
+Soldier buffs cover up to four pages of 128 unit slots each. The field id
+is the zero-based page number. After the revision, each active life takes
+six bytes in ascending slot order. A one-byte slot within the page precedes
+the little-endian 32-bit life and a byte with offense, defense and health
+regeneration in bits 0, 1 and 2. Each page replaces its previous contents.
+An empty page clears its last buff. The server keeps the timers, so a late
+joiner sees active bonuses and clients can skip the optional field.
 
 ## Joining a 2005 match
 
@@ -508,19 +517,30 @@ accepts the writer writes back byte for byte. A whole-correction delta (mode
 the absolute form.
 
 **Display field `0x0203`** (kind 3, optional) shows a 2005 soldier to every
-client, keyed by the soldier's id and life. After the revision (u16, 1):
-`energy:u16` the balance as a
-fraction of the class's capacity, rounded and clamped to [0, 1] (0 for a class
-without energy); `flags:u8` with bit 0 sprint, bits 1 and 2 the roll and bit
-3 exhausted, other bits zero; then while rolling `start:u32`, the authority
-tick of the roll's first step (`tick + 1 − max(1, round(elapsed × 60))`,
-wrapping), and `heading:u16`, the body's current yaw at 65,536 steps a turn.
-It is 5 bytes idle and 11 rolling, with the revision. A receiver places the roll pose at its own
-frame time from the start tick and the class's roll window. The field is
-staged with its life every 30 ticks, and at once when the sprint, roll,
-latch or life changes. When a body leaves the field, both its display field
-and its unit field (schema 6) leave the snapshots; a 2004 battle keeps the
-unit field of every body it ever fielded until it ends.
+client, keyed by the soldier's id and life. The writer emits revision 2.
+The reader accepts revisions 1 and 2 when they match the negotiated revision.
+
+| Field | Meaning |
+| --- | --- |
+| `revision:u16` | Display format, independent of the owning player's prediction record |
+| `energy:u16` | Fraction of the class's capacity, rounded and clamped to the unit interval, zero for a class without energy |
+| `flags:u8` | Bit 0 sprint, bits 1 and 2 roll, bit 3 exhausted, bit 4 maximum health override in revision 2 only. All other bits must be zero |
+| `start:u32`, `heading:u16` | Only while rolling. First roll tick and current yaw at 65,536 steps per turn |
+| `max_health:u16` | Only when bit 4 is set. The positive maximum for this life, including scripted changes |
+
+The first roll tick is `tick + 1 − max(1, round(elapsed × 60))` with wrapping
+arithmetic. A receiver places the roll pose at its own frame time from the
+start tick and the class's roll window. The field takes 5 bytes idle or 11
+while rolling. A scripted maximum adds 2 bytes. A droideka uses the idle
+layout with zero energy from its first scripted change until that life ends.
+If a script restores the class maximum, later snapshots keep the idle record
+with bit 4 clear so a lost delta cannot leave a stale override. A new life
+uses its class maximum until an override arrives for that life.
+
+The server stages the field every 30 ticks and immediately on a change to
+sprint, roll, exhaustion, maximum health or life. When a body leaves the
+field, its display field and its unit field (schema 6) leave the snapshots.
+A 2004 battle keeps the unit field of every body it ever fielded until it ends.
 
 ## Checks before acknowledgement
 
@@ -843,6 +863,14 @@ Implemented for Space Assault battles (`rust/sim/src/wire/space.rs`,
 little endian, ticks wrap at 60 Hz, unused flag bits are zero, and every reader
 checks finiteness, ranges, counts and trailing bytes before storing state.
 
+The Space welcome includes `landingRegions`, a list of zero-based indices
+into the map's eligible box regions in mission registration order. The
+client uses those boxes and samples their decks before replaying flight
+commands. It rejects duplicate or out-of-range registrations. An absent
+list means no registered regions. The server checks its live registrations
+on every firing tick, including for gunners. Clients continue to send held
+triggers and display launches from the server.
+
 **Pilot and gunner controls** (kind 16, revision 1, required in Space matches).
 Carried in the 2005 input packet's records section (`flags & 2`), aligned by
 sequence to the bundled `BNI1` movement commands: `count:u8` (1 to 8), then per
@@ -972,7 +1000,7 @@ record and field writers: every entity at its largest record (each hull with
 the most seats any of its vehicle classes has, as many soldiers seated as
 there are seats) and every producer's every field at its largest payload (a
 unit field with the longest repair identity and every weapon of the
-best-armed soldier class at its fullest, a soldier display of 11 bytes, each
+best-armed soldier class at its fullest, a soldier display of 13 bytes, each
 JSON presentation record with every number at its longest form, names of 32
 bytes, the records of players who have each beaten every player on both teams,
 each checked against its writer). The writer fills parts in order and opens a

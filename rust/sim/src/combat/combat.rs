@@ -505,9 +505,9 @@ fn aim(c: &mut Combat, b: &Body, eye_height: f64) {
 // A blocked tick may still update timers and kick in the surrounding solver.
 // The retained control edges are consumed at their original observation point.
 // Reordering this check can accidentally make a held trigger fire again.
-fn fire_blocked(b: &Body, gun_underwater: bool, stick: f64, allow_jump_fall: bool) -> bool {
+fn fire_blocked(b: &Body, gun_underwater: bool, stick: f64) -> bool {
     use super::shared_rules::{air_holds_guns, guns_held};
-    guns_held(air_holds_guns(b.air, allow_jump_fall), truthy(b.dive), b.lock, b.rolled, b.posture == Posture::Prone, stick, gun_underwater)
+    guns_held(air_holds_guns(b.air), truthy(b.dive), b.lock, b.rolled, b.posture == Posture::Prone, stick, gun_underwater)
 }
 
 /// What update reads of the unit's controls (IntentControls take/held).
@@ -792,7 +792,7 @@ pub fn update_buffered(c: &mut Combat, id: u32, u: &mut Unit, defs: &CombatDefs,
     let family = world.battle_family();
     let primary = select_weapons(c, u, defs, family, fire_permitted);
     let b = body(u);
-    let blocked = fire_blocked(&b, c.gun_underwater, stick, family == bfe_family::GameFamily::Swbf2) || !fire_permitted;
+    let blocked = fire_blocked(&b, c.gun_underwater, stick) || !fire_permitted;
     // Who answers each press, by the weapon in hand once the switch is made
     // (`press_taker`, the rule the player's own prediction asks too). A press
     // reaches here only while his movement lets him fire (`Units::combat_update`
@@ -1473,8 +1473,12 @@ fn swbf2_arc(c: &mut Combat, u: &mut Unit, defs: &CombatDefs, shot: &Shot, def: 
     jsrt::sort::js_sort_buffered(candidates, &mut |x: &ArcCandidate, y: &ArcCandidate| x.a - y.a, &mut scratch.sort);
     let weapon_def = c.weapons[i].def;
     let weapon_level = c.weapons[i].level;
-    let bolt = def.name.as_deref().is_some_and(|name| world.has_lightning_for(weapon_def, weapon_level, name));
-    let lightning_name = def.name.as_deref().unwrap_or("");
+    // The 2005 mission's effects are loaded by the renderer only. Report the
+    // named bolt even on a headless host. Keep the existing collision origins
+    // and random draws independent of that extra visual link.
+    let lightning = def.name.as_deref().filter(|name| !name.is_empty());
+    let physical_chain = lightning.is_some_and(|name| world.has_lightning_for(weapon_def, weapon_level, name));
+    let mut visual_from = p;
     let shared_targets = if def.no_chaining { candidates.len() } else { 0 };
     let mut damage = super::defs::emitter_damage(def.damage, def.max_damage, charge, shared_targets);
     let mut from = p;
@@ -1517,10 +1521,20 @@ fn swbf2_arc(c: &mut Combat, u: &mut Unit, defs: &CombatDefs, shot: &Shot, def: 
         if def.smolder_damage_rate > 0.0 && def.smolder_timer > 0.0 {
             world.apply_burn_arc_target(cand.index, def.smolder_damage_rate, def.smolder_timer, def.smolder_effect.as_deref());
         }
-        if bolt {
-            world.presentation(&Presentation::Lightning { definition: weapon_def, level: weapon_level, name: lightning_name, from: ray_from, to: t, charge, channel: if links == 0.0 { Some(channel) } else { None } });
-            if !def.no_chaining && (links == 0.0 || roll(c, world) > 0.3) {
-                from = t;
+        if let Some(name) = lightning {
+            world.presentation(&Presentation::Lightning {
+                definition: weapon_def, level: weapon_level, name, from: visual_from, to: t, charge,
+                channel: (links == 0.0 || def.no_chaining).then_some(channel),
+            });
+            if !def.no_chaining {
+                if physical_chain {
+                    if links == 0.0 || roll(c, world) > 0.3 {
+                        from = t;
+                    }
+                    visual_from = from;
+                } else {
+                    visual_from = t;
+                }
             }
         }
         links += 1.0;
@@ -1529,11 +1543,11 @@ fn swbf2_arc(c: &mut Combat, u: &mut Unit, defs: &CombatDefs, shot: &Shot, def: 
     if let Some(name) = def.aimer_effect.as_deref() {
         world.emit_swbf2_effect(name, &p, Some(&d), None);
     }
-    if links == 0.0 && bolt {
+    if let Some(name) = lightning.filter(|_| links == 0.0) {
         let hit = world.cast(&p, &d, l, false);
         let mut to = p;
         to.add_scaled_vector(&d, hit.map(|h| h.distance).unwrap_or(l));
-        world.presentation(&Presentation::Lightning { definition: weapon_def, level: weapon_level, name: lightning_name, from: p, to, charge, channel: Some(channel) });
+        world.presentation(&Presentation::Lightning { definition: weapon_def, level: weapon_level, name, from: p, to, charge, channel: Some(channel) });
     }
 }
 
@@ -1718,17 +1732,17 @@ fn falloff(distance: f64, inner: f64, outer: f64) -> f64 {
 /// family: a 2005 battle puts its timed modifiers on the amounts first; every
 /// other battle runs the released body below and nothing else.
 #[allow(clippy::too_many_arguments)]
-pub fn damage_with<W: ImpactWorld + ?Sized>(c: &mut Combat, u: &mut Unit, defs: &CombatDefs, amount: f64, on_shield: f64, source: Option<Vector3>, attacker: Attacker, info: &DamageInfo, world: &mut W) {
+pub fn damage_with<W: ImpactWorld + ?Sized>(c: &mut Combat, u: &mut Unit, _defs: &CombatDefs, amount: f64, on_shield: f64, source: Option<Vector3>, attacker: Attacker, info: &DamageInfo, world: &mut W) {
     match world.impact_family() {
-        bfe_family::GameFamily::Swbf2 => swbf2_damage_with(c, u, defs, amount, on_shield, source, attacker, info, world),
-        _ => released_damage_with(c, u, defs, amount, on_shield, source, attacker, info, world),
+        bfe_family::GameFamily::Swbf2 => swbf2_damage_with(c, u, amount, on_shield, source, attacker, info, world),
+        _ => released_damage_with(c, u, 0.0, amount, on_shield, source, attacker, info, world),
     }
 }
 
 /// A 2005 battle's hit: the attacker's offence and the victim's defence
 /// modifiers scale both amounts, then the released body applies them.
 #[allow(clippy::too_many_arguments)]
-fn swbf2_damage_with<W: ImpactWorld + ?Sized>(c: &mut Combat, u: &mut Unit, defs: &CombatDefs, amount: f64, on_shield: f64, source: Option<Vector3>, attacker: Attacker, info: &DamageInfo, world: &mut W) {
+fn swbf2_damage_with<W: ImpactWorld + ?Sized>(c: &mut Combat, u: &mut Unit, amount: f64, on_shield: f64, source: Option<Vector3>, attacker: Attacker, info: &DamageInfo, world: &mut W) {
     let (amount, on_shield) = match world.impact_scale(attacker) {
         Some(scale) if scale.is_finite() && scale >= 0.0 => (
             if amount.is_finite() { amount * scale } else { amount },
@@ -1737,7 +1751,10 @@ fn swbf2_damage_with<W: ImpactWorld + ?Sized>(c: &mut Combat, u: &mut Unit, defs
         Some(_) => return,
         None => (amount, on_shield),
     };
-    released_damage_with(c, u, defs, amount, on_shield, source, attacker, info, world);
+    let floor = if info.kind == super::world::DamageKind::Hit && c.max_health.is_finite() {
+        c.max_health * world.impact_ai_damage_threshold(attacker)
+    } else { 0.0 };
+    released_damage_with(c, u, floor, amount, on_shield, source, attacker, info, world);
 }
 
 /// damage(amount, onShield, source, attacker, info).
@@ -1748,8 +1765,7 @@ fn swbf2_damage_with<W: ImpactWorld + ?Sized>(c: &mut Combat, u: &mut Unit, defs
 // Lethal damage detaches seats and can trigger an immediate nested explosion.
 // No queued task defers death to the following registry victim or world tick.
 // A corpse rejects later damage while its removal timer keeps advancing.
-fn released_damage_with<W: ImpactWorld + ?Sized>(c: &mut Combat, u: &mut Unit, defs: &CombatDefs, amount: f64, on_shield: f64, source: Option<Vector3>, attacker: Attacker, info: &DamageInfo, world: &mut W) {
-    let _ = defs;
+fn released_damage_with<W: ImpactWorld + ?Sized>(c: &mut Combat, u: &mut Unit, floor: f64, amount: f64, on_shield: f64, source: Option<Vector3>, attacker: Attacker, info: &DamageInfo, world: &mut W) {
     let mut amount = amount;
     if c.dead || amount.is_nan() || amount <= 0.0 {
         return;
@@ -1771,7 +1787,15 @@ fn released_damage_with<W: ImpactWorld + ?Sized>(c: &mut Combat, u: &mut Unit, d
     if amount.is_nan() || amount <= 0.0 {
         return;
     }
-    c.health -= amount;
+    // A player may already have taken this life below the AI floor. A
+    // blocked hit must neither heal it nor take over damage attribution.
+    if floor > 0.0 && c.health - amount < floor {
+        if c.health <= floor { return; }
+        amount = c.health - floor;
+        c.health = floor;
+    } else {
+        c.health -= amount;
+    }
     c.last_attacker = attacker;
     world.impact_damaged(amount, attacker, info, source, u, c);
     if c.health.is_nan() || c.health <= 0.0 {
@@ -1934,36 +1958,18 @@ mod tests {
     }
 
     #[test]
-    fn swbf2_allows_jump_and_fall_fire_but_still_blocks_thrown_and_dive() {
-        for air in [Air::Jump, Air::Fall] {
-            let b = body_with_air(Some(air));
-            assert!(fire_blocked(&b, false, 0.0, false));
-            assert!(!fire_blocked(&b, false, 0.0, true));
+    fn the_battle_and_prediction_hold_airborne_guns_except_in_jet_flight() {
+        for (air, held) in [(None, false), (Some(Air::Jump), true), (Some(Air::Fall), true),
+                            (Some(Air::Thrown), true), (Some(Air::Jet), false)] {
+            let word = crate::client::weapon_air_word(air);
+            let predicted = crate::prediction::weapons::fire_blocked(word, false, 0.0, false, Some(Posture::Stand), 0.0, false);
+            assert_eq!(fire_blocked(&body_with_air(air), false, 0.0), held, "{air:?}");
+            assert_eq!(predicted, held, "{air:?}");
         }
-        let jet = body_with_air(Some(Air::Jet));
-        assert!(!fire_blocked(&jet, false, 0.0, false));
-        assert!(!fire_blocked(&jet, false, 0.0, true));
-
-        let thrown = body_with_air(Some(Air::Thrown));
-        assert!(fire_blocked(&thrown, false, 0.0, false));
-        assert!(fire_blocked(&thrown, false, 0.0, true));
-
         let mut diving = body_with_air(None);
         diving.dive = 1.0;
-        assert!(fire_blocked(&diving, false, 0.0, true));
-        assert!(fire_blocked(&body_with_air(None), true, 0.0, true));
-    }
-
-    // The player's own prediction of a 2005 soldier holds his guns in exactly the air states the
-    // battle holds them in: a shot fired in a jump or a fall leaves his gun at the click on his
-    // screen, not when the world's copy arrives.
-    #[test]
-    fn a_2005_soldiers_own_prediction_fires_in_the_air_states_the_battle_fires_in() {
-        for air in [None, Some(Air::Jump), Some(Air::Fall), Some(Air::Thrown), Some(Air::Jet)] {
-            let word = crate::client::swbf2_air_word(air);
-            let predicted = crate::prediction::weapons::fire_blocked(word, false, 0.0, false, Some(Posture::Stand), 0.0, false);
-            assert_eq!(predicted, fire_blocked(&body_with_air(air), false, 0.0, true), "{air:?}");
-        }
+        assert!(fire_blocked(&diving, false, 0.0));
+        assert!(fire_blocked(&body_with_air(None), true, 0.0));
     }
 
     #[test]
@@ -1977,6 +1983,7 @@ mod tests {
 
         struct FakeArcWorld {
             targets: Vec<ArcTarget>,
+            bolts: Vec<(Vector3, Vector3, Option<f64>)>,
             hurts: Vec<(usize, f64)>,
             burns: Vec<(usize, f64, f64, Option<String>)>,
             effects: Vec<(String, Vector3, Option<Vector3>)>,
@@ -2017,7 +2024,11 @@ mod tests {
             fn died(&mut self, _: &mut Unit, _: &mut Combat) {}
             fn blown_apart(&mut self, _: f64, _: &mut Unit, _: &mut Combat) {}
             fn respawn(&mut self, _: &mut Unit, _: &mut Combat) {}
-            fn presentation(&mut self, _: &Presentation) {}
+            fn presentation(&mut self, event: &Presentation) {
+                if let Presentation::Lightning { from, to, channel, .. } = event {
+                    self.bolts.push((*from, *to, *channel));
+                }
+            }
             fn next_gun(&mut self, _: &mut Unit, _: &mut Combat) -> Option<Vector3> { None }
             fn gun_at(&mut self, _: (f64, f64)) -> Option<Vector3> { None }
             fn shield_hit(&mut self, _: f64, _: f64, _: Option<Vector3>, _: bool) {}
@@ -2070,6 +2081,7 @@ mod tests {
                 ArcTarget { origin: Vector3::new(0.0, 1.0, -0.5), center: Some(Vector3::new(0.0, 1.0, -0.5)), radius: Some(1.0), relation: -1.0 },
             ],
             hurts: Vec::new(),
+            bolts: Vec::new(),
             burns: Vec::new(),
             effects: Vec::new(),
         };
@@ -2095,6 +2107,23 @@ mod tests {
         world.hurts.clear();
         arc(&mut combat, &mut unit, &defs, &partial, &stronger, &Edges::default(), &mut world, &mut scratch);
         assert_eq!(world.hurts, vec![(0, 16.5), (1, 16.5)]);
+
+        // No effect library on this host. Only a named bolt should produce
+        // lightning, with one held origin and any successors joined to it.
+        assert!(world.bolts.is_empty());
+        let caster = ArcDef { name: Some(Rc::from("spark")), no_chaining: false, jump: 10., ..arc_def.clone() };
+        world.targets.truncate(2);
+        world.hurts.clear();
+        arc(&mut combat, &mut unit, &defs, &shot, &caster, &Edges::default(), &mut world, &mut scratch);
+        assert_eq!(world.hurts, vec![(0, 19.), (1, 19.)]);
+        assert_eq!(world.bolts.len(), 2);
+        assert_eq!(world.bolts[0].2, Some(0.));
+        assert_eq!(world.bolts[1].0, world.bolts[0].1);
+        assert_eq!(world.bolts[1].2, None);
+        world.targets.clear();
+        world.bolts.clear();
+        arc(&mut combat, &mut unit, &defs, &shot, &caster, &Edges::default(), &mut world, &mut scratch);
+        assert_eq!(world.bolts, vec![(Vector3::new(0., 1., 0.), Vector3::new(0., 1., 14.), Some(0.))]);
 
         // AffectFriends = false skips friendly targets; AffectEnemies = false skips enemy targets.
         let mut friend_only = arc_def.clone();
@@ -2988,6 +3017,32 @@ mod rearm_tests {
         };
         unit.controls.pressed = vec![false, false];
         (defs, combat, unit)
+    }
+
+    #[test]
+    fn swbf2_holds_both_gun_triggers_until_landing_or_jet_ignition() {
+        for channel in [0, 1] {
+            for free in [None, Some(Air::Jet)] {
+                let (mut defs, mut combat, mut unit) = zoom_rifle_setup();
+                defs.weapons.set(DefId(1), weapon_obj(vec![("channel", Js::Num(1.0)),
+                    ("RoundsPerClip", Js::Num(2.0)), ("ammo", Js::Num(2.0)), ("ShotDelay", Js::Num(0.1))]));
+                combat.weapons.push(crate::gen::Weapon::create(DefId(1), &defs.weapons, true));
+                combat.seen.push(Seen::default());
+                let mut world = ZoomTestWorld::new(bfe_family::GameFamily::Swbf2);
+                let mut scratch = Scratch::default();
+                unit.controls.pressed[channel] = true;
+                unit.intent.buttons[channel] = 1.0;
+                for air in [Some(Air::Jump), Some(Air::Fall), free] {
+                    let UnitBody::Soldier(body) = &mut unit.soldier else { unreachable!() };
+                    body.air = air;
+                    body.grounded = air.is_none();
+                    update_buffered(&mut combat, 0, &mut unit, &defs, 1.0 / 60.0, 0.0, &Edges::default(), &mut world, &mut scratch);
+                    assert_eq!(scratch.shots.len(), usize::from(air == free), "{channel} {air:?}");
+                    let gun = &combat.weapons[channel];
+                    assert_eq!(gun.clip, 1.0 - f64::from(air == free) * gun.per_shot);
+                }
+            }
+        }
     }
 
     #[test]

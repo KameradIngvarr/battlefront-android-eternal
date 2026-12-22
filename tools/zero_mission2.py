@@ -32,7 +32,7 @@ HULL_RIGS_VERSION = 14
 OWN_SOUND_VERSION = 15
 # The maps whose missions share a sound sub-level with another map's: the
 # Galactic Civil War space battles share spa1gcw, the Clone Wars ones spa2cw.
-SHARED_SOUND_MAPS = ("spa1", "spa3", "spa6", "spa7", "spa8", "spa9")
+STOCK_SPACE_MAPS = ("spa1", "spa3", "spa6", "spa7", "spa8", "spa9")
 # The generation from which a map's collision masks follow each class's collision lists (SoldierCollision,
 # VehicleCollision, ..., VehicleCollisionOnly: extract_swbf2.collision_rules): every map prepared before it is
 # prepared again. Only the map step writes collision masks (the map's, its props' and its layers'), so nothing
@@ -43,6 +43,14 @@ COLLISION_LISTS_VERSION = 16
 # prepared again. Only the map step places a map's and its props' collision primitives; an army's collision is
 # not refined (zero_world.place_shape keeps 16 sides unless the map step asks), so nothing else is.
 CYLINDERS_VERSION = 17
+# Mod roots use the same generation as the library. Only mods need new mission receipts.
+MOD_MISSIONS_VERSION = 18
+HUD_ART_VERSION = 19
+BUFF_EFFECTS_VERSION = 20
+REMASTER_VERSION = 21
+# Each stock Space map gains path group metadata. A map and its mission
+# effects also need the meshes and explosions requested only by script.
+SCRIPTED_FIELDS_VERSION = 22
 # Every generation since the first prepared files that still play (OLDEST_RULED), each with the rule
 # still_done applies for it. A generation step (content-version.json "swbf2") with no rule here stops the
 # preparation instead of keeping every step of an older tree and calling it the new generation.
@@ -53,6 +61,11 @@ GENERATION_RULES = {
     OWN_SOUND_VERSION: "the maps whose missions share a sound sub-level",
     COLLISION_LISTS_VERSION: "every map (collision lists)",
     CYLINDERS_VERSION: "every map (large cylinders)",
+    MOD_MISSIONS_VERSION: "mod missions only (keep every stock step)",
+    HUD_ART_VERSION: "shared HUD and map overrides with stale equipment art (checked by catalog)",
+    REMASTER_VERSION: "maps, armies, mission effects, scenery and shared first-person and HUD data",
+    SCRIPTED_FIELDS_VERSION: "stock Space maps and mission effects (path groups and asteroid fields)",
+    BUFF_EFFECTS_VERSION: "mission effects with soldier buff glows (checked by zero_fx2.pack_current)",
 }
 
 
@@ -87,22 +100,24 @@ def run_order(item):
 
 
 def still_done(done, version):
-    """The finished steps a preparation of an older generation keeps, by a named
-    rule for each later generation: every map unless it predates
-    MAPS_CURRENT_VERSION, COLLISION_LISTS_VERSION or CYLINDERS_VERSION, every army
-    unless it predates HULL_RIGS_VERSION, and the maps of SHARED_SOUND_MAPS unless they are at
-    OWN_SOUND_VERSION. A tools generation with no rule (unruled_generations) is an
-    error, never a tree kept whole under a new number."""
+    """Keep finished steps that no later generation changed. Refuse an
+    upgrade if the tools have no rule for any generation in the chain."""
     missing = unruled_generations()
     if missing and version < PREPARED_VERSION:
         raise RuntimeError(f"the 2005 tools step to generation {PREPARED_VERSION} with no rule for generation(s) "
                            f"{missing} in zero_mission2.GENERATION_RULES: which prepared steps must run again?")
+    # These products share material, layer and attachment records. Retain the
+    # independent audio enhancement cache, videos and aiming shapes only.
+    if version < REMASTER_VERSION <= PREPARED_VERSION:
+        return [key for key in done if key.startswith(("audio:", "movies:", "reticles:"))]
     prefixes = []
     if version < MAPS_CURRENT_VERSION or version < COLLISION_LISTS_VERSION or version < CYLINDERS_VERSION:
         prefixes.append("map:")
     if version < HULL_RIGS_VERSION:
         prefixes.append("side:")
-    again = {f"map:{map_id}" for map_id in SHARED_SOUND_MAPS} if version < OWN_SOUND_VERSION else set()
+    again = {f"map:{map_id}" for map_id in STOCK_SPACE_MAPS} if version < OWN_SOUND_VERSION else set()
+    if version < SCRIPTED_FIELDS_VERSION <= PREPARED_VERSION:
+        again.update(f"{step}:{m}" for m in STOCK_SPACE_MAPS for step in ("map", "effects"))
     return [key for key in done if not key.startswith(tuple(prefixes)) and key not in again]
 # The two battles proven first; they are prepared before the rest of the game's list.
 OPENING_MISSIONS = {"tat2": "tat2g_eli", "spa6": "spa6c_ass"}
@@ -110,6 +125,123 @@ OPENING_MISSIONS = {"tat2": "tat2g_eli", "spa6": "spa6c_ass"}
 # the tables that turn a list entry's mode and era keys into the mission script's name.
 MISSION_LIST = ("missionlist", "shell.lvl")
 LIST_GLOBALS = ("sp_missionselect_listbox_contents", "mp_missionselect_listbox_contents", "gMapModes", "gMapEras")
+
+
+# Standard v1.3 era/mode definitions used as fallback when an add-on declares v1.3 modes
+# (such as Campaign `mode_c` or Siege `mode_siege`) against a stock shell.lvl.
+V13_FALLBACK_MODES = (
+    {"key": "mode_c", "subst": "c", "showstr": "modename.name.c", "descstr": "modename.description.c"},
+    {"key": "mode_obj", "subst": "obj", "showstr": "modename.name.obj", "descstr": "modename.description.obj"},
+    {"key": "mode_siege", "subst": "siege", "showstr": "modename.name.siege", "descstr": "modename.description.siege"},
+    {"key": "mode_seige", "subst": "seige", "showstr": "modename.name.siege", "descstr": "modename.description.siege"},
+    {"key": "mode_uber", "subst": "uber", "showstr": "modename.name.uber", "descstr": "modename.description.uber"},
+    {"key": "mode_bf1", "subst": "bf1", "showstr": "modename.name.bf1", "descstr": "modename.description.bf1"},
+    {"key": "mode_holo", "subst": "holo", "showstr": "modename.name.holo", "descstr": "modename.description.holo"},
+    {"key": "mode_ord66", "subst": "ord66", "showstr": "modename.name.ord66", "descstr": "modename.description.ord66"},
+    {"key": "mode_dm", "subst": "dm", "showstr": "modename.name.dm", "descstr": "modename.description.dm"},
+    {"key": "mode_tdm", "subst": "tdm", "showstr": "modename.name.tdm", "descstr": "modename.description.tdm"},
+    {"key": "mode_space", "subst": "space", "showstr": "modename.name.space", "descstr": "modename.description.space"},
+    {"key": "mode_c1", "subst": "c1", "showstr": "modename.name.c1", "descstr": "modename.description.c1"},
+    {"key": "mode_c2", "subst": "c2", "showstr": "modename.name.c2", "descstr": "modename.description.c2"},
+    {"key": "mode_c3", "subst": "c3", "showstr": "modename.name.c3", "descstr": "modename.description.c3"},
+    {"key": "mode_c4", "subst": "c4", "showstr": "modename.name.c4", "descstr": "modename.description.c4"},
+    {"key": "mode_hctf", "subst": "hctf", "showstr": "modename.name.hctf", "descstr": "modename.description.hctf"},
+    {"key": "mode_vhcon", "subst": "vhcon", "showstr": "modename.name.vhcon", "descstr": "modename.description.vhcon"},
+    {"key": "mode_vhtdm", "subst": "vhtdm", "showstr": "modename.name.vhtdm", "descstr": "modename.description.vhtdm"},
+    {"key": "mode_vhctf", "subst": "vhctf", "showstr": "modename.name.vhctf", "descstr": "modename.description.vhctf"},
+    {"key": "mode_avh", "subst": "avh", "showstr": "modename.name.avh", "descstr": "modename.description.avh"},
+    {"key": "mode_lms", "subst": "lms", "showstr": "modename.name.lms", "descstr": "modename.description.lms"},
+    {"key": "mode_vh", "subst": "vh", "showstr": "modename.name.vh", "descstr": "modename.description.vh"},
+    {"key": "mode_race", "subst": "race", "showstr": "modename.name.race", "descstr": "modename.description.race"},
+    {"key": "mode_koh", "subst": "koh", "showstr": "modename.name.koh", "descstr": "modename.description.koh"},
+    {"key": "mode_tdf", "subst": "tdf", "showstr": "modename.name.tdf", "descstr": "modename.description.tdf"},
+    {"key": "mode_surv", "subst": "surv", "showstr": "modename.name.surv", "descstr": "modename.description.surv"},
+    {"key": "mode_rpg", "subst": "rpg", "showstr": "modename.name.rpg", "descstr": "modename.description.rpg"},
+    {"key": "mode_wav", "subst": "wav", "showstr": "modename.name.wav", "descstr": "modename.description.wav"},
+    {"key": "mode_ctrl", "subst": "ctrl", "showstr": "modename.name.ctrl", "descstr": "modename.description.ctrl"},
+    {"key": "mode_jhu", "subst": "jhu", "showstr": "modename.name.jhu", "descstr": "modename.description.jhu"},
+    {"key": "mode_wea", "subst": "wea", "showstr": "modename.name.wea", "descstr": "modename.description.wea"},
+    {"key": "mode_ins", "subst": "ins", "showstr": "modename.name.ins", "descstr": "modename.description.ins"},
+)
+
+
+def era_code(letter):
+    """Map a 2005 era letter (`c`, `g`, or any v1.3 single-character era code) to its canonical era id."""
+    if not isinstance(letter, str) or len(letter) != 1:
+        return None
+    low = letter.lower()
+    if not (low.isascii() and low.isalnum()):
+        return None
+    return profile(SWBF2).mission_eras.get(low, low)
+
+
+def _normalize_lua_table(value):
+    """Unwrap lossless `{"$bfe": "table", "entries": [[k, v], ...]}` dicts to string-keyed dicts."""
+    if isinstance(value, dict):
+        if value.get("$bfe") == "table" and isinstance(value.get("entries"), list):
+            out = {}
+            for pair in value["entries"]:
+                if isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str):
+                    out[pair[0]] = _normalize_lua_table(pair[1])
+            return out
+        return {k: _normalize_lua_table(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_lua_table(item) for item in value]
+    return value
+
+
+def _table_rows(value):
+    """Rows in Lua array order, including sparse lists and lists with extra named fields."""
+    if isinstance(value, dict) and value.get("$bfe") == "table" and isinstance(value.get("entries"), list):
+        indexed = [pair for pair in value["entries"] if isinstance(pair, list) and len(pair) == 2
+                   and (type(pair[0]) is int or isinstance(pair[0], float) and pair[0].is_integer())
+                   and pair[0] >= 1]
+        value = [row for _, row in sorted(indexed, key=lambda pair: pair[0])]
+    if not isinstance(value, list):
+        return []
+    return [_normalize_lua_table(row) for row in value if isinstance(row, dict)]
+
+
+def with_extended_tables(tables):
+    """Return `tables` augmented with v1.3 fallback modes and eras that are absent from `tables`."""
+    modes = _table_rows(tables.get("gMapModes"))
+    have_mode_keys = {m.get("key") for m in modes if isinstance(m.get("key"), str)}
+    for extra in V13_FALLBACK_MODES:
+        if extra["key"] not in have_mode_keys:
+            modes.append(dict(extra))
+            have_mode_keys.add(extra["key"])
+    eras = _table_rows(tables.get("gMapEras"))
+    have_era_letters = {e.get("subst", "").lower() for e in eras if isinstance(e.get("subst"), str)}
+    for ch in "abcdefghijklmnopqrstuvwxyz12":
+        if ch not in have_era_letters:
+            eras.append({"key": f"era_{ch}", "subst": ch, "showstr": f"common.era.{era_code(ch)}"})
+            have_era_letters.add(ch)
+    return {**tables, "gMapModes": modes, "gMapEras": eras}
+
+
+def read_mission_list_tables(shell_path):
+    """Read `LIST_GLOBALS` from `shell.lvl`, preloading `ifs_era_handler` when the archive ships it."""
+    from zero_scripts2 import script_index
+    shell_path = Path(shell_path)
+    preload = ()
+    if shell_path.is_file():
+        try:
+            scripts = script_index(shell_path.read_bytes())
+        except (OSError, ValueError):
+            scripts = {}
+        if "ifs_era_handler" in scripts:
+            preload = ("ifs_era_handler",)
+    script, _ = MISSION_LIST
+    if not preload:
+        return read_script_globals(shell_path, script, LIST_GLOBALS, preload=preload)
+    # The v1.3 handler also publishes its tables as custom_* globals. A shell may
+    # leave the public name empty until its menu initializes.
+    names = LIST_GLOBALS + tuple(f"custom_{key}" for key in LIST_GLOBALS)
+    values = read_script_globals(shell_path, script, names, preload=preload)
+    return with_extended_tables({
+        key: _table_rows(values.get(key)) or _table_rows(values.get(f"custom_{key}"))
+        for key in LIST_GLOBALS
+    })
 
 
 def mission_archive(map_id=None):
@@ -132,42 +264,84 @@ def opening_manifest(map_id, script=None):
 
 
 def list_missions(tables):
-    """The missions a mission list offers, in its order: dicts with map, era (cw, gcw), mode (the script's
-    suffix), script, and whether the multiplayer list offers it too. `tables` holds LIST_GLOBALS."""
-    eras = profile(SWBF2).mission_eras
-    modes = [(m["key"], m["subst"], m) for m in tables.get("gMapModes") or []
-             if isinstance(m, dict) and isinstance(m.get("key"), str) and isinstance(m.get("subst"), str)]
-    letters = [(e["subst"], e) for e in tables.get("gMapEras") or []
-               if isinstance(e, dict) and isinstance(e.get("subst"), str) and e["subst"] in eras]
-    text = lambda table, key: table[key] if isinstance(table.get(key), str) else None
-    online = {entry["mapluafile"]: entry for entry in tables.get("mp_missionselect_listbox_contents") or []
-              if isinstance(entry, dict) and isinstance(entry.get("mapluafile"), str)}
+    """Both lists in menu order. Older catalogs imply single-player membership."""
+    rows = _single_player_rows(tables)
+    seen = {row["script"]: row for row in rows}
+    online = tables.get("mp_missionselect_listbox_contents") or []
+    for row in _single_player_rows({**tables, "sp_missionselect_listbox_contents": online}, "hosted"):
+        if row["script"] not in seen:
+            row["singleplayer"] = False
+            rows.append(row)
+            seen[row["script"]] = row
+        elif "mapColor" in row:
+            # The same mission can be listed with different colours in each menu.
+            seen[row["script"]].setdefault("mapColor", {}).update(row["mapColor"])
+    return rows
+
+
+def _single_player_rows(tables, menu="instant"):
+    """The missions a mission list offers, in its order: dicts with map, era (cw, gcw, or custom era letter),
+    mode (the script's suffix), script, and whether the multiplayer list offers it too. `tables` holds LIST_GLOBALS."""
+    modes = [(m["key"], m["subst"], m) for m in _table_rows(tables.get("gMapModes"))
+             if isinstance(m.get("key"), str) and isinstance(m.get("subst"), str)]
+    letters = [(e["subst"].lower(), e) for e in _table_rows(tables.get("gMapEras")) if era_code(e.get("subst"))]
+
+    def text(table, key):
+        return table.get(key) if isinstance(table.get(key), str) else None
+
+    def override(changes, key, short):
+        # The patch uses the full field name. Older add-ons use just the substitution.
+        for name in (key, short):
+            if isinstance(changes.get(name), dict):
+                return changes[name]
+        return {}
+
+    online = {}
+    for entry in _table_rows(tables.get("mp_missionselect_listbox_contents")):
+        pattern = text(entry, "mapluafile")
+        if pattern:
+            online.setdefault(pattern.lower(), set()).update(key for key, flag in entry.items() if flag)
     found = []
-    for entry in tables.get("sp_missionselect_listbox_contents") or []:
-        pattern = entry.get("mapluafile") if isinstance(entry, dict) else None
-        if not isinstance(pattern, str) or pattern.count("%s") != 2:
+    for entry in _table_rows(tables.get("sp_missionselect_listbox_contents")):
+        pattern = text(entry, "mapluafile")
+        if not pattern or pattern.count("%s") != 2 or pattern.count("%") != 2:
             continue
         map_id = pattern.split("%", 1)[0].lower()
+        changes = entry.get("change") if isinstance(entry.get("change"), dict) else {}
+        # v1.3 applies the list entry's channels independently to the map name.
+        rgb = [int(v) if type(v) in (int, float) and 0 <= v <= 255 and int(v) == v else None
+               for v in (entry.get("red"), entry.get("green"), entry.get("blue"))]
+        mod_level = entry.get("isModLevel") == 1
+        color = {"modLevel": mod_level, "rgb": rgb} if mod_level or any(v is not None for v in rgb) else None
         for letter, era in letters:
             if not entry.get(f"era_{letter}"):
                 continue
+            era_override = override(changes, f"era_{letter}", letter)
+            era_label = text(era_override, "name")
             for key, subst, mode in modes:
                 if entry.get(f"{key}_{letter}"):
-                    found.append({"map": map_id, "era": eras[letter], "mode": subst,
+                    mode_override = override(changes, key, subst)
+                    mode_label = text(mode_override, "name")
+                    mode_desc = text(mode_override, "about") or text(mode_override, "desc") or text(mode, "descstr")
+                    found.append({"map": map_id, "era": era_code(letter), "mode": subst,
                                   "script": (pattern % (letter, subst)).lower(),
-                                  "online": bool(online.get(pattern, {}).get(f"{key}_{letter}")),
-                                  "modeName": text(mode, "showstr"), "modeDescription": text(mode, "descstr"),
-                                  "eraName": text(era, "showstr")})
+                                  "online": f"{key}_{letter}" in online.get(pattern.lower(), ()),
+                                  "modeName": mode_label or text(mode, "showstr"), "modeDescription": mode_desc,
+                                  "eraName": era_label or text(era, "showstr"),
+                                  **({"mapColor": {menu: color}} if color else {}),
+                                  **({"eraLabel": era_label} if era_label else {}),
+                                  **({"modeLabel": mode_label} if mode_label else {})})
     return found
 
 
-def listed_missions(game=None):
-    """Every mission the game's own Instant Action list offers whose script mission.lvl holds: list_missions
+def listed_missions(game=None, *, tables=None):
+    """Every mission the game's own lists offer whose script mission.lvl holds: list_missions
     rows, read by running the shell's mission list with the recording host."""
     from zero_scripts2 import script_index
     game = GAME if game is None else Path(game)
-    script, archive = MISSION_LIST
-    tables = read_script_globals(resolve(game, archive), script, LIST_GLOBALS)
+    _, archive = MISSION_LIST
+    if tables is None:
+        tables = read_mission_list_tables(resolve(game, archive))
     present = script_index(resolve(game, "mission.lvl").read_bytes())
     return [row for row in list_missions(tables) if row["script"] in present]
 
@@ -179,7 +353,7 @@ def write_menu_missions(root, listed, prepared):
     for row in listed:
         mission_id = f"swbf2/{row['map']}:{row['era']}:{row['mode']}"
         ready = bool(prepared(row["map"]))
-        rows.append({"id": mission_id, **{k: row[k] for k in ("map", "era", "mode", "script", "online")},
+        rows.append({"id": mission_id, **{k: row[k] for k in ("map", "era", "mode", "script", "online", "singleplayer") if k in row},
                      "prepared": ready, "plays": ready and mission_id not in held})
     data = json.dumps({"version": 2, "missions": rows}, indent=1).encode("utf-8")
     path = Path(root) / "missions.json"
@@ -225,15 +399,11 @@ def prepared_missions(listed=None):
 def layer_name_parts(mission_archive):
     """Read identifier constants used to name worlds and roles in installed PC scripts."""
     from zero_lua import mission_scripts
+    from zero_scripts2 import identifier_constants
     identifiers = set()
     if mission_archive.is_file():
         for body in mission_scripts(mission_archive.read_bytes()).values():
-            if not body.startswith(b"\x1bLua\x50\x01\x04\x04"):
-                continue
-            # Lua 5.0 string constants have type 4 and a size including the terminator.
-            for size, value in re.findall(rb"\x04(.{4})([A-Za-z0-9_]+)\x00", body, re.DOTALL):
-                if int.from_bytes(size, "little") == len(value) + 1:
-                    identifiers.add(value.decode("ascii").lower())
+            identifiers.update(identifier_constants(body))
     suffixes = {m[1] for name in identifiers if (m := re.fullmatch(r"[a-z]+[0-9]+_([a-z0-9]+)", name))}
     roles = {name.split("_")[1] for name in identifiers if name.count("_") >= 2}
     return suffixes, roles & identifiers
@@ -252,6 +422,86 @@ def data_files(manifest):
         yield path, names
 
 
+# The folders of a game's tree that hold no world: a ReadDataFile of "<folder>\\<file>.lvl" outside them
+# reads a world (or, for spa_sky.lvl, the sky of a space battle).
+NOT_WORLD_FOLDERS = frozenset({"side", "sound", "load", "fpm", "movies", "shell", "common"})
+SKY_ARCHIVE = "spa_sky.lvl"
+
+
+def read_spelling(raw, own=None):
+    """A ReadDataFile path as one spelling for comparing: lower case, forward slashes, the ";sublevel"
+    dropped, "dc:" (the mission's own add-on) kept. "../../addon/<id>/data/_lvl_pc/<file>" is the same file
+    as "dc:<file>" (zero_addon.normalize_addon_path) when <id> is the mission's own add-on (`own`; taken to
+    be when not known) and "addon:<id>/<file>" (that add-on's) otherwise."""
+    from zero_addon import normalize_addon_path
+    path, add_on = normalize_addon_path(raw.replace("\\", "/").lower().split(";", 1)[0])
+    if add_on is not None and own is not None and add_on != str(own).lower():
+        path = f"addon:{add_on}/{path[3:]}"
+    prefix = next((p for p in ("dc:", "addon:") if path.startswith(p)), "")
+    return prefix + "/".join(part for part in path[len(prefix):].split("/") if part)
+
+
+def plain_spelling(spelling):
+    """A read spelling's file within the data folder that holds it: "dc:" and "addon:<id>/" left out."""
+    if spelling.startswith("dc:"):
+        return spelling[3:]
+    if spelling.startswith("addon:"):
+        return spelling[6:].partition("/")[2]
+    return spelling
+
+
+def world_reads(manifest, own=None):
+    """The world archives a mission reads, in its order: [(spelling, layer names)] for each ReadDataFile of
+    "<folder>\\<world>.lvl" outside NOT_WORLD_FOLDERS and the space sky (read_spelling, `own` the mission's
+    add-on; names lower case). A world read twice keeps its first place and gathers the names of both reads."""
+    found = {}
+    for call in (manifest or {}).get("calls", []):
+        if call.get("name", call.get("function")) != "ReadDataFile":
+            continue
+        args = call.get("args") or []
+        if not args or not isinstance(args[0], str):
+            continue
+        spelling = read_spelling(args[0], own)
+        parts = plain_spelling(spelling).split("/")
+        # Some packs put a level's world, sound and loading screen in
+        # sibling directories. Their Core files supply shared resources.
+        if len(parts) == 4 and parts[0] == "levels" and parts[2] == "world":
+            if not parts[3].endswith(".lvl"):
+                continue
+        elif (len(parts) != 2 or parts[0] in NOT_WORLD_FOLDERS or not parts[1].endswith(".lvl")
+              or parts[1] == SKY_ARCHIVE or (parts[0] == "core" and parts[1] in
+                  {"ingame.lvl", "common.lvl", "fpanimset.lvl", "mapmask.lvl"})):
+            continue
+        names = found.setdefault(spelling, [])
+        suffix = args[0].partition(";")[2].lower()
+        if suffix and suffix not in names:
+            names.append(suffix)
+        names.extend(n for n in (s.lower() for s in args[1:] if isinstance(s, str)) if n not in names)
+    return list(found.items())
+
+
+def sky_read(manifest, own=None):
+    """The space sky a mission reads: (spelling, sub-archive name) of its ReadDataFile of spa_sky.lvl, or None."""
+    for call in (manifest or {}).get("calls", []):
+        args = (call.get("args") or []) if call.get("name", call.get("function")) == "ReadDataFile" else []
+        if args and isinstance(args[0], str):
+            spelling = read_spelling(args[0], own)
+            if spelling.rsplit("/", 1)[-1] == SKY_ARCHIVE:
+                names = [s.lower() for s in args[1:] if isinstance(s, str)]
+                return spelling, args[0].partition(";")[2].lower() or (names[0] if names else None)
+    return None
+
+
+def own_world(map_id):
+    """The world a map's missions are fought in, as data_files spells it ("spa/spa8.lvl"): a mod's plan's
+    first world (zero_addon.mod_worlds), else the game's convention, <planet>/<map>.lvl."""
+    from zero_addon import mod_world
+    planned = mod_world(map_id)
+    if planned:
+        return plain_spelling(planned["worlds"][0]["read"])
+    return f"{map_id[:3]}/{map_id}.lvl"
+
+
 def mission_assets(manifest, map_id):
     layers, sides, sounds = [], {}, []
     sky = None
@@ -263,8 +513,11 @@ def mission_assets(manifest, map_id):
             sides.setdefault(archive.stem, []).extend(names)
         elif archive.parent.name == "sound":
             sounds.extend(names)
-        elif archive.name == "spa_sky.lvl" and names:
-            sky = names[0]
+    # Two worlds can have the same relative path in different source archives.
+    from zero_addon import mod_world
+    planned = mod_world(map_id)
+    if planned and len(planned["worlds"]) > 1:
+        layers = dict(world_reads(manifest, planned.get("addOn"))).get(planned["worlds"][0]["read"], [])
     return {"layers": layers, "sides": sides, "sky": sky, "sound": sounds}
 
 
@@ -1056,6 +1309,9 @@ def prepare_opening(args, *, initializing=False):
             except (OSError, ValueError) as error:
                 errors.append({"id": "*", "label": "Shared sound and scripts", "error": str(error),
                                "cause": cause(Ran(False, [str(error)]))})
+            if not errors:
+                from zero_sound2 import prepare_voices
+                prepare_voices(GAME, PUBLIC / "audio")
         run_steps([s for s in pending if s[1] == "extra"], args.jobs, finish, workers=2)
     if keep:
         # Optional steps whose tools this computer lacks leave the sound Classic, not the game unprepared.

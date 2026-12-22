@@ -9,7 +9,7 @@ use bfe_content_native::{
     animation2::{
         self,
         player::{Arena, Player},
-        state::{Air, Direction, State, Tables},
+        state::{Action, Air, Direction, State, Tables},
         Archive, Character, Class,
     },
     GameFamily, Loader,
@@ -203,7 +203,21 @@ fn stride_fixture(scale: f64) -> (Class, bfe_content::Value) {
     let name = "umber_test_stand_runforward_full";
     let stride = |name| json!({"crc":zero_hash::crc_hex(name),"tracks":[zero_hash::crc_hex("DummyRoot"),zero_hash::crc_hex("shoe")],"flags":1,"offset":0,"frames":3});
     let upper = |name, offset| json!({"crc":zero_hash::crc_hex(name),"tracks":[zero_hash::crc_hex("bone_a_spine"),zero_hash::crc_hex("bone_l_thigh")],"flags":0,"offset":offset,"frames":3});
-    let data = json!({"fps":2,"banks":{"umber":{"clips":[stride(name), stride("umber_test_diveforward"), stride("umber_tool_stand_runforward"), upper("umber_pistol_stand_runforward",42), stride("umber_tool_sprint"), upper("umber_pistol_sprint",84)]}}});
+    let mut left = stride("umber_sabr_stand_runleft");
+    left["offset"] = json!(126);
+    let data = json!({"fps":2,"banks":{"umber":{"clips":[
+        stride(name), stride("umber_test_diveforward"), stride("umber_tool_stand_runforward"),
+        upper("umber_pistol_stand_runforward",42), stride("umber_tool_sprint"),
+        upper("umber_pistol_sprint",84), left, upper("umber_sabr_stand_runright_upper",42),
+        stride("umber_test_stand_walkforward_full"), stride("umber_test_sprint"),
+        upper("umber_test_stand_hitfront",42), upper("umber_test_stand_shoot_full",84),
+        {"crc":zero_hash::crc_hex("umber_paired_stand_idle_emote_full"),"tracks":[zero_hash::crc_hex("bone_l_thigh")],"flags":0,"offset":63,"frames":3},
+        upper("umber_paired_stand_idle_emote_upper",84),
+        stride("umber_paired_standalert_runforward_full"),
+        {"crc":zero_hash::crc_hex("umber_paired_standalert_runforward_upper"),"tracks":[zero_hash::crc_hex("bone_a_spine"),zero_hash::crc_hex("shoe")],"flags":0,"offset":42,"frames":3},
+        upper("umber_paired_stand_shoot_full",84), upper("umber_paired_stand_reload_full",84),
+        stride("umber_paired_sprint"),
+    ]}}});
     let meta = json::parse(&data.to_string()).unwrap();
     // Root and shoe translate. The spine and thigh keep their bind lengths,
     // so their independent ownership is visible in their rotations.
@@ -222,11 +236,14 @@ fn stride_fixture(scale: f64) -> (Class, bfe_content::Value) {
         .into_iter()
         .flatten()
         .flat_map(|(y, w, z)| [0., y, 0., w, 0., 0., z])
+        .chain([0., 1., 2., 0., -1., -2.].into_iter().flat_map(|x| [0., 0., 0., 1., x, 0., 0.]))
         .flat_map(f32::to_le_bytes)
         .collect();
     let archive = Archive::new(&meta, &bytes).unwrap();
     let def = json::parse(
-        &json!({"MaxSpeed":4,"SkeletonRootScale":scale,"weapons":[{"AnimationBank":"test"},{"AnimationBank":"pistol"}]}).to_string(),
+        &json!({"MaxSpeed":4,"SkeletonRootScale":scale,"weapons":[
+            {"AnimationBank":"test"},{"AnimationBank":"pistol"},{"AnimationBank":"sabr"},{"AnimationBank":"paired"}
+        ]}).to_string(),
     )
     .unwrap();
     let character = Character::bind(
@@ -253,6 +270,116 @@ fn stride_fixture(scale: f64) -> (Class, bfe_content::Value) {
         tables,
     };
     (class, def)
+}
+
+#[test]
+fn paired_upper_preserves_idle_legs_and_alert_stride_through_weapon_actions() {
+    let (class, _) = stride_fixture(1.);
+    assert!(class.tables.check_upper_tracks(&class.animation).unwrap() > 0);
+    let mut arena = Arena::new(1, 5).unwrap();
+    let mut pose = arena.slot(0, 5);
+    let mut player = Player::default();
+    // Projector idle: the base holds a quarter turn. The upper moves both
+    // spine and thigh, but only the spine should follow its keys.
+    for tick in 0..=30 {
+        let s = State { tick, weapon: 3, ..Default::default() };
+        player.publish(&class, s, &mut pose);
+        player.place_at(&class, tick.into(), false, &mut pose);
+        assert!((pose.world[2].elements[8] - 1.).abs() < 1e-6);
+    }
+    assert!((pose.world[4].elements[8] + 1.).abs() < 1e-6);
+
+    // A shot enters alert run. Its paired upper holds the shoe still.
+    for tick in 31..=90 {
+        let action = match tick {
+            31..=40 => Action::Fire,
+            61..=70 => Action::Reload,
+            _ => Action::None,
+        };
+        let s = State {
+            tick, weapon: 3, alert: true, velocity: [0., 0., 2.], action,
+            elapsed: 0.5, ..Default::default()
+        };
+        let row = class.tables.sample(&class.animation, &s, 0.).motion;
+        assert!(row.base.is_some() && row.lower.is_none() && row.upper.is_some());
+        player.publish(&class, s, &mut pose);
+        player.place_at(&class, tick.into(), false, &mut pose);
+        if tick >= 40 {
+            let z = -2. * (f64::from(tick) * DT).fract();
+            assert!((pose.world[1].elements[14] - z).abs() < 1e-6, "shoe at {tick}");
+            assert!(pose.world[2].elements[8].abs() < 1e-6, "thigh at {tick}");
+        }
+        if matches!(tick, 40 | 70 | 90) {
+            let turn = if tick == 90 { 1. } else { -1. };
+            assert!((pose.world[4].elements[8] - turn).abs() < 1e-6, "spine at {tick}");
+        }
+    }
+    let sprint = State { weapon: 3, sprint: true, velocity: [0., 0., 6.], ..Default::default() };
+    let row = class.tables.sample(&class.animation, &sprint, 0.).motion;
+    assert_eq!(row.base, class.animation.named_clip("umber_paired_sprint"));
+    assert!(row.upper.is_none() && !row.inherited_gait);
+}
+
+#[test]
+fn repeated_hits_preserve_the_stride_while_walking_running_and_firing() {
+    let (class, _) = stride_fixture(1.);
+    for (speed, sprint) in [(1., false), (4., false), (6., true)] {
+        let mut arena = Arena::new(2, 5).unwrap();
+        let mut players = [Player::default(), Player::default()];
+        let mut reacted = false;
+        for tick in 0..=24 {
+            let mut state = State {
+                tick,
+                sprint,
+                velocity: [0.5, 0., speed],
+                position: [0.5 * f64::from(tick) * DT, 0., speed * f64::from(tick) * DT],
+                ..Default::default()
+            };
+            if !sprint && tick >= 9 {
+                state.action = Action::Fire;
+                state.elapsed = f64::from(tick - 9) * DT;
+            }
+            for (i, player) in players.iter_mut().enumerate() {
+                if i == 1 && tick >= 4 {
+                    let from = if tick < 10 { 4 } else { 10 };
+                    state.hit_elapsed = Some(f64::from(tick - from) * DT);
+                }
+                let mut pose = arena.slot(i, 5);
+                player.publish(&class, state, &mut pose);
+                player.place_at(&class, f64::from(tick) - 0.5, false, &mut pose);
+            }
+            let plain = arena.slot(0, 5).world.to_vec();
+            let struck = arena.slot(1, 5);
+            // The hit clip turns a thigh by 90 degrees. The shoe, thighs and
+            // root must match the undamaged actor even between publications.
+            assert_eq!(&plain[..4], &struck.world[..4], "speed {speed}, tick {tick}");
+            reacted |= plain[4] != struck.world[4];
+            if tick >= 19 {
+                assert_eq!(plain[4], struck.world[4], "the reaction must fade completely");
+            }
+        }
+        assert!(reacted, "the spine still reacts at speed {speed}");
+    }
+}
+
+#[test]
+fn a_one_sided_stride_keeps_moving_legs_under_the_other_sides_arm_pose() {
+    let (class, _) = stride_fixture(1.);
+    let stride = class.animation.named_clip("umber_sabr_stand_runleft").unwrap();
+    for x in [2., -2.] {
+        let state = State { weapon: 2, velocity: [x, 0., 0.], ..Default::default() };
+        let sample = class.tables.sample(&class.animation, &state, 0.);
+        assert_eq!(sample.motion.lower.or(sample.motion.base), Some(stride));
+        assert_eq!(sample.rate, x / 2.);
+        assert!(sample.travel_yaw.abs() < 1e-9);
+        if x < 0. {
+            assert!(sample.motion.inherited_gait);
+            assert_eq!(
+                sample.motion.upper,
+                class.animation.named_clip("umber_sabr_stand_runright_upper")
+            );
+        }
+    }
 }
 
 #[test]
@@ -544,7 +671,6 @@ fn prepared_motion_from_inputs() {
 #[test]
 #[ignore = "requires a prepared firearm class and mission"]
 fn running_weapon_actions_keep_the_contact_chain() {
-    use bfe_content_native::animation2::state::Action;
     let root = std::env::var("BFE_SWBF2_CONTENT").unwrap();
     let query = std::env::var("BFE_MOTION_MISSION").unwrap();
     let name = std::env::var("BFE_MOTION_CLASS").unwrap();
@@ -583,7 +709,7 @@ fn running_weapon_actions_keep_the_contact_chain() {
         "bone_r_toe",
     ]
     .map(|n| rig.joint(n).unwrap());
-    for action in [Action::Fire, Action::Reload] {
+    for action in [Action::Fire, Action::Reload, Action::Hit] {
         let mut trial = Trial::new(def, 1, -0.7);
         let mut arena = Arena::new(2, rig.joints.len()).unwrap();
         let mut players = [Player::default(), Player::default()];
@@ -601,7 +727,8 @@ fn running_weapon_actions_keep_the_contact_chain() {
                 let mut s = gait;
                 if i == 1 && (30..75).contains(&tick) {
                     s.action = action;
-                    s.elapsed = f64::from(tick - 30) / 60.;
+                    let elapsed = tick - 30;
+                    s.elapsed = f64::from(if action == Action::Hit { elapsed % 10 } else { elapsed }) / 60.;
                 }
                 let mut pose = arena.slot(i, rig.joints.len());
                 p.publish(&class, s, &mut pose);

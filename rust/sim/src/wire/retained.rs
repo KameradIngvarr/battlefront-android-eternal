@@ -118,7 +118,9 @@ impl Frame {
 // any held baseline. Words are copied as they are, so IEEE bits are kept.
 struct Packed { tick: f64, epoch: f64, version: u64, words: Vec<f64>, bytes: Vec<u8> }
 impl Packed {
-    fn new() -> Self { Self { tick: 0., epoch: 0., version: 0, words: Vec::with_capacity(16 * 1024), bytes: Vec::with_capacity(8 * 1024) } }
+    fn new(bytes: usize) -> Self {
+        Self { tick: 0., epoch: 0., version: 0, words: Vec::with_capacity(16 * 1024), bytes: Vec::with_capacity(bytes.max(8 * 1024)) }
+    }
     // Layout: slot count, field count; per slot its heap length, its row and
     // its heap; per field its id, schema, generation and payload length.
     fn write(&mut self, snapshot: &WireSnapshot, heap: &mut Vec<f64>) -> Result<()> {
@@ -175,6 +177,36 @@ impl Packed {
 mod tests {
     use super::*;
     #[test]
+    fn vehicle_seat_yaw_keeps_turning_past_both_half_turns() {
+        use std::f64::consts::{PI, TAU};
+        let strings = Strings::default();
+        let mut slots = SnapshotSlotTable::default();
+        let mut frame = Frame::new(2, 0);
+        let vehicle = WireRecord { kind: WireRecordKind::Vehicle, id: 10., generation: 1.,
+            class_id: Some(2.), team: Some(1.), health: Some(500.),
+            quaternion: Some([0., 0., 0., 1.]), ..Default::default() };
+        // The pilot turns through the signed boundary, keeps turning and
+        // reverses. A second seat looks in the opposite direction.
+        let headings = [0., PI - 0.1, PI, PI + 0.1, PI + 0.6, TAU * 3. + 0.5, TAU * 3. + 0.4, -TAU - 0.3];
+        for (tick, yaw) in headings.into_iter().enumerate() {
+            let mount = WireRecord { kind: WireRecordKind::Mount, id: 10., tilt: 4., roll: -4.,
+                seats: Some(vec![WireSeatAngles { yaw, pitch: 0.2 }, WireSeatAngles { yaw: -yaw, pitch: -0.3 }]),
+                ..Default::default() };
+            frame.capture(tick as f64 + 1., 1., &[vehicle.clone(), mount], [].iter(), &mut slots,
+                &PositionBounds::LEGACY, None, &strings).unwrap();
+            let view = &frame.snapshot.slots[0].entry.mount;
+            assert_eq!((view.tilt, view.roll), (32767., -32767.));
+            for (i, (heading, pitch)) in [(yaw, 0.2), (-yaw, -0.3)].into_iter().enumerate() {
+                let [code, elevation] = view.seats[i];
+                assert_eq!(elevation, records::angle_code(pitch));
+                if heading.abs() <= PI { assert_eq!(code, records::angle_code(heading)); }
+                let error = crate::vehicles::hull::angle(code * PI / 32767. - heading);
+                assert!(error.abs() <= PI / 65534. + 1e-12, "seat {i} heading {heading} encoded as {code}");
+            }
+        }
+    }
+
+    #[test]
     fn indexed_hints_keep_last_records_and_first_previous_slot() {
         let strings = Strings::default(); let bounds = PositionBounds::LEGACY;
         let soldier = WireRecord { kind: WireRecordKind::Soldier, id: 0., generation: 1., class_id: Some(1.),
@@ -215,13 +247,19 @@ impl Ring {
     }
     /// A ring whose frames hold `capacity`'s working entries and fields.
     pub fn with_capacity(seats: usize, fields: usize, depth: usize, capacity: super::bounds::Capacity) -> Result<Self> {
-        if seats > 255 || fields > 1024 || depth == 0 || depth > 128 || capacity.slots > records::SLOT_COUNT || capacity.fields > 1024 {
+        Self::with_payload_capacity(seats, fields, depth, capacity, 0)
+    }
+    /// Reserve a scripted map's admitted payload budget for each frame at
+    /// attachment. Replaying an admission cannot exceed the wire's part cap.
+    pub fn with_payload_capacity(seats: usize, fields: usize, depth: usize, capacity: super::bounds::Capacity, bytes: usize) -> Result<Self> {
+        if seats > 255 || fields > 1024 || depth == 0 || depth > 128 || capacity.slots > records::SLOT_COUNT || capacity.fields > 1024
+            || bytes > capacity.parts.min(super::bounds::Capacity::FULL.parts) * super::codec::MAX_DATAGRAM {
             return Err("invalid retained snapshot capacity");
         }
         // The measured 32-client envelope fits a 32 KiB packed frame. Only
         // three full working snapshots retain per-slot and per-field banks.
         // The extra packed row makes failed capture transactional at eviction.
-        Ok(Self { ring: SnapshotRing::new(depth)?, frames: (0..=depth).map(|_| Packed::new()).collect(), free: (0..=depth).rev().collect(),
+        Ok(Self { ring: SnapshotRing::new(depth)?, frames: (0..=depth).map(|_| Packed::new(bytes)).collect(), free: (0..=depth).rev().collect(),
             current: Frame::with_capacity(seats, fields, capacity), stage: Frame::with_capacity(seats, fields, capacity),
             baseline: Frame::with_capacity(seats, fields, capacity), heap: Vec::with_capacity(5 + seats * 2), present: false })
     }

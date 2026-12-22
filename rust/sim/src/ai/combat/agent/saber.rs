@@ -233,6 +233,7 @@ mod leap_tests {
     }
 
     struct LeapTestWorld {
+        acquisitions: usize,
         now: f64,
         uniform_a: f64,
         leap_clear: bool,
@@ -313,10 +314,10 @@ mod leap_tests {
         fn character_remote(&self, _character: super::super::Obj) -> Option<super::super::Obj> { None }
         fn character_unit(&self, _character: super::super::Obj) -> Option<super::super::Obj> { None }
         fn is_unit(&self, _o: super::super::Obj) -> bool { true }
-        // The world's patterns are the mounted ones; a soldier's jet never reaches them.
-        fn enter_pattern(&mut self, _agent: super::super::Obj, state: f64) { assert_ne!(state, super::super::TARGET_JET); }
-        fn exit_pattern(&mut self, _agent: super::super::Obj, state: f64) { assert_ne!(state, super::super::TARGET_JET); }
-        fn tick_pattern(&mut self, _agent: super::super::Obj, state: f64, _dt: f64) { assert_ne!(state, super::super::TARGET_JET); }
+        // A soldier on foot cannot steer a mounted weapon or vehicle.
+        fn enter_pattern(&mut self, _agent: super::super::Obj, state: f64) { panic!("mounted pattern {state} on foot"); }
+        fn exit_pattern(&mut self, _agent: super::super::Obj, state: f64) { panic!("mounted pattern {state} on foot"); }
+        fn tick_pattern(&mut self, _agent: super::super::Obj, state: f64, _dt: f64) { panic!("mounted pattern {state} on foot"); }
         fn sidestep(&mut self, _agent: super::super::Obj) {}
         fn cover_hints(&mut self, _center: &Vector3, _half: f64) -> crate::ai::owned::scratch::List<super::super::super::world::HintView> { unimplemented!() }
         fn has_jet_hints(&self) -> bool { false }
@@ -354,7 +355,10 @@ mod leap_tests {
         fn steer_jet(&mut self, _controller: super::super::Obj, point: Option<&Vector3>) {
             self.steers.push(point.copied());
         }
-        fn emit_vo(&mut self, _unit: super::super::Obj, _event: &str, _property: &str) {}
+        fn emit_vo(&mut self, unit: super::super::Obj, event: &str, property: &str) {
+            assert_eq!((unit, event, property), (1, "AcquiredTarget", "AcquiredTarget"));
+            self.acquisitions += 1;
+        }
     }
 
     impl SaberWorld for LeapTestWorld {
@@ -374,6 +378,7 @@ mod leap_tests {
             def: None,
         });
         let w = LeapTestWorld {
+            acquisitions: 0,
             now: 1.0,
             uniform_a,
             leap_clear,
@@ -438,6 +443,20 @@ mod leap_tests {
         (w, agent, combat)
     }
 
+    #[test]
+    fn acquired_target_chatter_only_on_a_new_contact() {
+        let (mut w, mut agent, _) = leap_world(0.5, true);
+        agent.tracker.reset(&w, None);
+        assert!(agent.tracker.select(&mut w));
+        assert!(!agent.tracker.select(&mut w));
+        assert_eq!(w.acquisitions, 1);
+        w.ctl.perception.as_mut().unwrap().candidate = None;
+        agent.tracker.select(&mut w);
+        w.now += 4.;
+        agent.tracker.select(&mut w);
+        assert_eq!(w.acquisitions, 1);
+    }
+
     /// A hover jetpack with fuel 0.9, 0.1 a second of flight, 0.2 at ignition, top speed 6 m/s:
     /// seven seconds of flight, 42 m at top speed.
     fn hover(w: &mut LeapTestWorld, fuel: f64, target_x: f64) {
@@ -479,6 +498,39 @@ mod leap_tests {
         assert_eq!(w.ends.len(), 1, "leaving the jet pattern asks the controller to end the jet");
         assert_eq!(w.steers.last().copied(), Some(None), "and stops steering it");
         assert_eq!(w.jets.len(), 1, "one request: the controller carries the sequence on");
+    }
+
+    #[test]
+    fn target_jet_stops_once_when_a_target_is_directly_above_or_below() {
+        use super::super::{M, TARGET_JET};
+        for height in [-25.0, 25.0] {
+            let (mut w, mut agent, mut combat) = leap_world(0.0, false);
+            hover(&mut w, 0.9, 3.0);
+            w.target.position.y = height;
+            agent.pattern = 2.0;
+            agent.tracker.sample_time = w.now;
+            assert!(agent.try_target_jet(&mut w, 2.0), "the three metre boundary is inclusive");
+            agent.flush(M::Patterns, &mut w, &mut combat);
+            assert_eq!(agent.patterns.state, TARGET_JET);
+            // An airborne bot passes within the horizontal stop radius while
+            // the other floor is still well beyond the takeoff distance.
+            w.target.position.x = 1.0;
+            for _ in 0..2 {
+                agent.update(M::Patterns, &mut w, &mut combat, 1.0 / 60.0, false, Phase::Behave);
+                assert_eq!((agent.patterns.state, agent.patterns.pending), (2.0, 0.0));
+            }
+            agent.agent_exit_state(&mut w, &mut combat);
+            assert_eq!((w.jets.len(), w.ends.len()), (1, 1));
+        }
+    }
+
+    #[test]
+    fn finished_infantry_pattern_never_requests_vehicle_steering() {
+        let (mut w, mut agent, mut combat) = leap_world(0.0, false);
+        agent.patterns.state = super::super::DONE;
+        agent.patterns_enter(&mut w, &mut combat);
+        agent.patterns_tick(&mut w, &mut combat, 1.0 / 60.0);
+        agent.agent_exit_state(&mut w, &mut combat);
     }
 
     #[test]

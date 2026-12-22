@@ -17,6 +17,8 @@ pub trait Services: Mounts + Targets {
     fn building_attacker(&mut self, s: &Store, building: Ref<Building>) -> Option<Ref<Character>>;
     fn vehicle_attacker(&mut self, s: &Store, vehicle: Ref<Vehicle>) -> Option<Ref<Character>>;
     fn piloted(&mut self, s: &Store, unit: Ref<Unit>) -> Option<[f64;3]>;
+    /// See [`BattlefieldWorld::space_crew_timer`].
+    fn space_crew_timer(&self, _s: &Store, _unit: Ref<Unit>) -> Option<f64> { None }
     /// See [`PhaseWorld::flying`].
     fn flying(&mut self, _s: &Store, out: &mut Vec<(Ref<Character>, [f64; 3], f64)>) { out.clear(); }
     /// See [`PhaseWorld::flag_carriers`].
@@ -35,8 +37,7 @@ pub trait Services: Mounts + Targets {
     /// The 2005 game's spawn placement: a spawn point in the open (nothing overhead within 10 m) is set on the
     /// nearest floor under the place 9.9 m above it; any other point stays as authored.
     fn settle_spawn(&mut self, at: [f64; 3]) -> [f64; 3] { at }
-    /// Whether a soldier set down at the settled 2005 spawn point `at` is shut in, with no walk from it to the
-    /// planning graph ([`SpawningWorld::shut_in`]).
+    /// Whether the soldier would intersect scenery or be shut in ([`SpawningWorld::shut_in`]).
     fn spawn_shut_in(&mut self, _at: [f64; 3]) -> bool { false }
     /// Whether a class's body is a droideka's.
     fn droideka_class(&mut self, _class: Option<StrId>) -> bool { false }
@@ -63,6 +64,7 @@ pub trait Services: Mounts + Targets {
 }
 #[derive(Default)]
 pub struct Prepared {
+    pub space_posts: Vec<(usize, Ref<crate::gen::Post>)>,
     pub enhanced: bool,
     pub local_character:Option<Ref<Character>>,
     pub registry: Registry,
@@ -94,6 +96,7 @@ impl<S: Services> World<'_, S> {
     }
 }
 impl<S: Services> PostsWorld for World<'_, S> {
+    fn space_posts(&self) -> &[(usize, Ref<crate::gen::Post>)] { &self.prepared.space_posts }
     fn capture_team(&mut self, team: f64) -> f64 {
         if team >= 0.0 && team.is_finite() && team.fract() == 0.0 {
             self.prepared.captures.get(team as usize).copied().flatten().unwrap_or(team)
@@ -176,7 +179,7 @@ impl<S: Services> SpawningWorld for World<'_, S> {
         if self.services.rule_events().is_some() { self.services.settle_spawn(at) } else { at }
     }
     fn shut_in(&mut self, at: [f64; 3]) -> bool {
-        self.services.rule_events().is_some() && self.services.spawn_shut_in(at)
+        self.services.spawn_shut_in(at)
     }
     fn spawn_goal(&mut self, s: &Store, r: Ref<Character>) -> Option<[f64;3]> {
         if self.prepared.enhanced {spawning::objective_position(s,r,self)}else{None}
@@ -230,6 +233,7 @@ impl<S: Services> PhaseWorld for World<'_, S> {
 }
 impl<S: Services> BattlefieldWorld for World<'_, S> {
     fn body(&mut self, s: &Store, r: Ref<Unit>) -> Body { self.body(s,r) }
+    fn space_crew_timer(&self, s: &Store, r: Ref<Unit>) -> Option<f64> { self.services.space_crew_timer(s, r) }
     fn vehicle(&mut self, s: &Store, r: Ref<Unit>) -> Option<Ref<Vehicle>> {
         s.unit.get(r).and_then(|u|u.seat).and_then(|r|s.seat_lease.get(r)).and_then(|l|l.vehicle)
     }
@@ -253,7 +257,7 @@ pub struct Owner {
 impl Owner {
     pub fn new(s: &mut Store, battlefield: super::battlefield::Battlefield, local: Option<Ref<Unit>>, classic: bool,
         members: usize, victims: usize) -> Self {
-        let posts = s.command_posts.posts.len(); let mobile = s.mobile_posts.posts.len();
+        let posts = s.post.len(); let mobile = s.mobile_posts.posts.len();
         if classic { spawning::prepare_runtime(s,posts+mobile,s.battle.characters.len()); }
         s.command_posts.events.reserve(posts.saturating_sub(s.command_posts.events.len()));
         for &r in &s.command_posts.posts { s.post.get_mut(r).expect("prepared post").counts.reserve(s.battle.team_ids.len()); }

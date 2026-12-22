@@ -5,10 +5,12 @@ script offers filtered as the game's shell offers them, and the files the
 library already holds left to it. Nothing retail: folders, listings, manifests
 and text are made here."""
 import os
+import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -22,6 +24,44 @@ def touch(path, data=b"x"):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return path
+
+
+def export_script_products(tool, *args, env):
+    """Run the script part of a map step against the actual world plan, without geometry."""
+    from prepare import Ran
+    from zero_scripts2 import script_chain, script_index
+    if tool == "extract.py" and "--manifest" in args:
+        work = Path(env["BFE_CONTENT_DIR"])
+        key = args[0]
+        plan = zero_addon.mod_worlds()[key]
+        index = script_index(zero_mission2.mission_archive(key).read_bytes())
+        missions = {}
+        for i, flag in enumerate(args):
+            if flag == "--manifest":
+                setup = json.loads(Path(args[i + 1]).read_bytes())
+                chain = script_chain(key, setup, index, named_for=plan.get("nameOf"))
+                chain.write(work)
+                missions[setup["script"]] = chain.record()
+        touch(work / "maps" / key / "map.json", json.dumps({"missions": missions}).encode())
+    return Ran(True, [])
+
+
+class BaseLibrary(unittest.TestCase):
+    def test_mod_preparation_requires_the_current_complete_game_data_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base, output = root / "base", root / "mod"
+            receipt = base / ".prepare-swbf2.json"
+            current = zero_mod2.PREPARED_VERSION
+            with mock.patch.dict(os.environ, {"BFE_BASE_CONTENT": str(base)}), mock.patch.object(zero_mod2, "PUBLIC", output):
+                for bad in (b"{", b"{}", b"[]", json.dumps({"swbf2Version": current - 1, "complete": True}).encode(),
+                            json.dumps({"swbf2Version": current, "complete": False}).encode()):
+                    touch(receipt, bad)
+                    with self.assertRaisesRegex(ValueError, "Prepare the Battlefront II game data"):
+                        zero_mod2.prepare_mod(None)
+                    self.assertFalse(output.exists())
+                touch(receipt, json.dumps({"swbf2Version": current, "complete": True}).encode())
+                zero_mod2.check_base_version(base)
 
 
 class ModAddOns(unittest.TestCase):
@@ -114,17 +154,169 @@ class Missions(unittest.TestCase):
         self.assertEqual(assets["sound"], ["gld1cw"])
         self.assertEqual(zero_mod2.dc_sides(manifest), {"qrk"})
 
-    def test_an_army_read_from_the_game_and_the_add_on_is_one_archive_of_both(self):
-        manifest = self.manifest(["SIDE\\qrk.lvl", "qrk_one"], ["dc:SIDE\\qrk.lvl", "qrk_two"], ["SIDE\\bnd.lvl"])
-        self.assertEqual(zero_mod2.game_sides(manifest), {"qrk", "bnd"})
-        self.assertEqual(zero_mod2.dc_sides(manifest), {"qrk"})
-        chunk = lambda tag, body: tag + len(body).to_bytes(4, "little") + body
-        first = chunk(b"ucfb", chunk(b"lvl_", b"AAAA"))
-        second = chunk(b"ucfb", chunk(b"lvl_", b"BBBBBB") + b"\0\0")
-        joined = zero_mod2.joined_archive(first, second)
-        self.assertEqual(joined, chunk(b"ucfb", chunk(b"lvl_", b"AAAA") + chunk(b"lvl_", b"BBBBBB") + b"\0\0"))
-        with self.assertRaises(ValueError):
-            zero_mod2.joined_archive(b"RIFF", second)
+    def test_a_random_setup_loads_alternative_units_from_only_its_own_army(self):
+        from test_addon_import import chunk, ucfb
+
+        def script(name, *values):
+            constants = b"".join(b"\x04" + (len(n) + 1).to_bytes(4, "little") + n + b"\0" for n in values)
+            body = b"\x1bLua\x50\x01\x04\x04" + constants
+            return chunk(b"scr_", chunk(b"NAME", name + b"\0") + chunk(b"BODY", body))
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive = touch(root / "mission.lvl", ucfb(
+                script(b"Choose", b"random", b"red", b"Blue", b"absent", b"blue"),
+                script(b"Unused", b"random", b"red", b"green"),
+                script(b"Fixed", b"red", b"green")))
+            army = ucfb(*(chunk(b"entc", chunk(b"TYPE", name + b"\0")) for name in (b"red", b"blue", b"green")))
+            touch(root / "army.lvl", army)
+            touch(root / "other.lvl", army)
+            manifest = self.manifest(["dc:SIDE/army.lvl", "RED"], ["dc:SIDE/other.lvl", "green"],
+                                     ["SIDE/stock.lvl", "red"])
+            manifest["loaded_scripts"] = ["x", "choose", "Fixed"]
+            names = zero_mod2._random_script_names(archive)
+            expanded = zero_mod2._include_random_units(manifest, names, root, {})
+            self.assertEqual(zero_mission2.mission_assets(expanded, "gld")["sides"],
+                             {"army": ["red", "blue"], "other": ["green"], "stock": ["red"]})
+            self.assertEqual(manifest["calls"][0]["args"], ["dc:SIDE/army.lvl", "RED"])
+
+    def test_duplicate_packages_come_from_the_side_the_mission_named(self):
+        import zero_swbf2
+        from test_addon_import import chunk, ucfb
+
+        def army(model):
+            ent = chunk(b"entc", chunk(b"TYPE", b"trooper\0") + chunk(b"BASE", b"soldier\0")
+                        + chunk(b"PROP", struct.pack("<I", fnv1a("GeometryName")) + model + b"\0"))
+            return ucfb(chunk(b"lvl_", struct.pack("<II", fnv1a("trooper"), 0) + ent))
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            addon = SimpleNamespace(name="gld", root=root / "addon")
+            touch(root / "game/side/qrk.lvl", army(b"standard"))
+            touch(root / "sides/gld__qrk.lvl", army(b"custom"))
+            manifest = self.manifest(["SIDE\\qrk.lvl", "trooper"], ["dc:SIDE\\qrk.lvl", "trooper"],
+                                     ["../../addon/GLD/data/_lvl_pc/side/qrk.lvl", "local"])
+            result = zero_mod2._sanitize_addon_manifest(manifest, addon, root / "game", {"qrk": "gld__qrk"}, [])
+            sides = zero_mission2.mission_assets(result, "gld")["sides"]
+            self.assertEqual(sides, {"qrk": ["trooper"], "gld__qrk": ["trooper", "local"]})
+            shared = self.manifest(["../../addon/GLD/data/_lvl_pc/side/qrk.lvl;trooper"])
+            self.assertEqual(list(zero_mod2._addon_side_reads(shared)), [("gld", "qrk")])
+            result = zero_mod2._sanitize_addon_manifest(shared, SimpleNamespace(name="bay"), root / "game", {}, [],
+                                                       {"gld": {"qrk": "gld__qrk"}})
+            self.assertEqual(result["calls"][0]["args"], ["dc:SIDE/gld__qrk.lvl;trooper"])
+            with mock.patch.dict(os.environ, {zero_addon.MOD_SIDE_DIR: str(root / "sides")}):
+                for name, model in (("qrk", "standard"), ("gld__qrk", "custom")):
+                    data = zero_addon.side_archive(name, root / "game").read_bytes()
+                    sections = zero_swbf2.package_sections(data, sides[name])
+                    catalog = zero_swbf2.class_catalog([(data, sections)])
+                    unit = zero_swbf2.resolve_class("entc", "trooper", catalog)
+                    self.assertIn(("GeometryName", model), unit["ownProps"])
+
+    def test_patch_addon_on_a_stock_shell_keeps_literal_and_localized_overrides(self):
+        entry = {"mapluafile": "BAY%s_%s", "era_y": 1, "mode_siege_y": 1,
+                 "change": {"era_y": {"name": "Późne lato"},
+                            "mode_siege": {"name": "glade.mode", "about": "Defend the shore"}}}
+        listing = {"lists": {"sp_missionselect_listbox_contents": [entry],
+                             "mp_missionselect_listbox_contents": [{"mapluafile": "bay%s_%s", "mode_siege_y": 1}]}}
+        addon = zero_addon.AddOn("gld", Path("GLD"), Path("."), Path("addme.script"))
+        with mock.patch.object(zero_mod2, "read_addon_listing", return_value=listing), \
+                mock.patch.object(zero_mod2, "child", return_value=Path("mission.lvl")), \
+                mock.patch.object(Path, "read_bytes", return_value=b""), \
+                mock.patch("zero_scripts2.script_index", return_value={"bayy_siege": b""}):
+            rows, problems = zero_mod2.addon_missions(addon, zero_mission2.with_extended_tables(self.TABLES), {"bay"})
+        self.assertEqual(problems, [])
+        self.assertEqual(rows[0]["modeDescription"], "Defend the shore")
+        locl = {fnv1a("glade.mode"): "High Tide"}
+        self.assertFalse(zero_mod2.menu_missions(rows, {"map:bay"}, locl)[0]["plays"])
+        mission, = zero_mod2.menu_missions(rows, {"map:bay", "effects:bay"}, locl)
+        self.assertEqual((mission["id"], mission["eraName"], mission["modeName"], mission["addOn"]),
+                         ("swbf2/bay:y:siege", "Późne lato", "High Tide", "gld"))
+        self.assertTrue(mission["online"] and mission["plays"])
+        self.assertEqual(mission["modeDescription"], "Defend the shore")
+        self.assertEqual(mission["mapNameKey"], "mapname.name.bay")
+
+    def test_patch_alone_offers_only_recorded_extra_missions_in_receipt_and_overlay(self):
+        from prepare import Ran
+        from test_scripts2 import body
+
+        def globals_for_shell(path, script, names, preload):
+            if path.read_bytes() == b"stock":
+                return {**self.TABLES, "sp_missionselect_listbox_contents": [
+                    {"mapluafile": "bay%s_%s", "era_c": 1, "mode_con_c": 1}]}
+            self.assertEqual(preload, ("ifs_era_handler",))
+            self.assertIn("custom_sp_missionselect_listbox_contents", names)
+            return {"custom_gMapModes": {"$bfe": "table", "entries": [
+                        ["count", 1], [3, {"key": "mode_sail", "subst": "boat"}]]},
+                    "custom_sp_missionselect_listbox_contents": {"$bfe": "table", "entries": [
+                        [7, {"mapluafile": "bay%s_%s", "era_c": 1, "mode_c_c": 1}],
+                        ["version", {}],
+                        [2, {"mapluafile": "bay%s_%s", "era_1": 1, "mode_sail_1": 1}]]}}
+
+        def index(data):
+            if data == b"patch":
+                return {"ifs_era_handler": b""}
+            if data == b"scripts":
+                return {name: body("loom") for name in ("bayc_con", "bay1_boat", "bayc_c")}
+            return {}
+
+        def record(archive, script, **kwargs):
+            if script == "bayc_c":
+                raise ValueError("unavailable")
+            return {"script": script, "calls": []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game, out = root / "game/GameData/data/_lvl_pc", root / "out"
+            touch(game / "shell.lvl", b"stock")
+            touch(game / "mission.lvl", b"scripts")
+            patch = touch(root / "mod/shell.lvl", b"patch")
+            addon = touch(root / "mod/patch/addme.script").parent  # no add-on data directory
+            touch(out / "missions.json", b'{"missions":[{"id":"stale"}]}')
+            stale = touch(out / "audio/enhanced/old/manifest.json", b"{}")
+            env = {"BFE_FAMILY": "swbf2", "BFE_BASE_CONTENT": str(root / "base"), zero_addon.MOD_ADDONS: str(addon)}
+            with mock.patch.dict(os.environ, env), mock.patch.object(zero_mod2, "GAME", game), \
+                    mock.patch.object(zero_mod2, "PUBLIC", out), mock.patch("prepare.emit"), mock.patch("prepare.say"), \
+                    mock.patch("zero_mod2.load_replaces", return_value={"shell.lvl": patch}), \
+                    mock.patch("zero_mission2.read_script_globals", side_effect=globals_for_shell), \
+                    mock.patch("zero_scripts2.script_index", side_effect=index), \
+                    mock.patch("zero_mod2.read_mission_manifest", side_effect=record), \
+                    mock.patch("prepare.run_tool", side_effect=export_script_products):
+                self.assertEqual(zero_mod2.prepare_mod(SimpleNamespace(jobs=1, no_enhanced_sound=True)), 0)
+                self.assertFalse(stale.exists())
+                with mock.patch.object(zero_mod2, "enhanced_sound_wanted", return_value=True), \
+                        mock.patch.object(zero_mod2.zero_mod_sound, "make", return_value=Ran(False, ["encoder failed"])):
+                    self.assertEqual(zero_mod2.prepare_mod(SimpleNamespace(jobs=1)), 0)
+                self.assertFalse((out / "audio/enhanced").exists())
+            receipt = json.loads((out / zero_mod2.RECEIPT).read_bytes())
+            self.assertTrue(receipt["complete"])
+            self.assertTrue(any("encoder failed" in problem for problem in receipt["problems"]))
+            self.assertTrue(any("bayc_c" in problem for problem in receipt["problems"]))
+            for data in (receipt, json.loads((out / "missions.json").read_bytes())):
+                mission, = data["missions"]
+                self.assertEqual(mission["id"], "swbf2/bay:1:boat")
+                self.assertTrue(mission["plays"])
+                self.assertNotIn("addOn", mission)
+            self.assertEqual((game / "shell.lvl").read_bytes(), b"stock")
+
+    def test_addon_multiplayer_can_use_its_own_script_on_the_same_map(self):
+        common = {"mapluafile": "GLD%s_%s", "era_g": 1, "mode_con_g": 1}
+        solo = {**common, "era_b": 1, "mode_con_b": 1}
+        online = {**common, "era_m": 1, "mode_con_m": 1}
+        listing = {"lists": {"sp_missionselect_listbox_contents": [solo],
+                             "mp_missionselect_listbox_contents": [online, online]}}
+        addon = zero_addon.AddOn("gld", Path("GLD"), Path("."), Path("addme.script"))
+        held = {f"gld{letter}_con": b"" for letter in "gbm"}
+        with mock.patch.object(zero_mod2, "read_addon_listing", return_value=listing), \
+                mock.patch.object(zero_mod2, "child", return_value=Path("mission.lvl")), \
+                mock.patch.object(Path, "read_bytes", return_value=b""), \
+                mock.patch("zero_scripts2.script_index", return_value=held):
+            rows, problems = zero_mod2.addon_missions(addon, zero_mission2.with_extended_tables(self.TABLES))
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["script"], r["online"]) for r in rows],
+                         [("gldg_con", True), ("gldb_con", False), ("gldm_con", True)])
+        menu = zero_mod2.menu_missions(rows, {"map:gld", "effects:gld"}, {})
+        self.assertEqual([m["script"] for m in menu if m.get("singleplayer", True)], ["gldg_con", "gldb_con"])
+        self.assertEqual([m["script"] for m in menu if m["online"]], ["gldg_con", "gldm_con"])
 
     def test_the_missions_offered_are_those_listed_held_and_declared(self):
         entry = {"mapluafile": "GLD%s_%s", "era_c": 1, "era_g": 1, "mode_con_c": 1, "mode_ctf_c": 1, "mode_con_g": 1}
@@ -152,6 +344,269 @@ class Missions(unittest.TestCase):
         self.assertFalse(any("gldc_ctf" in p for p in problems), "listed but not declared: left out quietly")
 
 
+class Worlds(unittest.TestCase):
+    """An add-on's missions fought in worlds that are not named for their map: a pack whose "qq12" is fought in
+    the game's QQQ\\qq8.lvl with its own QQ9\\extra.lvl beside it, and whose "qq0" missions read two
+    different worlds."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.game = root / "game/GameData/data/_lvl_pc"
+        touch(self.game / "qqq/qq8.lvl", b"game world")
+        touch(self.game / "qqq/qq5.lvl", b"other game world")
+        touch(self.game / "qqq/qq6.lvl", b"third game world")
+        touch(self.game / "qqq/spa_sky.lvl", b"game sky")
+        self.addon = root / "mods/pack/source/QQ9"
+        self.own = self.addon / "data/_LVL_PC"
+        touch(self.addon / "addme.script")
+        touch(self.own / "mission.lvl")
+        touch(self.own / "QQ9/extra.lvl", b"own world")
+        touch(self.own / "QQ9/hall.lvl", b"hall world")
+        self.env = mock.patch.dict(os.environ, {zero_addon.MOD_ADDONS: str(self.addon), zero_addon.MOD_SIDES: ""})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        zero_addon._MOD_WORLDS.clear()
+        self.tmp.cleanup()
+
+    @staticmethod
+    def manifest(script, *paths):
+        return {"script": script, "calls": [{"name": "ReadDataFile", "args": list(p)} for p in paths]}
+
+    def entry(self, map_id, script, *paths):
+        return ({"map": map_id, "script": script, "addOn": "qq9"}, self.manifest(script, *paths), self.own,
+                self.own / "mission.lvl")
+
+    def test_nested_world_reads_exclude_shared_resources_and_keep_the_overlay(self):
+        entry = self.entry("hall", "hallg_con", ["dc:Core/ingame.lvl"], ["dc:Core/mapmask.lvl", "mapmask"],
+                           ["dc:Levels/Grove/Sound/hall.lvl"], ["dc:Levels/Grove/World/hall.lvl"],
+                           ["dc:Levels/Grove/World/extra.lvl", "hall_conquest"])
+        ingame = touch(self.own / "Core/Ingame.lvl")
+        touch(self.own / "Core/mapmask.lvl")
+        for name in ["hall", "extra"]:
+            touch(self.own / "Levels/Grove/World" / f"{name}.lvl")
+        plans, _, problems = zero_mod2.world_plans([entry], self.game)
+        self.assertEqual(problems, [])
+        self.assertEqual(plans["hall"]["shared"], [ingame.as_posix()])
+        worlds = plans["hall"]["worlds"]
+        self.assertEqual([w["read"] for w in worlds],
+                         ["dc:levels/grove/world/hall.lvl", "dc:levels/grove/world/extra.lvl"])
+        self.assertEqual(worlds[1]["key"], "world.levels.grove.world.extra")
+
+    def test_nested_armies_can_be_shared_across_addons_without_colliding(self):
+        addon = zero_addon.mod_add_ons()[0]
+        joined = Path(self.tmp.name) / "joined"
+        joined.mkdir()
+        one = touch(self.own / "Entity/Guard/Reed.lvl", b"first")
+        two = touch(self.own / "Entity/Locals/Reed.lvl", b"second")
+        own = self.manifest("hallg_con", ["dc:entity/guard/reed.lvl", "sentry"],
+                            ["dc:entity/locals/reed.lvl", "scout"])
+        shared = self.manifest("groveg_con", ["../../addon/QQ9/data/_LVL_PC/Entity/Guard/Reed.lvl", "sentry"])
+        own = zero_mod2._entity_sides(own, addon, {"qq9": addon}, joined)
+        shared = zero_mod2._entity_sides(shared, None, {"qq9": addon}, joined)
+        sides = zero_mission2.mission_assets(own, "hall")["sides"]
+        self.assertEqual(list(sides.values()), [["sentry"], ["scout"]])
+        self.assertEqual([(joined / f"{name}.lvl").read_bytes() for name in sides], [one.read_bytes(), two.read_bytes()])
+        self.assertEqual(zero_mod2.dc_sides(shared), {next(iter(sides))})
+
+    def test_a_missing_mode_package_is_reported_for_its_mission_alone(self):
+        body = struct.pack("<4sIII", b"lvl_", 8, fnv1a("hall_flag"), 0)
+        world = touch(self.own / "QQ9/hall.lvl", struct.pack("<4sI", b"ucfb", len(body)) + body)
+        plan = {"worlds": [{"path": str(world)}]}
+        cache = {}
+        self.assertEqual(zero_mod2._missing_world_layers(plan, ["hall_flag"], cache), [])
+        self.assertEqual(zero_mod2._missing_world_layers(plan, ["hall_flag", "hall_duel"], cache), ["hall_duel"])
+        self.assertEqual(zero_mod2._missing_world_layers(plan, [], cache), [])
+
+    def test_addon_read_of_missing_game_side_does_not_schedule_a_phantom_army(self):
+        manifest = self.manifest("qq9g_con", ["SIDE/absent.lvl"], ["SIDE/qrk.lvl", "qrk_soldier"])
+        touch(self.game / "SIDE/qrk.lvl")
+        problems = []
+        result = zero_mod2._sanitize_addon_manifest(manifest, zero_addon.mod_add_ons()[0], self.game, {}, problems)
+        self.assertEqual(zero_mod2.game_sides(result), {"qrk"})
+        self.assertIn("absent.lvl", problems[0])
+
+    def test_a_mission_reads_its_worlds_in_order_and_its_sky_apart(self):
+        manifest = self.manifest("qq12g_ass", ["ingame.lvl"], ["SIDE\\qrk.lvl", "qrk_fly"], ["sound\\qqq.lvl;qq1gcw"],
+                                 ["QQQ\\spa_sky.lvl", "end"], ["qqq\\QQ8.lvl", "qq8_Ass"],
+                                 ["dc:QQ9\\extra.lvl", "qq1_ass"], ["dc:LOAD\\gcw.lvl"], ["qqq\\qq8.lvl", "qq8_more"])
+        self.assertEqual(zero_mission2.world_reads(manifest),
+                         [("qqq/qq8.lvl", ["qq8_ass", "qq8_more"]), ("dc:qq9/extra.lvl", ["qq1_ass"])])
+        self.assertEqual(zero_mission2.sky_read(manifest), ("qqq/spa_sky.lvl", "end"))
+        self.assertIsNone(zero_mission2.sky_read(self.manifest("x", ["qqq\\qq8.lvl"])))
+
+    def test_identical_world_paths_keep_each_archives_own_named_layers(self):
+        touch(self.own / "qqq/qq8.lvl")
+        entry = self.entry("qq8", "qq8g_ass", ["QQQ/QQ8.lvl;Primary", "flags"],
+                           ["dc:QQQ/QQ8.lvl;Secondary"], ["QQQ/spa_sky.lvl;Orbit"])
+        plans, moved, problems = zero_mod2.world_plans([entry], self.game)
+        self.assertEqual((moved, problems), ({}, []))
+        self.assertEqual([w["read"] for w in plans["qq8"]["worlds"]], ["qqq/qq8.lvl", "dc:qqq/qq8.lvl"])
+        self.assertEqual(zero_mission2.sky_read(entry[1]), ("qqq/spa_sky.lvl", "orbit"))
+        path = touch(Path(self.tmp.name) / "plans.json", json.dumps(plans).encode())
+        os.environ[zero_addon.MOD_WORLDS] = str(path)
+        self.assertEqual(zero_mission2.mission_assets(entry[1], "qq8")["layers"], ["primary", "flags"])
+
+    def test_a_file_spelled_from_the_games_folder_into_an_add_on_is_that_add_ons(self):
+        relative = "..\\..\\addon\\QQ9\\data\\_LVL_PC\\QQ9\\Hall.lvl;sub"
+        self.assertEqual(zero_mission2.read_spelling(relative, "qq9"), "dc:qq9/hall.lvl")
+        self.assertEqual(zero_mission2.read_spelling(relative), "dc:qq9/hall.lvl")
+        self.assertEqual(zero_mission2.read_spelling(relative, "other"), "addon:qq9/qq9/hall.lvl")
+        self.assertEqual(zero_mod2.read_path("addon:qq9/qq9/hall.lvl", None, self.game).read_bytes(), b"hall world")
+        self.assertEqual(zero_mod2.dc_sides(self.manifest("x", ["../../addon/QQ9/data/_LVL_PC/SIDE/qrk.lvl"])), {"qrk"})
+        # Its missions reading one world in both spellings are fought on one map.
+        plans, moved, _ = zero_mod2.world_plans([
+            self.entry("hall", "hallg_con", ["dc:QQ9\\hall.lvl", "hall_conquest"]),
+            self.entry("hall", "hallc_con", [relative, "hall_conquest"]),
+        ], self.game)
+        self.assertEqual(([w["read"] for w in plans["hall"]["worlds"]], moved, plans["hall"]["addOn"]),
+                         (["dc:qq9/hall.lvl"], {}, "qq9"))
+
+    def test_the_worlds_a_maps_missions_read_make_its_plan_whatever_their_names(self):
+        missions = [
+            self.entry("qq12", "qq12g_ass", ["QQQ\\spa_sky.lvl", "end"], ["QQQ\\qq8.lvl", "qq8_ass"],
+                       ["dc:QQ9\\extra.lvl", "qq1_ass"]),
+            self.entry("hall", "hallg_con", ["dc:QQ9\\hall.lvl", "hall_conquest"]),
+            self.entry("hall", "hallc_con", ["dc:QQ9\\hall.lvl", "hall_conquest"]),
+            self.entry("qq0", "qq0g_ass", ["QQQ\\spa_sky.lvl", "spa"], ["QQQ\\qq5.lvl", "qq5_ass"]),
+            self.entry("qq0", "qq0c_ass", ["QQQ\\spa_sky.lvl", "spa"], ["QQQ\\qq6.lvl", "qq6_obj"]),
+            self.entry("gone", "goneg_ass", ["dc:QQ9\\absent.lvl"]),
+        ]
+        plans, moved, problems = zero_mod2.world_plans(missions, self.game)
+        self.assertEqual([w["read"] for w in plans["qq12"]["worlds"]], ["qqq/qq8.lvl", "dc:qq9/extra.lvl"])
+        self.assertEqual([w["key"] for w in plans["qq12"]["worlds"]], [None, "world.qq9.extra"])
+        self.assertEqual(Path(plans["qq12"]["worlds"][1]["path"]).read_bytes(), b"own world")
+        self.assertEqual(Path(plans["qq12"]["sky"]["path"]).read_bytes(), b"game sky")
+        self.assertEqual(Path(plans["qq12"]["mission"]), self.own / "mission.lvl")
+        self.assertEqual([w["read"] for w in plans["hall"]["worlds"]], ["dc:qq9/hall.lvl"])
+        self.assertIsNone(plans["hall"]["sky"])
+        # Two missions of one map that share no world: the second is fought on a map of its own.
+        self.assertEqual([w["read"] for w in plans["qq0"]["worlds"]], ["qqq/qq5.lvl"])
+        self.assertEqual([w["read"] for w in plans["qq0c"]["worlds"]], ["qqq/qq6.lvl"])
+        self.assertEqual(moved, {"qq0c_ass": "qq0c"})
+        self.assertEqual((plans["qq0c"]["nameOf"], "nameOf" in plans["qq0"]), ("qq0", False))
+        # A map whose world is not there keeps its mission.lvl alone.
+        self.assertEqual(plans["gone"], {"worlds": [], "sky": None, "mission": (self.own / "mission.lvl").as_posix()})
+        self.assertEqual(problems, ["gone: dc:qq9/absent.lvl is read by its missions but is not there"])
+
+    def test_replacement_shell_and_addon_keep_separate_worlds_skies_and_script_sources(self):
+        from test_addon_import import ucfb
+        from test_scripts2 import body, script, script_chain, script_index
+        main = touch(self.game / "mission.lvl", ucfb(script("spa2c_c", body("loom"))))
+        own = touch(self.own / "mission.lvl", ucfb(script("spa2c_ass", body("weft"))))
+        base_world = touch(self.game / "spa/spa2.lvl")
+        addon_world = touch(self.own / "qq9/cor.lvl")
+        base_sky = touch(self.game / "spa/spa_sky.lvl")
+        addon_sky = touch(self.own / "qq9/spa_sky.lvl")
+        campaign = ({"map": "spa2", "script": "spa2c_c", "era": "cw", "mode": "c", "online": False},
+                    self.manifest("spa2c_c", ["spa/spa2.lvl"], ["spa/spa_sky.lvl", "main"]), None, main)
+        assault = self.entry("spa2", "spa2c_ass", ["dc:qq9/cor.lvl", "cor_assault"], ["dc:qq9/spa_sky.lvl", "mod"])
+        assault[0].update(era="cw", mode="ass", online=True)
+        plans, moved, problems = zero_mod2.world_plans([assault, campaign], self.game)
+        self.assertEqual((problems, moved), ([], {"spa2c_ass": "spa2c"}))
+        self.assertEqual(zero_mod2.world_plans([campaign, assault], self.game), (plans, moved, problems))
+        self.assertEqual(zero_mod2.world_plans([campaign, assault], self.game, {"spa2c"})[1], {"spa2c_ass": "spa2c2"})
+        path = touch(Path(self.tmp.name) / "plans.json", json.dumps(plans).encode())
+        os.environ[zero_addon.MOD_WORLDS] = str(path)
+        for key, entry, world, sky, layers, data in (
+            ("spa2", campaign, base_world, base_sky, [], body("loom")),
+            ("spa2c", assault, addon_world, addon_sky, ["cor_assault"], body("weft")),
+        ):
+            self.assertTrue(zero_addon.map_archive(key, self.game).samefile(world))
+            self.assertTrue(Path(plans[key]["sky"]["path"]).samefile(sky))
+            self.assertEqual(zero_mission2.mission_assets(entry[1], key)["layers"], layers)
+            archive = zero_mission2.mission_archive(key)
+            self.assertEqual(archive, entry[3])
+            chain = script_chain(key, entry[1], script_index(archive.read_bytes()), named_for=plans[key].get("nameOf"))
+            self.assertEqual(chain.path, f"maps/{key}/scripts/cw-{entry[0]['mode']}.json")
+            self.assertEqual(chain.manifest["chunks"], [entry[0]["script"]])
+            self.assertEqual(list(chain.bodies.values()), [data])
+        rows = [campaign[0], {**assault[0], "map": "spa2c", "nameOf": "spa2"}]
+        menu = zero_mod2.menu_missions(rows, {"map:spa2", "effects:spa2"}, {fnv1a("mapname.name.spa2"): "Orbit"})
+        self.assertEqual([(m["id"], m["mapName"], m["script"], m["plays"]) for m in menu], [
+            ("swbf2/spa2:cw:c", "Orbit", "spa2c_c", True), ("swbf2/spa2c:cw:ass", "Orbit", "spa2c_ass", False)])
+
+    def test_combined_preparation_keeps_shell_and_addon_entries_in_distinct_map_steps(self):
+        from test_addon_import import ucfb
+        from test_scripts2 import body, script
+        root = Path(self.tmp.name)
+        patch = touch(root / "patch/shell.lvl")
+        touch(self.game / "shell.lvl")
+        touch(self.game / "mission.lvl", ucfb(script("spa2c_c", body("loom"))))
+        touch(self.own / "mission.lvl", ucfb(script("spa2c_ass", body("weft"))))
+        touch(self.game / "spa/spa2.lvl")
+        touch(self.own / "qq9/cor.lvl")
+        shell = {"map": "spa2", "era": "cw", "mode": "c", "script": "spa2c_c", "online": False}
+        addon = {**shell, "addOn": "qq9", "mode": "ass", "script": "spa2c_ass", "online": True}
+        out = root / "out"
+
+        def record(archive, name, **kwargs):
+            own = archive == self.own / "mission.lvl"
+            self.assertEqual(own, name == addon["script"])
+            return self.manifest(name, ["dc:qq9/cor.lvl" if own else "spa/spa2.lvl"])
+
+        with mock.patch.dict(os.environ, {"BFE_FAMILY": "swbf2", "BFE_BASE_CONTENT": str(root / "base")}), \
+                mock.patch.object(zero_mod2, "GAME", self.game), mock.patch.object(zero_mod2, "PUBLIC", out), \
+                mock.patch("prepare.emit"), mock.patch("prepare.say"), mock.patch("zero_addon.localization", return_value={}), \
+                mock.patch("zero_mod2.load_replaces", return_value={"shell.lvl": patch}), \
+                mock.patch("zero_mod2.read_mission_list_tables", return_value={}), \
+                mock.patch("zero_mod2.listed_missions", side_effect=[[], [shell]]), \
+                mock.patch("zero_mod2.addon_missions", return_value=([addon], [])), \
+                mock.patch("zero_mod2.read_mission_manifest", side_effect=record), \
+                mock.patch("prepare.run_tool", side_effect=export_script_products):
+            status = zero_mod2.prepare_mod(SimpleNamespace(jobs=1, no_enhanced_sound=True))
+        receipt = json.loads((out / zero_mod2.RECEIPT).read_bytes())
+        self.assertEqual(status, 0, receipt["failures"])
+        self.assertEqual({m["id"]: m["script"] for m in receipt["missions"] if m["plays"]},
+                         {"swbf2/spa2:cw:c": "spa2c_c", "swbf2/spa2c:cw:ass": "spa2c_ass"})
+        self.assertEqual([m["id"] for m in json.loads((out / "missions.json").read_bytes())["missions"]],
+                         ["swbf2/spa2:cw:c"])
+        for key, mode, expected in [("spa2", "c", "loom"), ("spa2c", "ass", "weft")]:
+            chain = json.loads((out / f"maps/{key}/scripts/cw-{mode}.json").read_bytes())
+            self.assertEqual(chain["chunks"], [f"spa2c_{mode}"])
+            self.assertEqual((out / chain["scripts"][0]["file"]).read_bytes(), body(expected))
+
+    def test_same_world_different_script_archives_or_sky_selections_do_not_merge(self):
+        main = touch(self.game / "mission.lvl")
+        shell = ({"map": "qq8", "script": "qq8c_c"}, self.manifest("qq8c_c", ["qqq/qq8.lvl"]), None, main)
+        plans, moved, problems = zero_mod2.world_plans([
+            shell, self.entry("qq8", "qq8c_con", ["qqq/qq8.lvl"]),
+            self.entry("qq8", "qq8g_ass", ["qqq/qq8.lvl"], ["qqq/spa_sky.lvl", "end"]),
+            self.entry("qq8", "qq8g_ctf", ["qqq/qq8.lvl"], ["qqq/spa_sky.lvl", "other"]),
+        ], self.game)
+        self.assertEqual(problems, [])
+        self.assertEqual(moved, {"qq8c_con": "qq8c", "qq8g_ass": "qq8g", "qq8g_ctf": "qq8g2"})
+        self.assertEqual([p["mission"] for p in plans.values()],
+                         [main.as_posix()] + [(self.own / "mission.lvl").as_posix()] * 3)
+
+    def test_a_plan_names_the_maps_world_mission_archive_and_layers(self):
+        missions = [self.entry("qq12", "qq12g_ass", ["QQQ\\spa_sky.lvl", "end"], ["QQQ\\qq8.lvl", "qq8_ass"],
+                               ["dc:QQ9\\extra.lvl", "qq1_ass"])]
+        plans, _, _ = zero_mod2.world_plans(missions, self.game)
+        plan_file = Path(self.tmp.name) / "worlds.json"
+        plan_file.write_text(json.dumps(plans), encoding="utf-8")
+        manifest = missions[0][1]
+        self.assertEqual(zero_mission2.mission_assets(manifest, "qq12")["layers"], [])
+        os.environ[zero_addon.MOD_WORLDS] = str(plan_file)
+        self.assertEqual(zero_addon.map_archive("qq12", self.game).read_bytes(), b"game world")
+        self.assertEqual(zero_mission2.mission_archive("qq12"), self.own / "mission.lvl")
+        self.assertEqual(zero_mission2.own_world("qq12"), "qqq/qq8.lvl")
+        self.assertEqual(zero_mission2.mission_assets(manifest, "qq12")["layers"], ["qq8_ass"])
+        self.assertEqual(zero_mission2.own_world("hall"), "hal/hall.lvl", "a map without a plan keeps the convention")
+        # A map the plan does not name is one of the game's: its missions are in the game's mission.lvl, not
+        # in the mod's first add-on's.
+        touch(self.game / "mission.lvl", b"game missions")
+        with mock.patch.object(zero_mission2, "GAME", self.game):
+            self.assertEqual(zero_mission2.mission_archive("qq3").read_bytes(), b"game missions")
+
+    def test_a_replaced_space_sky_prepares_every_space_battle_of_its_folder(self):
+        maps = ["qq1", "qq3", "spa1", "spa6", "tat2"]
+        self.assertEqual(zero_mod2.sky_replaced_maps({"spa/spa_sky.lvl": Path("x")}, maps), ["spa1", "spa6"])
+        self.assertEqual(zero_mod2.sky_replaced_maps({"spa/spa1.lvl": Path("x")}, maps), [])
+
+
 class Vehicles(unittest.TestCase):
     def test_a_vehicle_whose_fire_point_has_no_place_is_found(self):
         import zero_vehicle2
@@ -161,6 +616,204 @@ class Vehicles(unittest.TestCase):
         lost = {"points": [{"matrix": None}], "seats": [{"weapons": [{"firePoints": [0]}]}]}
         self.assertFalse(zero_vehicle2.fire_points_placed(lost))
         self.assertTrue(zero_vehicle2.fire_points_placed({"points": [], "seats": []}))
+
+
+class InterruptedMod(unittest.TestCase):
+    def test_a_failed_prerequisite_also_skips_indirect_dependents_in_any_order(self):
+        from prepare import run_steps, step
+        ran, finished = [], {}
+        def make(key, after=()):
+            def run():
+                ran.append(key)
+                return key != "side:a"
+            return step(key, "core", key, 1, True, run, after=after)
+        plan = [make("final", ("skins",)), make("skins", ("side:",)), make("side:a"), make("independent")]
+        with mock.patch("prepare.emit"):
+            run_steps(plan, 1, lambda item, ok, time: finished.update({item[0]: bool(ok)}), workers=1, require_success=True)
+        self.assertEqual(ran, ["side:a", "independent"])
+        self.assertEqual(finished, {"independent": True, "side:a": False, "skins": False, "final": False})
+
+    def test_recovery_checks_addon_and_library_inputs_and_leaves_unrelated_files_alone(self):
+        import zero_mod_resume as resume
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            unknown = touch(root / "keep", b"other")
+            touch(root / ".prepare-mod.json", b"{}")
+            with self.assertRaisesRegex(ValueError, "dedicated"):
+                resume.resume(root, {}, "changed", [])
+            self.assertEqual(unknown.read_bytes(), b"other")
+            base = root / "library"
+            library = touch(base / ".prepare-swbf2.json", b'{"version":1}')
+            payload = touch(root / "addon/side.lvl", b"first")
+            addons = [SimpleNamespace(name="dune", folder=payload.parent)]
+            original = resume.input_files(base, addons, {})
+            for path, data in [(payload, b"other"), (library, b'{"version":2}')]:
+                stat = path.stat()
+                previous = path.read_bytes()
+                path.write_bytes(data)
+                os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                self.assertNotEqual(original, resume.input_files(base, addons, {}))
+                path.write_bytes(previous)
+                os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    def test_recovery_checks_the_contents_of_every_completed_manifest(self):
+        import zero_mod_resume as resume
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manifest = touch(root / "maps/des/scripts/gcw-con.json", b'{"script":"one"}')
+            outputs = [["map:des", resume.products(root, [manifest])]]
+            receipt = {"family": "swbf2", "swbf2Version": 1, "done": ["map:des"],
+                       "products": outputs, "inputs": "same", "complete": False}
+            def retry():
+                return resume.resume(root, receipt, "same", [("map:des",)])
+            self.assertEqual(retry(), outputs)
+            stat = manifest.stat()
+            manifest.write_bytes(b'{"script":"two"}')
+            os.utime(manifest, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertEqual(retry(), [])
+            self.assertFalse(manifest.exists())
+            self.assertEqual(retry(), [])
+
+    def test_retry_rechecks_side_products_and_never_saves_consumers_of_a_failed_side(self):
+        from prepare import Ran
+        from zero_mod_options import options_stamp
+        flag = {"kind": "flag-file", "present": False}
+        spec = {"options": [{"choices": [{"files": [{"action": flag}]}]}]}
+        before = options_stamp(spec)
+        flag["present"] = True
+        self.assertNotEqual(before, options_stamp(spec))
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            base, game, out = root / "base", root / "game/GameData/data/_lvl_pc", root / "work"
+            side = "sides/cis/units.json"
+            touch(base / side, b'{"requested":["droid"],"units":{"droid":{}}}')
+            touch(game / "side/cis.lvl")
+            touch(game / "mission.lvl")
+            source = touch(root / "cis.lvl", b"model1")
+            replaces = {"side/cis.lvl": source, "user_script_9.lvl": touch(root / "slot.lvl", b"ucfb\0\0\0\0")}
+            ran = []
+
+            def produce(tool, *args, env):
+                ran.append(tool)
+                if tool == fail:
+                    return Ran(False, ["failure"])
+                work = Path(env["BFE_CONTENT_DIR"])
+                if tool == "extract.py":
+                    if fail == "missing index":
+                        return Ran(True)
+                    touch(work / side, json.dumps({"units": {"droid": {"model": source.read_text()}}}).encode())
+                else:
+                    touch(work / (tool + ".txt"), (out / side).read_bytes() if (out / side).exists() else b"stock")
+                return Ran(True)
+
+            def attempt(failure=""):
+                nonlocal fail
+                fail = failure
+                ran.clear()
+                status = zero_mod2.prepare_mod(SimpleNamespace(jobs=2, no_enhanced_sound=True))
+                self.assertEqual(status, int(bool(failure)))
+                return json.loads((out / zero_mod2.RECEIPT).read_bytes())
+
+            fail = ""
+            env = {"BFE_FAMILY": "swbf2", "BFE_BASE_CONTENT": str(base), zero_addon.MOD_ADDONS: ""}
+            with mock.patch.dict(os.environ, env), mock.patch.object(zero_mod2, "GAME", game), \
+                    mock.patch.object(zero_mod2, "PUBLIC", out), mock.patch("prepare.emit"), mock.patch("prepare.say"), \
+                    mock.patch("zero_mod2.load_replaces", return_value=replaces), mock.patch("zero_addon.localization", return_value={}), \
+                    mock.patch("zero_mod2.read_mission_list_tables", return_value={}), mock.patch("zero_mod2.listed_missions", return_value=[]), \
+                    mock.patch("zero_mod_skins.mod_id_of", return_value="pack"), mock.patch("zero_mod_skins.wanted", return_value=True), \
+                    mock.patch("prepare.run_tool", side_effect=produce):
+                receipt = attempt("missing index")
+                self.assertEqual(ran, ["extract.py"])
+                self.assertIn("units.json", receipt["failures"][0]["error"])
+                receipt = attempt("extract.py")
+                self.assertEqual(ran, ["extract.py"])
+                self.assertNotIn("skins", receipt["done"])
+                self.assertNotIn("firstperson", receipt["done"])
+                attempt("zero_fp2.py")
+                self.assertIn(b"model1", (out / "zero_mod_skins.py.txt").read_bytes())
+                attempt("zero_fp2.py")
+                self.assertEqual(ran, ["zero_fp2.py"])
+                (out / side).unlink()
+                attempt("zero_fp2.py")
+                self.assertIn("extract.py", ran)
+                self.assertIn("zero_mod_skins.py", ran)
+                stat = source.stat()
+                source.write_bytes(b"model2")
+                os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                attempt("zero_fp2.py")
+                self.assertIn(b"model2", (out / "zero_mod_skins.py.txt").read_bytes())
+                del replaces["side/cis.lvl"]
+                self.assertNotIn(side, attempt()["overlayFiles"])
+                self.assertEqual((out / "zero_mod_skins.py.txt").read_bytes(), b"stock")
+
+
+class AudioChoices(unittest.TestCase):
+    def test_line_sharing_requires_complete_payload_and_matching_layout(self):
+        from zero_mod_sound import same_segments
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = touch(Path(tmp) / "mod.bin", b"abcd")
+            base = touch(Path(tmp) / "base.bin", b"abcd")
+            index = {"channels": 1, "segments": {"line": [0, 4, 2, 24000], "short": [3, 4, 2, 24000]}}
+            self.assertEqual(same_segments(index, index, mod, base), {"line"})
+            self.assertFalse(same_segments(dict(index, channels=2), index, mod, base))
+            mod.write_bytes(b"abce")
+            self.assertFalse(same_segments(index, index, mod, base))
+
+    def test_pruning_preserves_audio_pairs_and_restores_only_voices(self):
+        import zero_mod_options as options
+        from test_zero_sound import chunk, info
+
+        def archive(rate, music=None):
+            def stream(name):
+                head = [("Name", fnv1a(name)), ("Format", 5), ("NumChannels", 1)]
+                items = [[("Id", i), ("Frequency", hz), ("Size", 36), (0x1D48FEEF, 64)]
+                         for i, hz in enumerate([music if name == "cw_music" and music else rate, 22050])]
+                return chunk("StreamList", chunk("Stream", info(head, items, "SegmentInfo") + chunk("Data", bytes(72))))
+            return chunk(b"ucfb", b"".join(stream(name) for name in ("rep_unit_vo_slow", "cw_music", "myg1")))
+
+        def group(name, target):
+            sub = {"target": target, "action": {"kind": "use-stock"}}
+            return {"id": name, "default": "mod", "choices": [{"id": "mod"}, {"id": "original", "files": [sub]}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base, game = Path(tmp) / "base", Path(tmp) / "game"
+            common = "sound/common.bnk"
+            global_lvl = "sound/global.lvl"
+            touch(game / common, b"base")
+            touch(game / global_lvl, archive(22050))
+            replaces = {common: touch(Path(tmp) / common, b"pack"), global_lvl: touch(Path(tmp) / global_lvl, archive(12000))}
+            for name in ("rep_unit_vo_slow", "cw_music", "myg1"):
+                touch(base / f"audio/streams/{name}.json", b"{}")
+            options.extract_replaced_streams({global_lvl: game / global_lvl}, base, base)
+            touch(base / "audio/qq/sound.json", b"{}")
+            touch(base / "audio/qq/bank.bin", b"base")
+            for prune in (zero_mod2.drop_library_copies, options._drop_identical):
+                mod = Path(tmp) / prune.__name__
+                options.extract_replaced_streams(replaces, base, mod)
+                touch(mod / "audio/qq/sound.json", b"{}")
+                touch(mod / "audio/qq/bank.bin", b"pack")
+                prune(mod, base)
+                self.assertTrue((mod / "audio/qq/sound.json").is_file())
+                self.assertEqual((mod / "audio/qq/bank.bin").read_bytes(), b"pack")
+                self.assertEqual((mod / "audio/streams/rep_unit_vo_slow.bin").read_bytes(), bytes(72))
+                index = json.loads((mod / "audio/streams/rep_unit_vo_slow.json").read_bytes())
+                self.assertEqual(index["librarySegments"], ["0x00000001"])
+                receipt = {}
+                options._prepare_audio_groups([group("sound-effects", common), group("clone-voice-over", global_lvl)],
+                                              tmp, replaces, base, game, mod, None, {}, None, 1, receipt, print)
+                self.assertEqual(receipt["sound-effects"]["original"]["restoreStockBanks"], ["qq"])
+                self.assertEqual(receipt["clone-voice-over"]["original"]["omitPrepared"],
+                                 ["audio/streams/rep_unit_vo_slow.bin", "audio/streams/rep_unit_vo_slow.json"])
+
+                # A backup with library voices and its own music still restores only the voices.
+                touch(Path(tmp) / "backup.lvl", archive(22050, music=16000))
+                backup = group("clone-voice-over", global_lvl)
+                backup["choices"][1]["files"][0]["action"] = {"kind": "use-mod-file", "source": "backup.lvl"}
+                other = {}
+                options._prepare_audio_groups([backup], tmp, replaces, base, game, mod, None, {}, None, 1, other, print)
+                self.assertEqual(other["clone-voice-over"], receipt["clone-voice-over"])
 
 
 class Folder(unittest.TestCase):

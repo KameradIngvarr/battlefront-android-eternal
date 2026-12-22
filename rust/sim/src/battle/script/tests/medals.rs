@@ -35,6 +35,67 @@ fn tally(w: &Root, who: Ref<Character>) -> Option<crate::battle::rules::awards::
 }
 
 #[test]
+fn a_pilots_friendly_kill_costs_one_kill_and_two_points_without_advancing_awards() {
+    use crate::battle::{rules::hero_award, spawning::mission::Waves, stats};
+    use crate::players::owner::Player;
+    use crate::world::lobby;
+
+    let mut w = synthetic_world();
+    let (pilot, pc) = spawn_soldier(&mut w, 2., true);
+    let (ally, ac) = spawn_soldier(&mut w, 2., false);
+    let (enemy, ec) = spawn_soldier(&mut w, 1., false);
+    w.sim.store.unit.get_mut(pilot).unwrap().human = true;
+    let hull = f4_tail::rule_tests::crewed_hull(&mut w, pilot);
+    w.sim.store.vehicle.get_mut(hull).unwrap().flying = true;
+    let seat = w.sim.store.unit.get(pilot).unwrap().seat.unwrap();
+    w.sim.store.seat_lease.get_mut(seat).unwrap().team = 2.;
+    f3::set_friendly_fire_for_test_in(&mut w.units, true);
+    admit_test_script(&mut w, probe_chain("pilot", FIXTURE_RNG_DET), ScriptRulesConfig::strict(31), "con", None, Vec::new());
+    w.sim.store.spawning.characters.extend([pc, ac, ec]);
+    let mut waves = Waves::new(10., 0.5, false, &Default::default());
+    waves.tracks_match_points = true;
+    rules(&mut w).waves = Some(waves);
+    hero_award::advance(&mut w);
+
+    let mut player = Player::new(0, 0., 1);
+    player.character = f4_core::character_handle_in(&mut w.battle, pc);
+    let id = w.input.players.admit(player).unwrap() as u32;
+    let key = F3UnitKey::of(pilot, w.sim.store.unit.get(pilot).unwrap());
+    let owner = crate::combat::owners::capture(&mut w.sim.store, &key).unwrap();
+    let points = |w: &Root| w.event_rules().unwrap().personal_points().iter().find(|p| p.character == pc).unwrap().points;
+    let crew_kills = |w: &Root| {
+        let mut seen = None;
+        w.crew_kills(|_, slot, kills, _| if slot == pc.slot { seen = Some(kills) });
+        seen.unwrap()
+    };
+
+    damage_kill_soldier(&mut w, ally, Attacker::OwnerSnapshot(owner));
+    hero_award::advance(&mut w);
+    assert_eq!(w.sim.store.character.get(ac).unwrap().deaths, 1.);
+    let c = w.sim.store.character.get_mut(pc).unwrap();
+    assert_eq!((c.kills, c.team_kills, c.net_kills()), (1., 1., -1.));
+    let slot = &stats::record_of(c).slots[1];
+    assert_eq!((slot.team_kills, slot.life_kills_best, slot.spree), (1., 0., 0.));
+    assert_eq!((crew_kills(&w), w.team_census()[2].kills), (0., 0));
+    assert_eq!(points(&w), -2);
+    assert_eq!(tally(&w, pc).unwrap().progress, [0; MEDALS]);
+    let mut displayed = None;
+    w.roster_sight(|row| if row.human { displayed = Some(row.kills) });
+    assert_eq!(displayed, Some(-1));
+    assert_eq!(lobby::player_net_kills(&w, id), Some((0, -1)));
+    let board = lobby::board_body("match", &lobby::table(&w, 1), |_| None);
+    assert_eq!(board["rows"][0][3], -1);
+
+    damage_kill_soldier(&mut w, enemy, Attacker::OwnerSnapshot(owner));
+    hero_award::advance(&mut w);
+    assert_eq!(lobby::player_net_kills(&w, id), Some((0, 0)));
+    assert_eq!((crew_kills(&w), w.team_census()[2].kills), (1., 1));
+    assert_eq!((points(&w), tally(&w, pc).unwrap().progress[6]), (-1, 1));
+    let slot = &stats::record_of(w.sim.store.character.get_mut(pc).unwrap()).slots[1];
+    assert_eq!((slot.team_kills, slot.life_kills_best), (1., 1.));
+}
+
+#[test]
 fn a_legendary_career_buffs_its_player_and_never_a_bot() {
     let mut w = combat_arena();
     let (player, pc) = member(&mut w, 1., true);
@@ -49,6 +110,62 @@ fn a_legendary_career_buffs_its_player_and_never_a_bot() {
     assert_eq!((tally(&w, pc).unwrap().bonus, tally(&w, bc).unwrap().bonus), (0x1ff, 0));
     assert_eq!(scales(&w, player), (WAR_HERO_OFFENSE, GUARDIAN_DEFENSE));
     assert_eq!(scales(&w, bot), (1., 1.));
+}
+
+#[test]
+fn published_buffs_follow_the_same_life_and_timers_as_damage_and_regeneration() {
+    use crate::combat::powers::{finish_tick_in, Buff};
+    use crate::wire::{stagger::Stagger, store_world::buffs};
+    let mut w = combat_arena();
+    let (player, pc) = member(&mut w, 1., true);
+    let (ally, _) = member(&mut w, 2., false);
+    let life = |r| LifeKey::of(r, w.sim.store.unit.get(r).unwrap());
+    let (holder, recipient) = (life(player), life(ally));
+    let mut stage = Stagger::new();
+    let mut shown = |w: &Root, tick| {
+        stage.begin();
+        buffs::take(tick, 1., &w.sim.store, &w.combat.power_effects, &mut stage).unwrap();
+        let mut rows = Vec::new();
+        for field in stage.world() {
+            assert_eq!(field.schema, f64::from(buffs::SCHEMA));
+            for (index, generation, mask) in buffs::read(field.id as u32, &field.payload).unwrap() {
+                rows.push(((field.id as usize * buffs::PAGE + index) as u32, generation, mask));
+            }
+        }
+        rows
+    };
+    assert!(shown(&w, 1.).is_empty());
+    rules(&mut w).set_medal_career(MedalCareer::Network);
+    rules(&mut w).credit_life_points(pc, 36);
+    tick_world(&mut w, 1. / 60.);
+    tick_world(&mut w, 1. / 60.);
+    assert_eq!(scales(&w, player), (1.5, 0.5));
+    let medals = (holder.slot, holder.life as u32, 3);
+    assert_eq!(shown(&w, 2.), [medals]);
+
+    // Another soldier has a timed damage bonus and a shorter heal.
+    let unit = w.sim.store.unit.get_mut(ally).unwrap();
+    unit.combat.health = unit.combat.max_health - 10.;
+    let health = unit.combat.health;
+    w.combat.power_effects.reserve(ally.slot as usize + 1);
+    assert!(w.combat.power_effects.give(recipient, Some(Buff { seconds: 1., value: 2. }), None,
+        Some(Buff { seconds: 0.5, value: 8. })));
+    finish_tick_in(&mut w, 0.25);
+    assert_eq!(w.sim.store.unit.get(ally).unwrap().combat.health, health + 2.);
+    assert_eq!(scales(&w, ally), (2., 1.));
+    assert!(shown(&w, 3.).contains(&(recipient.slot, recipient.life as u32, 5)));
+    finish_tick_in(&mut w, 0.25);
+    assert!(shown(&w, 4.).contains(&(recipient.slot, recipient.life as u32, 1)));
+    finish_tick_in(&mut w, 0.5);
+    assert_eq!(scales(&w, ally), (1., 1.));
+    assert_eq!(shown(&w, 5.), [medals]);
+    let unit = w.sim.store.unit.get_mut(player).unwrap();
+    unit.combat.dead = true;
+    assert!(shown(&w, 6.).is_empty());
+    let unit = w.sim.store.unit.get_mut(player).unwrap();
+    unit.combat.dead = false;
+    unit.generation += 1.;
+    assert!(shown(&w, 7.).is_empty(), "the old life still has an effect row");
 }
 
 #[test]
@@ -78,22 +195,109 @@ fn a_bonus_lost_at_death_leaves_the_next_life_unbuffed() {
 }
 
 #[test]
-fn every_medal_stops_counting_when_the_boards_freeze() {
+fn a_weapon_medal_counts_only_enemy_kills_before_the_boards_freeze() {
     let mut w = combat_arena();
     let (_, pc) = member(&mut w, 1., true);
     let pistol = crate::combat::module::test_weapon(&mut w.combat, &[("ScoreForMedalsType", 0.)]);
-    let kill = |w: &mut Root| {
+    let kill = |w: &mut Root, victim_team| {
         let credit = Credit { character: Some(pc), team: 1, human: true };
-        credit_soldier_medal(w, credit, 2, Some((Some(Weapon::RangedClass(pistol)), false)));
+        credit_soldier_medal(w, credit, victim_team, Some((Some(Weapon::RangedClass(pistol)), false)));
     };
+    kill(&mut w, 1);
+    assert_eq!(tally(&w, pc).map_or(0, |t| t.progress[0]), 0);
     // Decided but not yet shown: kills count as points do.
     w.sim.store.battle.over = true;
-    kill(&mut w);
+    kill(&mut w, 2);
     assert_eq!(tally(&w, pc).map(|t| t.progress[0]), Some(1));
     // From the frozen boards on nothing counts.
     w.sim.store.battle.game_over = true;
-    kill(&mut w);
+    kill(&mut w, 2);
     assert_eq!(tally(&w, pc).map(|t| t.progress[0]), Some(1));
+}
+
+#[test]
+fn battle_options_control_hero_candidates_and_medal_inventory_at_admission() {
+    use crate::abi::context::Context;
+    use crate::battle::rules::{awards::medal_arsenals, hero_award::{self, HeroSettings, HeroUnlock}};
+    use crate::gen::SpawnClass;
+    use crate::world::admit::mission::{admit_developer_mission, MissionPreferences};
+    use bfe_content::files::Files;
+    use serde_json::json;
+
+    let (mut files, options, selection) = flat_files(FlatMission::invented(), 23, false);
+    // Add a replacement for the arena rifle unlocked by a Frenzy medal.
+    let path = "sides/rep/units.json";
+    let mut side: serde_json::Value = serde_json::from_slice(&files.read(path).unwrap()).unwrap();
+    for class in side["units"].as_object_mut().unwrap().values_mut() {
+        let mut award = class["weapons"][0].clone();
+        award["class"] = json!("arena_prize");
+        award["MedalsTypeToUnlock"] = json!(1);
+        class["weapons"][0]["MedalsTypeToLock"] = json!(1);
+        class["weapons"].as_array_mut().unwrap().push(award);
+    }
+    files.insert(path, serde_json::to_vec(&side).unwrap());
+    let mut digests = Vec::new();
+    for (ai, weapons) in [(true, false), (false, true)] {
+        let toggle = |on| if on { "on" } else { "off" };
+        let choices = json!({"ai-heroes":toggle(ai), "award-weapons":toggle(weapons)});
+        let doc = json!({"order":["host","local"],"mods":{
+            "host":{"serverScope":true,"server":choices,"choices":choices},
+            "local":{"choices":{"ai-heroes":toggle(!ai),"award-weapons":toggle(!weapons)}}}});
+        files.insert("mod-options.json", serde_json::to_vec(&doc).unwrap());
+        let preferences = MissionPreferences {
+            heroes: Some(HeroSettings { unlock: HeroUnlock::Points(0), ..Default::default() }),
+            career: Some([64; MEDALS]), ..Default::default()
+        };
+        let check = |w: &mut Root| {
+            // Supply the synthetic arena's team with one award class. The regular
+            // hero page still governs class availability independent of bot eligibility.
+            let champion = w.sim.strings.intern_str("rep_champion");
+            w.sim.store.spawning.heroes = true;
+            let team = &mut w.sim.store.spawning.teams[1];
+            team.classes.push(SpawnClass { name: champion, hero: true, ..Default::default() });
+            let members = team.characters.clone();
+            for &r in &members {
+                w.sim.store.character.get_mut(r).unwrap().human = false;
+            }
+            hero_award::advance(w);
+            let has_hero = |w: &Root| members.iter().any(|&r| w.sim.store.character.get(r).unwrap().class_name == Some(champion));
+            assert_eq!(has_hero(w), ai);
+            if !ai {
+                let human = members[0];
+                w.sim.store.character.get_mut(human).unwrap().human = true;
+                hero_award::advance(w);
+                assert!(hero_award::offered_class(w, human).is_some(), "a human can still take the hero");
+            }
+            let (body, player) = spawn_soldier(w, 1., true);
+            let class = w.sim.store.unit.get(body).unwrap().class_def;
+            let defs = crate::combat::module::defs_ref(&w.combat);
+            let base = defs.loadout(class).to_vec();
+            let award = defs.awards(class).to_vec();
+            assert_eq!((base.len(), award.len()), (1, 1));
+            let combat = &mut w.sim.store.unit.get_mut(body).unwrap().combat;
+            crate::combat::weapons::arm_into(&base, &defs.weapons, true, &mut combat.weapons);
+            let r = rules(w);
+            for _ in 0..12 { r.credit_medal(player, 1, true, false, 0, false); }
+            r.refresh_medal_bonuses();
+            assert_ne!(tally(w, player).unwrap().bonus & 2, 0);
+            medal_arsenals(w);
+            assert_eq!(w.armed_weapon_defs(body), if weapons { award } else { base });
+        };
+        let mut world = Root::new();
+        let (_, journal, _) = admit_developer_mission(&mut world, &files, &options, &selection, preferences).unwrap();
+        check(&mut world);
+        digests.push(journal.resources.admission_digest.clone());
+        let mut local = doc;
+        local["mods"]["local"]["choices"] = json!({"hero-voice-over":"off", "custom-map-color":"on", "award-effects":"off"});
+        files.insert("mod-options.json", serde_json::to_vec(&local).unwrap());
+        let (_, other, _) = admit_developer_mission(&mut Root::new(), &files, &options, &selection, preferences).unwrap();
+        assert_eq!(other.resources.admission_digest, journal.resources.admission_digest);
+        let context = Context::new();
+        let conflicting = MissionPreferences { disable_award_weapons: Some(weapons), ..preferences };
+        context.world_network_mission_content(&files, &options, &selection, conflicting).unwrap();
+        context.owned(check).unwrap();
+    }
+    assert_ne!(digests[0], digests[1]);
 }
 
 #[test]

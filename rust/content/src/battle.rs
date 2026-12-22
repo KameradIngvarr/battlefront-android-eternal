@@ -239,9 +239,8 @@ pub struct Swbf2Battle {
     pub common_anim_banks: Value,
     pub common_anim_bin: Rc<[u8]>,
     pub side_anim_banks: Vec<(String, Value, Rc<[u8]>)>,
-    /// Each side's craft models' lowest points at bind pose, by lower-case model
-    /// name (`sides/<side>/craftrigs.json`; none for a copy prepared without it):
-    /// where a parked flyer without a LandedHeight of its own rests.
+    /// Parked contact heights by side/class, with bind heights by model
+    /// for craft without a lift clip. An explicit LandedHeight wins.
     pub craft_model_floors: Vec<(String, f64)>,
     /// Ordered animation bank names per `"<side>/<class>"` (common first, then
     /// unit-specific side banks so overrides win).
@@ -578,17 +577,20 @@ impl Battle {
         if family == GameFamily::Swbf1 {
             return Self::load(loader, map, query_text);
         }
-        Self::load_swbf2(loader, map, query_text)
+        Self::load_swbf2(loader, map, query_text, &[])
     }
 
-    fn load_swbf2(loader: &Loader, map: &str, query_text: &str) -> Result<Battle, String> {
+    /// Active SWBF2 script declarations are shared by the server and both scene loaders.
+    pub fn load_swbf2(
+        loader: &Loader,
+        map: &str,
+        query_text: &str,
+        fills: &[crate::asteroids::Fill],
+    ) -> Result<Battle, String> {
         let mut f = Fetch { loader, log: FetchLog::default() };
         let query = Query::parse(query_text);
-        let map_admission = Rc::new(MapAdmission::load_for_query(
-            loader.files,
-            GameFamily::Swbf2,
-            map,
-            &query,
+        let map_admission = Rc::new(MapAdmission::load_inner(
+            loader.files, GameFamily::Swbf2, map, None, Some(&query), &[], fills,
         )?);
         let mission_name = map_admission
             .mission_name
@@ -681,20 +683,34 @@ impl Battle {
             ..Default::default()
         };
 
+        // Resolve the mission's packages across all sides before adding any
+        // explicitly requested infantry. A mod can supply a stock class name.
+        let mut selections = Vec::with_capacity(requested_sides.len());
         for (sname, pkgs) in &requested_sides {
             for pkg in pkgs {
                 roster.requested_packages.push((sname.clone(), pkg.clone()));
             }
+            let path = format!("/sides/{sname}/units.json");
+            let file = f.json(&path)?;
+            if file.as_object().is_none() {
+                return Err(format!("{path}: expected JSON object"));
+            }
+            if file.get("units").and_then(Value::as_object).is_none() {
+                return Err(format!("{path}: missing or non-object 'units' table"));
+            }
+            let selection = Swbf2SideUnits::select(file, pkgs, |pkg| {
+                roster.non_unit_packages.push((
+                    sname.clone(), pkg.to_string(),
+                    "model/auxiliary package not present in side units.json".into(),
+                ));
+            });
+            selections.push(selection);
+        }
+        add_swbf2_spawn_classes(&mut selections, &query);
+        for ((sname, _), selection) in requested_sides.iter().zip(selections) {
             let dir = format!("/sides/{sname}");
             let units_path = format!("{dir}/units.json");
-            let raw_units_file = f.json(&units_path)?;
-            let raw_units_obj = raw_units_file
-                .as_object()
-                .ok_or_else(|| format!("{units_path}: expected JSON object"))?;
-            let raw_units_map = raw_units_obj
-                .get("units")
-                .and_then(Value::as_object)
-                .ok_or_else(|| format!("{units_path}: missing or non-object 'units' table"))?;
+            let raw_units_file = selection.file;
             let classes_path = format!("{dir}/classes.json");
             let side_classes = f.optional_json_strict(&classes_path)?;
             if let Some(ref sc) = side_classes {
@@ -741,17 +757,8 @@ impl Battle {
             let mut materialized_units = Object::new();
 
             {
-                let um = raw_units_map;
-                // Keep mission-requested classes (or all side units when the
-                // mission did not list individual packages).
-                let selected_names = swbf2_spawn_classes(um, pkgs, &query, |pkg| {
-                    roster.non_unit_packages.push((
-                        sname.clone(), pkg.to_string(),
-                        "model/auxiliary package not present in side units.json".into(),
-                    ));
-                });
-
-                for cname in selected_names {
+                let um = raw_units_file.get("units").unwrap();
+                for cname in selection.names {
                     let Some(raw_def) = um.get(&cname) else { continue };
                     validate_swbf2_unit_strict(raw_def, &format!("{units_path}: unit '{cname}'"))?;
                     let infantry = matches!(raw_def.get("base").and_then(Value::as_str), Some("soldier" | "walkerdroid"));
@@ -801,7 +808,7 @@ impl Battle {
             }
 
             // The power-ups the side's soldiers drop are the side's items, made from its class tables.
-            let mut side_items = raw_units_obj.get("items").and_then(Value::as_object).cloned().unwrap_or_default();
+            let mut side_items = raw_units_file.get("items").and_then(Value::as_object).cloned().unwrap_or_default();
             if let Some(classes) = side_classes.as_ref() {
                 for (_, def) in materialized_units.entries() {
                     for drop in def.get("drops").and_then(Value::as_array).unwrap_or(&[]) {
@@ -823,14 +830,17 @@ impl Battle {
             }
             let units_file = Value::Object(Rc::new(units_file_obj));
 
-            side_anim_banks.push((sname.clone(), s_anim_json, s_anim_bin));
             let rigs_path = format!("{dir}/craftrigs.json");
             if let Some(rigs) = f.optional_json_strict(&rigs_path)? {
                 let buf = f.bin(&format!("{dir}/craftrigs.bin"))?;
                 craft_model_floors.extend(
-                    crate::content::craft_model_floors(&rigs, &buf).map_err(|e| format!("{rigs_path}: {e}"))?,
+                    crate::content::parked_floors(
+                        &units_val, sname, &rigs, &buf, &f.bin(&format!("{dir}/craftrigs_index.bin"))?,
+                        &s_anim_json, &s_anim_bin,
+                    ).map_err(|e| format!("{rigs_path}: {e}"))?,
                 );
             }
+            side_anim_banks.push((sname.clone(), s_anim_json, s_anim_bin));
             raw_sides.push(SideFiles {
                 name: sname.clone(),
                 dir,
@@ -872,6 +882,9 @@ impl Battle {
         );
         let mut world_obj = map_admission.world.as_object().cloned().unwrap_or_default();
         world_obj.set(Rc::from("mission"), synthesized_mission.clone());
+        if let Some(radius) = play_rules.vehicle_notify_radius() {
+            world_obj.set(Rc::from("modVehicleNotifyRadius"), Value::Number(radius));
+        }
         if let Some(sky) = mission_rec.get("sky").filter(|v| v.truthy()) {
             world_obj.set(Rc::from("missionSky"), sky.clone());
         }
@@ -2152,19 +2165,35 @@ pub fn swbf2_class_names(units: &Object, packages: &[String], mut missing: impl 
     classes
 }
 
-/// Append an explicitly selected infantry class after the authored class slots.
-pub fn swbf2_spawn_classes(
-    units: &Object, packages: &[String], query: &Query, missing: impl FnMut(&str),
-) -> Vec<String> {
-    let mut names = swbf2_class_names(units, packages, missing);
+/// A side's prepared units and the classes selected from its own packages.
+pub struct Swbf2SideUnits {
+    pub file: Value,
+    pub names: Vec<String>,
+}
+
+impl Swbf2SideUnits {
+    pub fn select(file: Value, packages: &[String], missing: impl FnMut(&str)) -> Self {
+        let names = file.get("units").and_then(Value::as_object)
+            .map(|units| swbf2_class_names(units, packages, missing)).unwrap_or_default();
+        Self { names, file }
+    }
+}
+
+/// A server may name its starting soldier explicitly while a joining client
+/// knows only the mission. When any selected package already supplies that
+/// soldier, both must use exactly the same definitions and combat IDs.
+pub fn add_swbf2_spawn_classes(sides: &mut [Swbf2SideUnits], query: &Query) {
     for extra in [query.get("unit"), query.get("practiceTarget")] {
-        if units.get(extra).and_then(|unit| unit.get("base")).and_then(Value::as_str) == Some("soldier")
-            && !names.iter().any(|name| name == extra)
-        {
-            names.push(extra.to_owned());
+        if extra.is_empty() || sides.iter().any(|s| s.names.iter().any(|name| name == extra)) {
+            continue;
+        }
+        for side in &mut *sides {
+            let def = side.file.get("units").and_then(|units| units.get(extra));
+            if def.and_then(|unit| unit.get("base")).and_then(Value::as_str) == Some("soldier") {
+                side.names.push(extra.to_owned());
+            }
         }
     }
-    names
 }
 
 /// All prepared weapons, including locked upgrades, participate in content agreement.
@@ -2872,6 +2901,29 @@ mod swbf2_tests {
             |pkg| missing.push(pkg.to_string()));
         assert_eq!(names, ["moss_scout", "moss_guard", "reed_runner"]);
         assert_eq!(missing, ["nothing_here"]);
+    }
+
+    #[test]
+    fn selected_infantry_use_the_missions_packages_before_unrequested_copies() {
+        let stock = json::parse(r#"{"units":{"captain":{"base":"soldier"},"trooper":{"base":"soldier"},
+            "scout":{"base":"soldier"},"tank":{"base":"hover"}}}"#).unwrap();
+        let addon = json::parse(r#"{"units":{"trooper":{"base":"soldier","package":"platoon"}}}"#).unwrap();
+        for package in ["trooper", "Platoon"] {
+            for stock_first in [true, false] {
+                let mut sides = [
+                    Swbf2SideUnits::select(stock.clone(), &["captain".into()], |_| panic!()),
+                    Swbf2SideUnits::select(addon.clone(), &[package.into()], |_| panic!()),
+                ];
+                if !stock_first { sides.reverse(); }
+                let [stock_index, addon_index] = if stock_first { [0, 1] } else { [1, 0] };
+                add_swbf2_spawn_classes(&mut sides, &Query::parse("?unit=trooper&practiceTarget=scout"));
+                assert_eq!(sides[stock_index].names, ["captain", "scout"]);
+                assert_eq!(sides[addon_index].names, ["trooper"]);
+                add_swbf2_spawn_classes(&mut sides, &Query::parse("?unit=tank&practiceTarget=trooper"));
+                assert_eq!(sides[stock_index].names, ["captain", "scout"]);
+                assert_eq!(sides[addon_index].names, ["trooper"]);
+            }
+        }
     }
 
     #[test]

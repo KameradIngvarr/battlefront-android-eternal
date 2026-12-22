@@ -113,7 +113,7 @@ impl RegistryInput {
             });
         }
         for i in 0..array(battle.vehicle_def.as_ref().and_then(|v| v.get("spawns"))).len() { out.posts.push(format!("transport-{i}")); }
-        out.posts.extend(bfe_content::registry::space_transport_post_names(battle));
+        out.posts.extend(bfe_content::vehicle_swbf2::space_transports(battle).map(|craft| craft.name));
         Ok(out)
     }
 }
@@ -212,16 +212,20 @@ fn turret_items(values: &DefinitionValues) -> usize {
     if turret { crate::items::TURRET_POOL as usize } else { 0 }
 }
 
+pub(super) fn item_capacity(battle: &Battle, turrets: usize) -> f64 {
+    let pools = battle.world.get("mission").and_then(|m| m.get("pools"));
+    let capacity = |name: &str, fallback| pools.and_then(|p| p.get(name)).filter(|v| !matches!(v, ContentValue::Null))
+        .map(|v| bfe_content::js::to_number(Some(v))).unwrap_or(fallback);
+    capacity("mine", 50.0) + capacity("powerupitem", 25.0) + turrets as f64
+}
+
 /// Everything a 2005 battle's capture can publish at once: the bodies of its
 /// rosters' places, hulls, pooled items, turrets, remote droids (one per body
 /// when the battle has a remote weapon), and its world fields.
 fn census(world: &World, cx: &Cx, values: &DefinitionValues) -> crate::wire::bounds::Census {
     let store = &world.sim.store;
-    let pools = cx.battle.world.get("mission").and_then(|m| m.get("pools"));
-    let pool = |name: &str, fallback: f64| pools.and_then(|p| p.get(name)).filter(|v| !matches!(v, ContentValue::Null))
-        .map(|v| bfe_content::js::to_number(Some(v))).unwrap_or(fallback);
     let places = places(world);
-    let items = pool("mine", 50.0) + pool("powerupitem", 25.0) + turret_items(values) as f64;
+    let items = item_capacity(cx.battle, turret_items(values));
     let bodies = 2 * places;
     let hulls = store.vehicle.slots() as usize;
     let fields = producers(world, cx, bodies, hulls).iter().map(|producer| producer.count).try_fold(0, usize::checked_add).unwrap_or(usize::MAX);
@@ -237,7 +241,6 @@ fn census(world: &World, cx: &Cx, values: &DefinitionValues) -> crate::wire::bou
 /// payloads: a unit field and a soldier display per body, a field per prop,
 /// animated prop, trap and hull, the common summaries and a mission's state.
 fn producers(world: &World, cx: &Cx, bodies: usize, hulls: usize) -> Vec<crate::wire::bounds::Producer> {
-    use crate::wire::bounds::{json_field_largest, summaries, unit_field_largest, Producer};
     let weapons = cx.defs.classes.iter().filter(|c| c.record.get("base").and_then(ContentValue::as_str) == Some("soldier"))
         .map(|c| {
             let awards = c.record.get("awardWeapons").and_then(ContentValue::as_array).map_or(0, <[ContentValue]>::len);
@@ -247,37 +250,76 @@ fn producers(world: &World, cx: &Cx, bodies: usize, hulls: usize) -> Vec<crate::
     let (animations, traps) = crate::battle::f4_live::census_counts_in(&world.battle);
     let props = crate::units::f3_props::census_count_in(&world.units);
     let store = &world.sim.store;
-    let players = store.battle.characters.len();
-    let mut producers = vec![
-        Producer { schema: 6, count: bodies, largest: unit_field_largest(weapons) },
-        Producer { schema: crate::movement::soldier::swbf2::body::DISPLAY_SCHEMA, count: bodies, largest: 11 },
-        // A prop's state and its station's mode.
-        Producer { schema: 7, count: props, largest: json_field_largest(6, 1, &["destroyed".len(), "waiting".len()], 2) },
-        Producer { schema: 9, count: animations, largest: json_field_largest(7, 1, &[], 0) },
-        Producer { schema: 10, count: traps, largest: json_field_largest(3, 1, &[], 0) },
-        // A hull's tow: its own id and its target's, with the target's life,
-        // the point on it (an array in the array) and the leg it winds round.
-        Producer { schema: 8, count: hulls, largest: json_field_largest(8, 0, &[64], 0) + 4 },
-    ];
-    producers.extend(summaries(store.command_posts.posts.len(), players));
-    producers.extend(mission_producers(world, players));
-    producers.extend(space_producers(cx));
-    // A battle whose map animates props (with terrain or without): its world
-    // animation clocks, at the most groups the field carries.
-    if world.world_anims().is_some_and(|anims| anims.group_count() > 0) {
-        producers.push(Producer { schema: crate::wire::world_anim::SCHEMA, count: 1, largest: crate::wire::world_anim::LARGEST_BYTES });
+    let specialists = world.has_mission().then(|| (1..=2).filter(|&team|
+        world.event_rules().is_some_and(|rules| rules.specialists(&world.sim.store, team).iter().any(Option::is_some))).count());
+    FieldCounts {
+        weapons, props, animations, traps,
+        asteroids: crate::wire::world_anim::asteroids::count(cx.battle),
+        posts: store.command_posts.posts.len(),
+        specialists,
+        world_anims: world.world_anims().is_some_and(|anims| anims.group_count() > 0),
+        space: crate::space::SpaceBattlefield::should_attach(cx.content),
+    }.producers(cx.battle, store.battle.characters.len(), bodies, hulls)
+}
+
+/// The same payload sizes and chunking apply when sizing a Conquest roster
+/// from the map and verifying the final counts in the constructed world.
+pub(super) struct FieldCounts {
+    pub weapons: usize,
+    pub props: usize,
+    /// Scripted suffix of `props` carried together, even on a map with no groups.
+    pub asteroids: usize,
+    pub animations: usize,
+    pub traps: usize,
+    pub posts: usize,
+    pub specialists: Option<usize>,
+    pub world_anims: bool,
+    pub space: bool,
+}
+
+impl FieldCounts {
+    pub(super) fn producers(&self, battle: &Battle, players: usize, bodies: usize, hulls: usize)
+        -> Vec<crate::wire::bounds::Producer>
+    {
+        use crate::wire::bounds::{json_field_largest, summaries, unit_field_largest, Producer};
+        let Self { weapons, props, animations, traps, .. } = *self;
+        let mut producers = vec![
+            Producer { schema: 6, count: bodies, largest: unit_field_largest(weapons) },
+            Producer { schema: crate::movement::soldier::swbf2::body::DISPLAY_SCHEMA, count: bodies,
+                largest: crate::movement::soldier::swbf2::body::MAX_DISPLAY_BYTES },
+            // A prop's state and its station's mode.
+            Producer { schema: 7, count: props.saturating_sub(self.asteroids),
+                largest: json_field_largest(6, 1, &["destroyed".len(), "waiting".len()], 2) },
+            Producer { schema: 9, count: animations, largest: json_field_largest(7, 1, &[], 0) },
+            Producer { schema: 10, count: traps, largest: json_field_largest(3, 1, &[], 0) },
+            // A hull's tow: its own id and its target's, with the target's life,
+            // the point on it (an array in the array) and the leg it winds round.
+            Producer { schema: 8, count: hulls, largest: json_field_largest(8, 0, &[64], 0) + 4 },
+        ];
+        producers.extend(summaries(self.posts, players));
+        if let Some(specialists) = self.specialists {
+            producers.extend(mission_producers(players, specialists));
+        }
+        if self.space {
+            producers.extend(space_producers(battle));
+        }
+        // A battle whose map animates props (with terrain or without): its world
+        // animation clocks, at the most groups the field carries.
+        if self.world_anims {
+            producers.push(Producer { schema: crate::wire::world_anim::SCHEMA, count: 1, largest: crate::wire::world_anim::LARGEST_BYTES });
+        }
+        if self.asteroids != 0 {
+            producers.push(Producer { schema: crate::wire::world_anim::SCHEMA, count: 1,
+                largest: crate::wire::world_anim::asteroids::bytes(self.asteroids) });
+        }
+        producers
     }
-    producers
 }
 
 /// Space Assault world field producers; empty for non-Space battles.
-fn space_producers(cx: &Cx) -> Vec<crate::wire::bounds::Producer> {
+fn space_producers(battle: &Battle) -> Vec<crate::wire::bounds::Producer> {
     use crate::wire::{bounds::Producer, space as s};
-    if !crate::space::SpaceBattlefield::should_attach(cx.content) {
-        return Vec::new();
-    }
-    let fighters = cx
-        .battle
+    let fighters = battle
         .swbf2
         .as_ref()
         .map(|data| {
@@ -312,9 +354,8 @@ fn space_producers(cx: &Cx) -> Vec<crate::wire::bounds::Producer> {
 /// The most mission state a scripted battle publishes at once; nothing in any
 /// other battle. What the script will add (objectives, systems, points) is
 /// counted at the most the records carry.
-fn mission_producers(world: &World, players: usize) -> Vec<crate::wire::bounds::Producer> {
+fn mission_producers(players: usize, specialists: usize) -> Vec<crate::wire::bounds::Producer> {
     use crate::wire::{bounds::Producer, mission as m};
-    if !world.has_mission() { return Vec::new(); }
     let state = |count, largest| Producer { schema: m::STATE_SCHEMA, count, largest };
     vec![state(1, m::MATCH_BYTES), state(1, m::TIMER_BYTES), state(players.div_ceil(m::PERSONAL_SLOTS).min(m::PERSONAL_FIELDS), m::PERSONAL_BYTES),
         state(players.div_ceil(m::PERSONAL_SLOTS).min(m::DEPLOYMENT_FIELDS), m::DEPLOYMENTS_BYTES),
@@ -322,9 +363,7 @@ fn mission_producers(world: &World, players: usize) -> Vec<crate::wire::bounds::
         state(players.div_ceil(m::PERSONAL_SLOTS).min(m::LEAVING_FIELDS), m::LEAVING_BYTES),
         state(1, m::CLASS_ROOM_BYTES),
         Producer { schema: m::TALLY_SCHEMA, count: players.div_ceil(m::PERSONAL_SLOTS).min(m::PERSONAL_FIELDS), largest: m::TALLY_BYTES },
-        Producer { schema: m::SPECIALIST_SCHEMA, count: (1..=2).filter(|&team|
-            world.event_rules().is_some_and(|rules| rules.specialists(&world.sim.store, team).iter().any(Option::is_some))).count(),
-            largest: m::SPECIALIST_BYTES },
+        Producer { schema: m::SPECIALIST_SCHEMA, count: specialists, largest: m::SPECIALIST_BYTES },
         state(m::OBJECTIVE_FIELDS, m::OBJECTIVES_BYTES), Producer { schema: m::SYSTEM_SCHEMA, count: m::SYSTEMS, largest: m::SYSTEM_BYTES },
         Producer { schema: m::FLAG_SCHEMA, count: 2 * m::FLAG_FIELDS, largest: m::FLAG_LOOK_BYTES },
         // One open offer a team at most.
@@ -475,10 +514,7 @@ fn store_setup(cx: &mut Cx, registry: &Registry, definitions: &SourceDefinitions
     // Capture's item slots cover both gameplay pools, independently of the
     // number of items currently alive. A mine born later must not force a
     // source reallocation or change the protocol identity of a prior sample.
-    let pools = cx.battle.world.get("mission").and_then(|m| m.get("pools"));
-    let capacity = |name: &str, fallback| pools.and_then(|p| p.get(name)).filter(|v| !matches!(v, ContentValue::Null))
-        .map(|v| bfe_content::js::to_number(Some(v))).unwrap_or(fallback);
-    let items = capacity("mine", 50.0) + capacity("powerupitem", 25.0) + turrets as f64;
+    let items = item_capacity(cx.battle, turrets);
     if !items.is_finite() || items < 0.0 || items > 256.0 || items.fract() != 0.0 { return Err(error("invalid item capture capacity")); }
     // The identities and rows capture tracks: the released 256 and 512 for a
     // 2004 battle, the wire's whole slot domain for a 2005 one.
@@ -513,12 +549,20 @@ pub fn create_host(world: &mut World, cx: &mut Cx, player: &LocalPlayer, input: 
     }
     // A 2005 battle reserves the wire's whole slot domain, and must fit it.
     let capacity = crate::wire::bounds::Capacity::for_battle(family);
+    let asteroids = crate::wire::world_anim::asteroids::count(cx.battle);
+    let mut retained_bytes = 0;
     if swbf2 { create.args.push(capacity.slots as f64); }
     if swbf2 {
         let census = census(world, cx, values);
         census.check(capacity).map_err(error)?;
         let seats = cx.defs.vehicles.iter().map(|v| v.seats.len()).max().unwrap_or(0);
-        census.check_keyframe(&producers(world, cx, census.bodies, census.hulls), seats, &wire_bounds, capacity).map_err(error)?;
+        let producers = producers(world, cx, census.bodies, census.hulls);
+        census.check_keyframe(&producers, seats, &wire_bounds, capacity).map_err(error)?;
+        // Each retained frame keeps the field payloads without headers.
+        // Reserve exactly their admitted upper bound before tick zero.
+        if asteroids != 0 {
+            retained_bytes = producers.iter().map(|p| p.count * p.largest).sum();
+        }
         // Every soldier class the battle's sides carry has its numbers before
         // the battle goes ready: no 2005 life steps or publishes without them.
         if let Some(class) = input.classes.iter().find(|class| soldier_class(cx, class) && !has_numbers(world, class)) {
@@ -557,13 +601,17 @@ pub fn create_host(world: &mut World, cx: &mut Cx, player: &LocalPlayer, input: 
     let source = key(world, cx, &mut calls, "wire_store_source_create", call, crate::wire::store_source::wire_store_source_create_in)?;
     // Its capture stage swaps with the committed one, so both hold as many fields.
     if swbf2 {
-        key(world, cx, &mut calls, "wire_store_source_fields", scalar(&[source as f64, capacity.fields as f64]),
-            |world| crate::wire::store_source::wire_store_source_fields_in(world, source, capacity.fields))?;
+        let mut fields = scalar(&[source as f64, capacity.fields as f64]);
+        if asteroids != 0 { fields.args.push(asteroids as f64); }
+        key(world, cx, &mut calls, "wire_store_source_fields", fields,
+            |world| crate::wire::store_source::wire_store_source_fields_in(world, source, capacity.fields, asteroids))?;
     }
     key(world, cx, &mut calls, "wire_shots_attach", scalar(&[shots as f64]), |world| crate::wire::shots::wire_shots_attach_in(world, shots) as usize)?;
     let seats = world.wire.as_deref().and_then(|w| w.sources.get(source)).map(|s| s.capture.seat_capacity());
-    key(world, cx, &mut calls, "wire_bind_store", scalar(&[runtime as f64, source as f64]),
-        |world| crate::wire::module::wire_bind_store_in(world, runtime, seats) as usize)?;
+    let mut bind = scalar(&[runtime as f64, source as f64]);
+    if retained_bytes != 0 { bind.args.push(retained_bytes as f64); }
+    key(world, cx, &mut calls, "wire_bind_store", bind,
+        |world| crate::wire::module::wire_bind_store_in(world, runtime, seats, retained_bytes) as usize)?;
     // All sibling handles are qualified pool keys in this World. Binding
     // happens only after the source and snapshot ring accepted their limits,
     // so publication never sees a half-attached canonical producer.
@@ -1017,11 +1065,33 @@ mod census_tests {
         let counted = |world: &super::World| super::producers(world, &cx, 0, 0).iter()
             .filter(|p| p.schema == crate::wire::world_anim::SCHEMA).map(|p| (p.count, p.largest)).collect::<Vec<_>>();
         assert!(counted(&world).is_empty());
+        // A script can create a moving field without any authored animation
+        // groups. The roster census must still reserve the one full image
+        // and keep the seven authored buildings at their original cadence.
+        let rocks = super::FieldCounts { weapons: 0, props: 207, asteroids: 200, animations: 0, traps: 0,
+            posts: 0, specialists: None, world_anims: false, space: false };
+        let fields = rocks.producers(cx.battle, 32, 64, 0);
+        assert_eq!(fields.iter().find(|p| p.schema == 7).unwrap().count, 7);
+        assert_eq!(fields.iter().filter(|p| p.schema == crate::wire::world_anim::SCHEMA)
+            .map(|p| (p.count, p.largest)).collect::<Vec<_>>(), [(1, 56)]);
+        // At the placement limit a full roster still fits alongside 150
+        // authored buildings, clocks, mission records and the Space stream.
+        use crate::wire::{bounds::{Capacity, Census}, PositionBounds};
+        let full = super::FieldCounts { weapons: 3, props: 150 + 512, asteroids: 512, space: true,
+            world_anims: true, specialists: Some(2), ..rocks };
+        let fields = full.producers(cx.battle, 64, 128, 0);
+        assert_eq!(fields.iter().find(|p| p.schema == 7).unwrap().count, 150);
+        assert_eq!(fields.iter().filter(|p| p.schema == crate::wire::world_anim::SCHEMA)
+            .map(|p| (p.count, p.largest)).collect::<Vec<_>>(),
+            [(1, crate::wire::world_anim::LARGEST_BYTES), (1, 134)]);
+        let census = Census { bodies: 128, fields: fields.iter().map(|p| p.count).sum(), ..Default::default() };
+        census.check(Capacity::FULL).unwrap();
+        census.check_keyframe(&fields, 0, &PositionBounds::LEGACY, Capacity::FULL).unwrap();
         let one = bfe_content::world_anim::WorldAnimations { clips: Vec::new(), hierarchies: Vec::new(),
             groups: vec![bfe_content::world_anim::WorldAnimGroup { name: "g".into(), default_on: true, stop_when_controlled: false,
                 disable_hierarchies: false, bindings: Vec::new() }] };
         let anims = crate::space::world_anim::SpaceWorldAnims::build(&one, Vec::new());
-        world.battle.ground_anims = Some(Box::new(crate::battle::ground_anims::GroundAnims { anims }));
+        world.battle.ground_anims = Some(Box::new(crate::battle::ground_anims::GroundAnims::bind(anims, &[])));
         assert_eq!(counted(&world), [(1, crate::wire::world_anim::LARGEST_BYTES)]);
     }
 }

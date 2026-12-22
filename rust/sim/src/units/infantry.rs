@@ -383,10 +383,17 @@ fn melee_spec(weapon: &Value, binding: &Value) -> Result<WeaponMeleeSpec, String
     let blade_count = blades.clone().count();
     for (i, blade) in blades.enumerate() {
         let edge = spec.edges.get_mut(i).ok_or("too many blade sockets")?;
+        // A solid melee weapon can have a textured socket with both beam
+        // dimensions disabled. Its attacks still use the socket for damage.
+        let hidden = blade.get("length").and_then(Value::as_f64) == Some(0.0)
+            && blade.get("width").and_then(Value::as_f64) == Some(0.0);
         for (field, key, out) in [
             ("length", "LightSaberLength", &mut edge.default_length),
             ("width", "LightSaberWidth", &mut edge.default_width),
         ] {
+            if hidden && field == "width" {
+                continue;
+            }
             if let Some(value) = blade.get(field).and_then(Value::as_f64) {
                 *out = value;
             } else if let Some((_, v)) = pairs(weapon)
@@ -435,6 +442,33 @@ fn melee_spec(weapon: &Value, binding: &Value) -> Result<WeaponMeleeSpec, String
     Ok(spec)
 }
 
+/// Prediction and authoritative melee use the same prepared animation timings.
+fn load_melee_combo(
+    binding: &Value,
+    spec: &WeaponMeleeSpec,
+    bytes: &[u8],
+) -> Result<ComboMachine, String> {
+    let timing = binding
+        .get("clipTiming")
+        .ok_or("missing melee animation timings")?;
+    ComboMachine::load_combo_by_hash(
+        std::str::from_utf8(bytes).map_err(|_| "invalid melee data")?,
+        spec,
+        combo::COMBO_ANIM_FPS,
+        |action| {
+            let clip = timing.get(action)?;
+            // Explicit nulls mark absent clips in a mod's animation bank.
+            if clip.is_null() {
+                return Some(1.0);
+            }
+            let frames = clip.get("frames")?.as_f64()?;
+            let fps = clip.get("fps")?.as_f64()?;
+            Some(combo::data::clip_duration_secs(frames, fps))
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
 pub fn melee_machine(
     record: &Value,
     side: &str,
@@ -456,26 +490,7 @@ pub fn melee_machine(
     };
     let spec = melee_spec(weapon, binding)?;
     let bytes = read_file(&format!("sides/{side}/combos.json")).ok_or("missing melee machines")?;
-    let timing = binding
-        .get("clipTiming")
-        .ok_or("missing melee animation timings")?;
-    let machine = ComboMachine::load_combo_by_hash(
-        std::str::from_utf8(&bytes).map_err(|_| "invalid melee data")?,
-        &spec,
-        combo::COMBO_ANIM_FPS,
-        |action| {
-            let clip = timing.get(action)?;
-            // Prepared clipTiming writes `null` when a mod's animation bank
-            // lacks a referenced combo clip; use a positive fallback duration.
-            if clip.is_null() {
-                return Some(1.0);
-            }
-            let fps = clip.get("fps")?.as_f64()?;
-            Some((clip.get("frames")?.as_f64()? - 1.) / fps)
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(Some(machine))
+    load_melee_combo(binding, &spec, &bytes).map(Some)
 }
 
 /// The one look-rate rule for 2005 soldiers, used by the simulation's mouse look, by the
@@ -1046,25 +1061,7 @@ fn melee(
     let bytes = files
         .read(&format!("sides/{side}/combos.json"))
         .ok_or("missing melee machines")?;
-    let timing = binding
-        .get("clipTiming")
-        .ok_or("missing melee animation timings")?;
-    let machine = ComboMachine::load_combo_by_hash(
-        std::str::from_utf8(&bytes).map_err(|_| "invalid melee data")?,
-        &spec,
-        combo::COMBO_ANIM_FPS,
-        |action| {
-            let clip = timing.get(action)?;
-            // Prepared clipTiming writes `null` when a mod's animation bank
-            // lacks a referenced combo clip; use a positive fallback duration.
-            if clip.is_null() {
-                return Some(1.0);
-            }
-            let fps = clip.get("fps")?.as_f64()?;
-            Some((clip.get("frames")?.as_f64()? - 1.) / fps)
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let machine = load_melee_combo(binding, &spec, &bytes)?;
     let offhand = throw::bind(record, &spec)?;
     let pose = BladePose::bind(
         content,
@@ -1186,9 +1183,11 @@ pub(crate) fn admit(
     let power_classes: Vec<(String, Value)> = defs.classes.iter()
         .filter(|c| c.record.get("base").and_then(Value::as_str) == Some("soldier"))
         .map(|c| (defs.names.text(c.name).to_owned(), c.record.clone())).collect();
-    let explosions: Vec<Value> = ["all", "cis", "imp", "rep"].iter()
-        .filter_map(|side| files.read(&format!("sides/{side}/classes.json")))
-        .filter_map(|bytes| bfe_content::json::parse(std::str::from_utf8(&bytes).ok()?).ok()).collect();
+    let explosions = hero_powers::explosion_tables(
+        files,
+        content.battle.swbf2.as_ref().and_then(|b| b.map_admission.map_classes.as_ref()),
+        content.battle.sides.iter().map(|side| side.name.as_str()),
+    );
     if let Err(e) = crate::combat::powers::install_in(world, capacity + 1, power_classes.iter().map(|(n, r)| (n.as_str(), r)),
         |name| hero_powers::explosion_record(&explosions, name)) {
         eprintln!("hero powers refused for this battle: {e}");
@@ -1558,7 +1557,12 @@ impl Infantry {
                 continue;
             }
             let key = LifeKey::of(r, u);
-            let cast = powers.and_then(|p| p.cast_pose(key)).map(|(weapon, fire_anim, elapsed, holding)| CastPose {
+            // Instant offhand guns start winding up before the round leaves.
+            // Carry the same start clock as the local power frame to every viewer.
+            let cast = powers.and_then(|p| p.cast_pose(key)).or_else(|| {
+                let (weapon, fire_anim, start) = life.offhand_gun_anim?;
+                Some((weapon, fire_anim.min(2), self.tick.saturating_sub(start), false))
+            }).map(|(weapon, fire_anim, elapsed, holding)| CastPose {
                 weapon,
                 fire_anim,
                 origin: tick - f64::from(elapsed),
@@ -2436,6 +2440,25 @@ mod presentation_tests {
         let field = entry.field.as_ref().expect("due at once");
         assert_eq!((field.id, field.generation), (ID_BASE, 4.));
         assert_eq!(Display::decode(&field.payload), Some(Display { melee: Some(got), ..Display::default() }));
+    }
+
+    #[test]
+    fn a_wrist_rocket_publishes_its_windup_on_the_cast_clock_without_a_power_kit() {
+        use crate::wire::melee::CastPose;
+        let (store, _, mut infantry, _) = hero_world();
+        infantry.heroes[0] = None;
+        infantry.lives[0].as_mut().unwrap().offhand_gun_anim = Some((0x1234, 1, 94));
+        let effects = crate::combat::powers::EffectTable::with_slots(4);
+        for tick in [100, 121] {
+            infantry.tick = tick;
+            let mut seen = None;
+            infantry.hero_displays(&store, tick as f64, None, &effects, |_, _, display| {
+                let mut bytes = Vec::new();
+                display.encode_into(&mut bytes);
+                seen = Display::decode(&bytes).unwrap().cast;
+            });
+            assert_eq!(seen, Some(CastPose { weapon: 0x1234, fire_anim: 1, origin: 94., holding: false }));
+        }
     }
 
     #[test]
@@ -4128,6 +4151,45 @@ mod input_tests {
     }
 
     #[test]
+    fn a_solid_weapon_keeps_its_damage_edge_when_both_beam_dimensions_are_zero() {
+        let binding = bfe_content::json::parse(r#"{"combo":"abcd1234"}"#).unwrap();
+        let spec = |length: f64| {
+            let weapon = bfe_content::json::parse(&format!(
+                r#"{{"saberHilts":[{{"blades":[{{"length":{length},"width":0}}]}}]}}"#
+            )).unwrap();
+            melee_spec(&weapon, &binding).unwrap()
+        };
+        let solid = spec(0.0);
+        assert_eq!(solid.edges[0].default_length, 0.0);
+        assert_eq!(solid.edges[0].default_width, WeaponMeleeSpec::default().edges[0].default_width);
+        assert!(solid.validate().is_ok());
+        assert!(spec(1.0).validate().is_err());
+    }
+
+    #[test]
+    fn a_single_frame_melee_pose_keeps_the_authored_state_duration() {
+        let combos = br#"{"abcd1234":{"states":[{"name":"IDLE","children":[
+            {"key":"Animation","values":["pose"]},
+            {"key":"Duration","values":[5,"Frames"]}
+        ]}]}}"#;
+        let load = |timing: &str| {
+            let record = bfe_content::json::parse(&format!(
+                r#"{{"weapons":[{{"comboBindings":[{{"mode":"melee","combo":"abcd1234","clipTiming":{{"pose":{timing}}}}}]}}]}}"#
+            )).unwrap();
+            melee_machine(&record, "zed", |_| Some(combos.to_vec()))
+        };
+        let pose = load(r#"{"frames":1,"fps":24}"#).unwrap().unwrap();
+        assert_eq!(pose.animations[0].duration_secs, 1.0 / 24.0);
+        // State durations use the 30 Hz combo clock, truncated to centiseconds.
+        assert_eq!(pose.state_end_time(&pose.states[0]), Some(0.16));
+        let moving = load(r#"{"frames":7,"fps":24}"#).unwrap().unwrap();
+        assert_eq!(moving.animations[0].duration_secs, 0.25);
+        assert_eq!(load("null").unwrap().unwrap().animations[0].duration_secs, 1.0);
+        assert!(load(r#"{"frames":0,"fps":24}"#).is_err());
+        assert!(load(r#"{"frames":1,"fps":0}"#).is_err());
+    }
+
+    #[test]
     fn a_two_bladed_heros_machine_loads_for_the_client() {
         // An invented twin-blade saber: its only attack swings the second
         // blade (edge 1), and the weapon names two damage edges, as the
@@ -4280,10 +4342,8 @@ mod input_tests {
         assert!(step(Controls { sprint: true, melee_held: fire, melee_pressed: fire, ..Controls::default() }, true), "the bot sprints on");
     }
 
-    // A 2005 soldier who falls 25 m lands hard: the battle lets him fire in the fall, holds his
-    // gun for the landing's lock (half a second) and frees it on the tick the lock is over, with
-    // nothing he presses changing that. A press made in the lock waits on this refusal
-    // (`Units::combat_update`), as his own prediction's press waits on the lock it replays.
+    // A 25 m fall ends in a hard landing. The arsenal holds guns in the air and
+    // the movement lock holds them for a further half second on the ground.
     #[test]
     fn swbf2_hard_landing_refuses_fire_for_its_lock_then_frees_it() {
         let (mut infantry, mut movement, mut collision, world, mut body, class_name) = jetpack_rig();
@@ -4311,7 +4371,7 @@ mod input_tests {
         let fell = allowed.iter().position(|(_, air, _)| *air).expect("he falls");
         let landed = fell + allowed[fell..].iter().position(|(_, air, _)| !air).expect("he lands");
         assert!(landed - fell > 90, "a fall of more than a second and a half: {fell} to {landed}");
-        assert!(allowed[..landed].iter().all(|(fire, ..)| *fire), "he may fire as he falls");
+        assert!(allowed[..landed].iter().all(|(free, ..)| *free), "the movement lock starts on landing");
         let held = allowed[landed..].iter().take_while(|(fire, ..)| !fire).count();
         assert!(allowed[landed].2 > 0.0, "a hard landing locks him");
         // The landing tick, then the half second its lock counts down (a tick that starts locked holds).

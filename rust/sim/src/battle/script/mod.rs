@@ -6,6 +6,7 @@
 //! constructs or invokes anything in this module.
 
 pub mod adapter;
+mod campaign;
 pub mod conquest;
 mod events;
 mod extended;
@@ -328,6 +329,12 @@ impl ScriptRules {
         );
         match res {
             Ok(()) => {
+                // A type table without a height remains a presentation hint.
+                // Keep those missions' diagnostic counts and rule digests.
+                if self.host.birds.min_height.is_none() {
+                    let hints = &mut self.host.diagnostics.ignored_platform_hints;
+                    *hints = hints.saturating_add(self.host.birds.calls);
+                }
                 self.host.lifecycle = LifecycleState::Loaded;
                 self.sync_outputs();
                 Ok(&self.host.setup)
@@ -338,6 +345,33 @@ impl ScriptRules {
                 Err(ScriptHostError::Execution { phase, error })
             }
         }
+    }
+
+    /// The prepared trace records a local load. Multiplayer can omit a helper
+    /// guarded by ScriptCB_InMultiplayer, but may neither add nor reorder calls.
+    /// In that case replay the verified chunks offline in an isolated VM and
+    /// require the full original trace. The network VM remains authoritative.
+    pub(crate) fn matches_prepared_load(&self, expected: &[String]) -> Result<bool, ScriptHostError> {
+        let loaded = &self.host.setup.loaded_scripts;
+        if loaded == expected {
+            return Ok(true);
+        }
+        if !self.host.config.network || loaded.len() >= expected.len() || loaded.first() != expected.first() {
+            return Ok(false);
+        }
+        let mut remaining = expected.iter();
+        if !loaded.iter().all(|name| remaining.any(|chunk| chunk == name)) {
+            return Ok(false);
+        }
+        let chain = ScriptChain {
+            entry: self.entry_name.clone(),
+            chunks: self.host.chunks.clone(),
+            present_files: self.host.present_files.clone(),
+        };
+        let config = ScriptRulesConfig { network: false, ..self.host.config.clone() };
+        let mut local = Self::new(chain, config)?;
+        local.host.mode_limits = state::ModeLimits { scaled_teams: 0, ..self.host.mode_limits };
+        Ok(local.run_load()?.loaded_scripts == expected)
     }
 
     /// Execute `ScriptPostLoad()` inside an active `RuleActions` scope.

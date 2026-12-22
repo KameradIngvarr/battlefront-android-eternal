@@ -39,6 +39,7 @@ const LOCK: &str = ".prepare.lock";
 pub(crate) struct RunProgress {
     weights: BTreeMap<String, f64>,
     finished: BTreeSet<String>,
+    partial: BTreeMap<String, f64>,
     /// Weight of the steps this run finished itself (not found finished already).
     ran: f64,
     first_start: Option<Instant>,
@@ -70,12 +71,27 @@ impl RunProgress {
                         self.first_start.get_or_insert(now);
                         self.label = text("label");
                     }
+                    Some("running") => {
+                        let Some(fraction) = event.get("progress").and_then(Value::as_f64) else {
+                            return false;
+                        };
+                        if !self.weights.contains_key(&key) || self.finished.contains(&key)
+                            || !(0.0..=1.0).contains(&fraction)
+                            || fraction <= self.partial.get(&key).copied().unwrap_or(0.0)
+                        {
+                            return false;
+                        }
+                        self.partial.insert(key, fraction);
+                        self.label = format!("{} ({:.0}%)", text("label"), (fraction * 100.).floor());
+                    }
                     Some("done") => {
+                        self.partial.remove(&key);
                         if self.finished.insert(key.clone()) && event.get("cached").and_then(Value::as_bool) != Some(true) {
                             self.ran += self.weights.get(&key).copied().unwrap_or(1.0);
                         }
                     }
                     Some("failed") => {
+                        self.partial.remove(&key);
                         self.finished.insert(key.clone());
                         self.failures.push(format!("{}: {}", text("label"), text("error")));
                     }
@@ -95,20 +111,30 @@ impl RunProgress {
         self.weights.values().fold(0.0, |sum, w| sum + w)
     }
 
+    fn partial_weight(&self) -> f64 {
+        self.partial.iter().map(|(key, part)| self.weights[key] * part).sum()
+    }
+
     fn done(&self) -> f64 {
         // A fold from +0.0: an empty f64 sum is -0.0, which reads as "-0%".
         self.finished.iter().map(|key| self.weights.get(key).copied().unwrap_or(0.0)).fold(0.0, |sum, w| sum + w)
+            + self.partial_weight()
     }
 
     pub(crate) fn fraction(&self) -> f32 {
         let total = self.total();
-        if total > 0.0 { (self.done() / total).clamp(0.0, 1.0) as f32 } else { 0.0 }
+        // The UI rounds to a whole percent. Reserve 100% for the tool's
+        // completion event, including while a long script batch is running.
+        let complete = self.weights.keys().all(|key| self.finished.contains(key));
+        let ceiling = if complete { 1.0 } else { 0.99 };
+        if total > 0.0 { (self.done() / total).clamp(0.0, ceiling) as f32 } else { 0.0 }
     }
 
-    /// Seconds left at the rate of the steps this run finished itself; none before the first.
+    /// Seconds left at this run's measured rate, excluding cached work.
     pub(crate) fn eta(&self, now: Instant) -> Option<f64> {
         let started = self.first_start?;
-        (self.ran > 0.0).then(|| now.duration_since(started).as_secs_f64() * (self.total() - self.done()).max(0.0) / self.ran)
+        let ran = self.ran + self.partial_weight();
+        (ran > 0.0).then(|| now.duration_since(started).as_secs_f64() * (self.total() - self.done()).max(0.0) / ran)
     }
 }
 
@@ -123,9 +149,17 @@ struct ReceiptMission {
     #[serde(default)]
     online: bool,
     #[serde(default)]
+    singleplayer: Option<bool>,
+    #[serde(default)]
     map_name: Option<String>,
     #[serde(default)]
+    map_color: Option<bfe_content::mods::MapListColors>,
+    #[serde(default)]
     mode_name: Option<String>,
+    #[serde(default)]
+    map_name_key: Option<String>,
+    #[serde(default)]
+    mode_description: Option<String>,
     #[serde(default)]
     era_name: Option<String>,
     #[serde(default)]
@@ -155,45 +189,150 @@ pub(crate) fn read_receipt(dir: &Path) -> Result<(bool, Vec<ModMission>, Vec<Str
         .filter(|m| m.plays && ["swbf1", "swbf2"].iter().any(|f| m.id == format!("{f}/{}:{}:{}", m.map, m.era, m.mode)))
         .map(|m| ModMission {
             map_name: m.map_name.unwrap_or_else(|| m.map.to_ascii_uppercase()),
+            map_color: m.map_color,
             era_name: m.era_name.unwrap_or_default(),
             mode_name: m.mode_name.unwrap_or_default(),
+            map_name_key: m.map_name_key,
+            mode_description: m.mode_description,
             id: m.id,
             map: m.map,
             era: m.era,
             mode: m.mode,
             script: m.script,
             online: m.online,
+            singleplayer: m.singleplayer.unwrap_or(true),
         })
         .collect();
     Ok((receipt.complete, missions, receipt.problems))
 }
 
 /// The SHA-256 of a prepared folder (each file's path, size and SHA-256, in path order; the
-/// tools' record and lock, which name this machine's folders, left out) and its bytes.
-pub(crate) fn prepared_digest(dir: &Path) -> Result<(String, f64), String> {
-    fn walk(base: &Path, at: &Path, out: &mut BTreeMap<String, PathBuf>) -> Result<(), String> {
-        for entry in fs::read_dir(at).map_err(|e| format!("Failed reading {}: {e}", at.display()))?.flatten() {
-            let path = entry.path();
-            let kind = entry.file_type().map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-            if kind.is_dir() {
-                walk(base, &path, out)?;
-            } else if kind.is_file() {
-                let rel = path.strip_prefix(base).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
-                if rel != RECEIPT && rel != LOCK {
-                    out.insert(rel, path);
-                }
-            }
-        }
-        Ok(())
+/// tools' record and lock, which name this machine's folders, the options record and the measure
+/// of how it plays online left out, and so are the Enhanced sound, which a player may leave out
+/// and whose encoded bytes differ from system to system, and the record of what the mod changed,
+/// made from the rest) and its bytes.
+fn prepared_digest(dir: &Path, progress: impl FnMut(usize, usize)) -> Result<(String, f64), String> {
+    let skip = [RECEIPT, LOCK, crate::mods::options::OPTIONS_RECEIPT, bfe_content::mods::MOD_PLAY_FILE];
+    let mut files = BTreeMap::new();
+    list_files(dir, dir, &skip, &mut files)?;
+    hash_files(files, |rel| rel.starts_with("audio/enhanced/") || rel == bfe_content::mods_changes::CHANGES_FILE, progress)
+}
+
+/// The SHA-256 of the files a mod plays with: each file under its add-on folders and data
+/// roots, by its path inside that folder in lower case, the folders of each kind numbered in
+/// the order of their names in lower case, and its options file and Shader Patch settings
+/// wherever its folder keeps them. Read-me files, documents and pictures of it count for
+/// nothing. The same mod so hashes alike installed from an archive or a folder, wrapped in
+/// another folder or not (an add-on folder added itself as well as one inside an archive),
+/// under any spelling of its folders and under any id. A mod with neither hashes every file of
+/// its `source/` folder the same way, by its path in lower case.
+pub(crate) fn source_digest_with_progress(
+    source: &Path, addon_dirs: &[String], data_roots: &[String], progress: impl FnMut(usize, usize),
+) -> Result<String, String> {
+    fn ordered(dirs: &[String]) -> Vec<&String> {
+        let mut dirs: Vec<&String> = dirs.iter().collect();
+        dirs.sort_by_key(|dir| dir.to_lowercase());
+        dirs
+    }
+    let mut roots: Vec<(String, &String)> = Vec::new();
+    for (n, dir) in ordered(addon_dirs).into_iter().enumerate() {
+        roots.push((format!("addon/{n}/"), dir));
+    }
+    for (n, dir) in ordered(data_roots).into_iter().enumerate() {
+        roots.push((format!("data/{n}/"), dir));
+    }
+    let whole = String::from(".");
+    if roots.is_empty() {
+        roots.push((String::new(), &whole));
     }
     let mut files = BTreeMap::new();
-    walk(dir, dir, &mut files)?;
+    for (prefix, dir) in roots {
+        let at = if dir.as_str() == "." { source.to_path_buf() } else { source.join(dir) };
+        let mut found = BTreeMap::new();
+        list_files(&at, &at, &[], &mut found)?;
+        let played = found.into_iter().filter(|(rel, _)| !is_document(rel) && mod_setting(rel).is_none());
+        files.extend(played.map(|(rel, path)| (format!("{prefix}{}", rel.to_lowercase()), path)));
+    }
+    let mut everything = BTreeMap::new();
+    list_files(source, source, &[], &mut everything)?;
+    let mut settings: Vec<(String, String, PathBuf)> =
+        everything.into_iter().filter_map(|(rel, path)| Some((mod_setting(&rel)?, rel.to_lowercase(), path))).collect();
+    settings.sort();
+    files.extend(settings.into_iter().map(|(leaf, _, path)| (format!("setting/{leaf}"), path)));
+    hash_files(files, |_| false, progress).map(|(hash, _)| hash)
+}
+
+#[cfg(test)]
+pub(crate) fn source_digest(source: &Path, addon_dirs: &[String], data_roots: &[String]) -> Result<String, String> {
+    source_digest_with_progress(source, addon_dirs, data_roots, |_, _| {})
+}
+
+/// A file beside a mod's game files that says nothing of how it plays: a read-me, a document,
+/// a web link or a picture of it, or a record a file browser leaves.
+fn is_document(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+    if lower.starts_with("side/skinchanger/") || lower.contains("/side/skinchanger/") {
+        return false;
+    }
+    matches!(leaf, "thumbs.db" | "desktop.ini" | ".ds_store")
+        || leaf.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(ext, "txt" | "md" | "pdf" | "rtf" | "doc" | "docx" | "htm" | "html" | "url" | "nfo" | "jpg" | "jpeg" | "gif" | "bmp")
+        })
+}
+
+/// The name in lower case of a file a mod's play reads beyond its game files (its options file,
+/// its Shader Patch settings), wherever its folder keeps it.
+fn mod_setting(rel: &str) -> Option<String> {
+    let lower = rel.to_ascii_lowercase();
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+    if let Some((_, path)) = lower.rsplit_once("data/shaderpatch/") {
+        return Some(format!("shaderpatch/{path}"));
+    }
+    (matches!(leaf, "bfe-mod-options.json" | "shader patch.yml" | "shaderpatch.yml") || leaf.ends_with(".spfx"))
+        .then(|| leaf.to_string())
+}
+
+/// Every file under `at`, by its path from `base`, but `skip`.
+fn list_files(base: &Path, at: &Path, skip: &[&str], out: &mut BTreeMap<String, PathBuf>) -> Result<(), String> {
+    for entry in fs::read_dir(at).map_err(|e| format!("Failed reading {}: {e}", at.display()))?.flatten() {
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        if kind.is_dir() {
+            list_files(base, &path, skip, out)?;
+        } else if kind.is_file() {
+            let rel = path.strip_prefix(base).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+            if !skip.contains(&rel.as_str()) {
+                out.insert(rel, path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Each file's path, size and SHA-256, in path order, and their bytes.
+fn hash_files(
+    files: BTreeMap<String, PathBuf>, unhashed: impl Fn(&str) -> bool, mut progress: impl FnMut(usize, usize),
+) -> Result<(String, f64), String> {
     let mut whole = Sha256::new();
     let mut bytes = 0.0;
-    for (rel, path) in files {
-        let (size, sha) = crate::archive::hash_file(&path)?;
-        bytes += size as f64;
-        whole.update(format!("{rel}\0{size}\0{sha}\n").as_bytes());
+    let total = files.len();
+    let mut last = Instant::now();
+    progress(0, total);
+    for (index, (rel, path)) in files.into_iter().enumerate() {
+        if unhashed(&rel) {
+            bytes += fs::metadata(&path).map_or(0.0, |meta| meta.len() as f64);
+        } else {
+            let (size, sha) = crate::archive::hash_file(&path)?;
+            bytes += size as f64;
+            whole.update(format!("{rel}\0{size}\0{sha}\n").as_bytes());
+        }
+        // A full overhaul can take minutes to verify. Keep the UI moving
+        // without sending an event for every small texture.
+        if index + 1 == total || last.elapsed() >= Duration::from_millis(500) {
+            progress(index + 1, total);
+            last = Instant::now();
+        }
     }
     Ok((hex_encode(&whole.finalize()), bytes))
 }
@@ -274,14 +413,15 @@ pub(crate) fn run_tools(
 }
 
 /// Top-level parts of the library a mod's root does not take: the other maps (a mod's
-/// missions read only their own), the Enhanced sound (a mod's own sound banks have no
-/// Enhanced version), the tools' locks and the library's mission list.
+/// missions read only their own), the Enhanced sound (but the banks `fill_from_library` names),
+/// the tools' locks and the library's mission list.
 fn left_to_library(rel: &str) -> bool {
     rel == LOCK
         || rel == "missions.json"
         || rel == ".locks"
         || rel.starts_with(".locks/")
         || rel.starts_with("maps/")
+        || rel == "audio/voices"
         || rel == "audio/enhanced"
         || rel.starts_with("audio/enhanced/")
 }
@@ -290,11 +430,21 @@ fn left_to_library(rel: &str) -> bool {
 /// folder itself, which also holds the 2005 game's tree and anything else beside it.
 const SWBF1_LIBRARY_DIRS: &[&str] = &["audio", "common", "sides"];
 
-/// Links every file of `family`'s library at `base` that the mod's folder `dir` lacks into it
-/// (a copy where the two folders are on different volumes), except what `left_to_library`
-/// names. Returns how many files were linked and how many copied.
-pub(crate) fn fill_from_library(dir: &Path, base: &Path, family: GameFamily) -> Result<(u32, u32), String> {
-    fn walk(base: &Path, dir: &Path, rel: &str, top: &[&str], counts: &mut (u32, u32)) -> Result<(), String> {
+/// Links the library files needed by the add-on missions, copying required files where a
+/// hard link fails. Optional Enhanced audio is never copied across drives. It comes along
+/// for each selected bank whose sound the mod left as the
+/// library has it (less the streams the mod replaced) and for each bank the mod has its own
+/// Enhanced version of (whose files the same as the library's its preparation left out). Writes
+/// the record of what the mod changed (bfe_content::mods_changes). Returns how many files were
+/// linked and how many copied.
+pub(crate) fn fill_from_library(dir: &Path, base: &Path, family: GameFamily, missions: &[ModMission]) -> Result<(u32, u32), String> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        rel: &str,
+        (top, sound): (&[&str], &OwnSound),
+        counts: &mut (u32, u32),
+    ) -> Result<(), String> {
         let from = if rel.is_empty() { base.to_path_buf() } else { base.join(rel) };
         let mut entries: Vec<_> = fs::read_dir(&from)
             .map_err(|e| format!("Failed reading {}: {e}", from.display()))?
@@ -304,15 +454,18 @@ pub(crate) fn fill_from_library(dir: &Path, base: &Path, family: GameFamily) -> 
         for entry in entries {
             let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
             let kind = entry.file_type().map_err(|e| format!("Failed reading {}: {e}", entry.path().display()))?;
-            if rel.is_empty() && kind.is_dir() && !top.is_empty() && !top.contains(&name.as_str()) {
+            // Standalone servers can keep this very work folder below the
+            // library. Never link installed mods back into an add-on.
+            if rel.is_empty() && kind.is_dir() && (name.eq_ignore_ascii_case("mods") || dir.starts_with(entry.path())
+                || (!top.is_empty() && !top.contains(&name.as_str()))) {
                 continue;
             }
             let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            if left_to_library(&child) {
+            if !sound.needs(&child) || (left_to_library(&child) && !library_enhanced(&child, &sound.enhanced)) {
                 continue;
             }
             if kind.is_dir() {
-                walk(base, dir, &child, top, counts)?;
+                walk(base, dir, &child, (top, sound), counts)?;
             } else if kind.is_file() {
                 let target = dir.join(&child);
                 if target.exists() {
@@ -323,7 +476,7 @@ pub(crate) fn fill_from_library(dir: &Path, base: &Path, family: GameFamily) -> 
                 }
                 if fs::hard_link(entry.path(), &target).is_ok() {
                     counts.0 += 1;
-                } else {
+                } else if !child.starts_with("audio/enhanced/") {
                     fs::copy(entry.path(), &target).map_err(|e| format!("Failed copying {}: {e}", entry.path().display()))?;
                     counts.1 += 1;
                 }
@@ -338,9 +491,183 @@ pub(crate) fn fill_from_library(dir: &Path, base: &Path, family: GameFamily) -> 
     if !base.join(marker).is_file() {
         return Err(format!("{title} is not prepared."));
     }
+    // The mod's own files, before the library's come in.
+    let own = own_files(dir)?;
+    let mut sound = OwnSound::of(&own);
+    sound.select(dir, base, missions);
+    sound.enhanced = fs::read_dir(base.join("audio/enhanced"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|bank| sound.enhanced_from_library(bank))
+        .collect();
     let mut counts = (0, 0);
-    walk(base, dir, "", top, &mut counts)?;
+    walk(base, dir, "", (top, &sound), &mut counts)?;
+    if !sound.streams.is_empty() {
+        for bank in sound.enhanced.iter().filter(|bank| !sound.manifests.contains(&bank.to_ascii_lowercase())) {
+            strip_streams(&dir.join("audio/enhanced").join(bank).join("manifest.json"), &sound.streams)?;
+        }
+    }
+    bfe_content::mods_changes::ModChanges::compute(dir, base, &own).write(dir)?;
     Ok(counts)
+}
+
+/// What of the sound a mod's own files hold (names in lower case).
+#[derive(Default)]
+struct OwnSound {
+    selected: BTreeSet<String>,
+    required_streams: BTreeSet<String>,
+    enhanced: BTreeSet<String>,
+    /// Banks with any file of the mod's own under `audio/<bank>/` or `audio/enhanced/<bank>/`.
+    banks: BTreeSet<String>,
+    /// Banks the mod has its own Enhanced version of.
+    manifests: BTreeSet<String>,
+    /// Streams the mod has its own version of.
+    streams: BTreeSet<String>,
+}
+
+impl OwnSound {
+    fn of(own: &[String]) -> Self {
+        let mut sound = Self::default();
+        for rel in own {
+            let lower = rel.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("audio/streams/") {
+                if let Some(stem) = rest.strip_suffix(".bin").or_else(|| rest.strip_suffix(".json")) {
+                    if !stem.contains('/') {
+                        sound.streams.insert(stem.to_string());
+                    }
+                }
+            } else if let Some(rest) = lower.strip_prefix("audio/enhanced/") {
+                if let Some((bank, file)) = rest.split_once('/') {
+                    if file == "manifest.json" {
+                        sound.manifests.insert(bank.to_string());
+                    }
+                    sound.banks.insert(bank.to_string());
+                }
+            } else if let Some((bank, _)) = lower.strip_prefix("audio/").and_then(|rest| rest.split_once('/')) {
+                sound.banks.insert(bank.to_string());
+            }
+        }
+        sound
+    }
+
+    /// An add-on root plays only its listed missions. The 2004 index can include the
+    /// entire stock catalogue. Follow the same script then map lookup as the player.
+    fn select(&mut self, dir: &Path, base: &Path, missions: &[ModMission]) {
+        let read = |path: &Path| -> Option<Value> {
+            let bytes = bfe_content::files::read_file(path, 64 * 1024 * 1024).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        };
+        let index = read(&dir.join("audio/index.json"))
+            .or_else(|| read(&base.join("audio/index.json")))
+            .unwrap_or_default();
+        self.selected.clone_from(&self.banks);
+        for mission in missions {
+            if let Some(bank) = index["missions"][&mission.script].as_str().or_else(|| index["maps"][&mission.map].as_str()) {
+                self.selected.insert(bank.to_ascii_lowercase());
+            }
+        }
+        // Read only actual bank directories. Never use an index entry as a path.
+        for root in [dir, base] {
+            for entry in fs::read_dir(root.join("audio")).into_iter().flatten().flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+                if !self.selected.contains(&name.to_ascii_lowercase()) || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                for file in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+                    let path = file.path();
+                    if path.extension().is_none_or(|ext| ext != "json") {
+                        continue;
+                    }
+                    let Some(data) = read(&path) else { continue };
+                    let mut add = |v: &Value| {
+                        if let Some(name) = v.as_str() {
+                            self.required_streams.insert(name.to_ascii_lowercase());
+                        }
+                    };
+                    for stream in data["streams"].as_array().into_iter().flatten() {
+                        add(stream);
+                    }
+                    for call in data["mission"]["streams"].as_array().into_iter().flatten() {
+                        add(&call[1]);
+                    }
+                    for pair in data["mission"]["appendedStreams"].as_array().into_iter().flatten() {
+                        add(&pair[0]);
+                        add(&pair[1]);
+                    }
+                }
+            }
+        }
+        self.required_streams.extend(self.streams.iter().cloned());
+    }
+
+    fn needs(&self, rel: &str) -> bool {
+        let Some(path) = rel.strip_prefix("audio/") else { return true };
+        let (bank, file) = path.split_once('/').unwrap_or((path, ""));
+        match bank {
+            "streams" if !file.is_empty() => file.rsplit_once('.').is_some_and(|(name, _)| self.required_streams.contains(&name.to_ascii_lowercase())),
+            "streams" | "enhanced" | "voices" | "hrtf" | "index.json" => true,
+            _ => self.selected.contains(&bank.to_ascii_lowercase()),
+        }
+    }
+
+    /// Whether the library's Enhanced sound of `bank` fits the mod's: the mod left the bank as the
+    /// library has it, or made its own Enhanced version over the library's.
+    fn enhanced_from_library(&self, bank: &str) -> bool {
+        let bank = bank.to_ascii_lowercase();
+        self.selected.contains(&bank) && bank != "samples" && bank != "streams" && (self.manifests.contains(&bank) || !self.banks.contains(&bank))
+    }
+}
+
+/// Whether `rel` is one of the library's Enhanced sound files for `banks` (or a folder holding them).
+fn library_enhanced(rel: &str, banks: &BTreeSet<String>) -> bool {
+    if rel == "audio/enhanced" {
+        return !banks.is_empty();
+    }
+    rel.strip_prefix("audio/enhanced/")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|bank| banks.contains(bank))
+}
+
+/// Drops `streams` from the Enhanced manifest at `path` (a new file, never the library's): they
+/// play as the mod has them.
+fn strip_streams(path: &Path, streams: &BTreeSet<String>) -> Result<(), String> {
+    let Ok(bytes) = fs::read(path) else { return Ok(()) };
+    let Ok(mut manifest) = serde_json::from_slice::<Value>(&bytes) else { return Ok(()) };
+    let Some(map) = manifest.get_mut("streams").and_then(Value::as_object_mut) else { return Ok(()) };
+    let before = map.len();
+    map.retain(|name, _| !streams.contains(&name.to_ascii_lowercase()));
+    if map.len() == before {
+        return Ok(());
+    }
+    let encoded = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    fs::remove_file(path).map_err(|e| format!("Failed replacing {}: {e}", path.display()))?;
+    fs::write(path, encoded).map_err(|e| format!("Failed writing {}: {e}", path.display()))
+}
+
+/// The paths of the files in a mod's prepared folder, but the tools' record and lock.
+fn own_files(dir: &Path) -> Result<Vec<String>, String> {
+    fn walk(root: &Path, at: &Path, out: &mut Vec<String>) -> Result<(), String> {
+        for entry in fs::read_dir(at).map_err(|e| format!("Failed reading {}: {e}", at.display()))?.flatten() {
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+            if kind.is_dir() {
+                walk(root, &path, out)?;
+            } else if kind.is_file() {
+                let rel = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+                if rel != RECEIPT && rel != LOCK && !rel.starts_with(".locks/") {
+                    out.push(rel);
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out)?;
+    out.sort();
+    Ok(out)
 }
 
 /// The mod root's own list of missions (the library's `missions.json` format): its
@@ -348,8 +675,12 @@ pub(crate) fn fill_from_library(dir: &Path, base: &Path, family: GameFamily) -> 
 pub(crate) fn write_root_missions(dir: &Path, missions: &[ModMission]) -> Result<(), String> {
     let rows: Vec<Value> = missions
         .iter()
-        .map(|m| serde_json::json!({"id": m.id, "map": m.map, "era": m.era, "mode": m.mode, "script": m.script,
-                                    "online": m.online, "prepared": true, "plays": true}))
+        .map(|m| {
+            let mut row = serde_json::json!({"id": m.id, "map": m.map, "era": m.era, "mode": m.mode, "script": m.script,
+                                         "online": m.online, "prepared": true, "plays": true});
+            if !m.singleplayer { row["singleplayer"] = Value::Bool(false); }
+            row
+        })
         .collect();
     let bytes = serde_json::to_vec_pretty(&serde_json::json!({"version": 2, "missions": rows}))
         .map_err(|e| format!("Failed writing the mod's missions: {e}"))?;
@@ -357,10 +688,9 @@ pub(crate) fn write_root_missions(dir: &Path, missions: &[ModMission]) -> Result
 }
 
 /// The mod root's own loading catalog (`common/shell/load2.json`): the library's, with an
-/// entry for each of the mod's maps it lacks. An entry takes the length most of the
-/// library's worlds load for (so every client holds the same fixed length), the game's
-/// fallback picture and its common tips, and the map's own name as its title in every
-/// language. The linked file is replaced by a new one; the library's is never written.
+/// entry for each of the mod's maps it lacks. Split worlds can reuse their original
+/// map's timings, art and translated titles. A new map gets the most common fixed
+/// length, the fallback picture and tips, and the mission's title.
 pub(crate) fn write_root_loading(dir: &Path, missions: &[ModMission]) -> Result<(), String> {
     let path = dir.join("common/shell/load2.json");
     let Ok(bytes) = bfe_content::files::read_file(&path, 64 * 1024 * 1024) else {
@@ -383,11 +713,16 @@ pub(crate) fn write_root_loading(dir: &Path, missions: &[ModMission]) -> Result<
         if maps.contains_key(&mission.map) {
             continue;
         }
-        let pictures: Vec<Value> = fallback.as_str().map(Value::from).into_iter().collect();
-        maps.insert(mission.map.clone(), serde_json::json!({
-            "nameKey": format!("mapname.name.{}", mission.map), "backdrop": "common", "pictures": pictures,
-            "durationTicks": ticks, "tipsPrefix": "level.common.tips", "campaignLayout": null, "campaignName": null}));
-        titles.insert(mission.map.clone(), mission.map_name.clone());
+        let original = mission.map_name_key.as_deref().and_then(|s| s.strip_prefix("mapname.name."));
+        let entry = original.and_then(|id| maps.get(id)).cloned().unwrap_or_else(|| {
+            let pictures: Vec<Value> = fallback.as_str().map(Value::from).into_iter().collect();
+            serde_json::json!({
+                "nameKey": format!("mapname.name.{}", original.unwrap_or(&mission.map)),
+                "backdrop": "common", "pictures": pictures, "durationTicks": ticks,
+                "tipsPrefix": "level.common.tips", "campaignLayout": null, "campaignName": null})
+        });
+        maps.insert(mission.map.clone(), entry);
+        titles.insert(mission.map.clone(), (original, mission.map_name.as_str()));
     }
     if titles.is_empty() {
         return Ok(());
@@ -395,8 +730,10 @@ pub(crate) fn write_root_loading(dir: &Path, missions: &[ModMission]) -> Result<
     if let Some(languages) = catalog.get_mut("languages").and_then(Value::as_object_mut) {
         for language in languages.values_mut() {
             if let Some(known) = language.get_mut("titles").and_then(Value::as_object_mut) {
-                for (map, name) in &titles {
-                    known.entry(map.clone()).or_insert_with(|| Value::from(name.as_str()));
+                for (map, &(original, name)) in &titles {
+                    let title = original.and_then(|id| known.get(id)).and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty()).unwrap_or(name).to_owned();
+                    known.entry(map.clone()).or_insert(Value::String(title));
                 }
             }
         }
@@ -418,6 +755,48 @@ pub(crate) fn write_replaces_map(path: &Path, map: &BTreeMap<String, PathBuf>) -
     fs::write(path, bytes).map_err(|e| format!("Failed writing {}: {e}", path.display()))
 }
 
+/// The Shader Patch settings in a 2005 mod's installed folder that preparation reads its look
+/// from, as data (tools/zero_post_effects.py, `BFE_MOD_SHADER_PATCH`): the patch's own settings
+/// file (`shader patch.yml`, any case), which names the effects config it uses, wherever the mod
+/// keeps it (at the top, inside a folder the mod is wrapped in, beside a `GameData` tree); else a
+/// preset alone, an effects config (`*.spfx`), drawn with the patch's own default settings. The
+/// one nearest the top wins, then the first by path.
+pub(crate) fn shader_patch_settings(source: &Path) -> Option<PathBuf> {
+    let mut found = Vec::new();
+    find_shader_patch_settings(source, 0, &mut found);
+    found.into_iter().min().map(|(_, _, path)| path)
+}
+
+/// Collects `(is an effects config alone, depth, path)` for each settings file under `dir`.
+fn find_shader_patch_settings(dir: &Path, depth: usize, found: &mut Vec<(bool, usize, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            if depth < SHADER_PATCH_SEARCH_DEPTH {
+                find_shader_patch_settings(&path, depth + 1, found);
+            }
+        } else if kind.is_file() {
+            if entry.file_name().to_str().is_some_and(|name| name.eq_ignore_ascii_case(SHADER_PATCH_SETTINGS)) {
+                found.push((false, depth, path));
+            } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("spfx")) {
+                found.push((true, depth, path));
+            }
+        }
+    }
+}
+
+/// The file name of the Shader Patch's settings.
+pub(crate) const SHADER_PATCH_SETTINGS: &str = "shader patch.yml";
+
+/// How many folders deep a mod's Shader Patch settings are looked for.
+const SHADER_PATCH_SEARCH_DEPTH: usize = 6;
+
 /// The progress report of a preparation.
 pub(crate) fn report(mod_id: &str, progress: &RunProgress, now: Instant) -> ModInstallProgress {
     ModInstallProgress {
@@ -433,13 +812,17 @@ pub(crate) fn report(mod_id: &str, progress: &RunProgress, now: Instant) -> ModI
 }
 
 /// The record of a mod after a complete preparation into `dir` for `generation`.
-pub(crate) fn prepared_record(mut record: ModRecord, dir: &Path, generation: u32) -> Result<ModRecord, String> {
+pub(crate) fn prepared_record(
+    mut record: ModRecord, dir: &Path, generation: u32, progress: impl FnMut(usize, usize),
+) -> Result<ModRecord, String> {
     let (_, missions, problems) = read_receipt(dir)?;
-    let (hash, bytes) = prepared_digest(dir)?;
+    let (hash, bytes) = prepared_digest(dir, progress)?;
     record.missions = missions;
     record.prepared_hash = Some(hash);
     record.prepared_generation = Some(generation);
     record.prepared_bytes = bytes;
+    record.prepared_stale = false;
+    record.kept_prepared = None;
     for problem in problems {
         if !record.problems.contains(&problem) {
             record.problems.push(problem);
@@ -453,6 +836,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_mods_shader_patch_settings_are_found_wherever_it_keeps_them_nearest_the_top_first() {
+        let base = std::env::temp_dir().join(format!("bfe-mods-sp-{}-{}", std::process::id(), crate::archive::random_hex_suffix()));
+        // A mod wrapped in its own folder: the settings file wins over a preset beside it.
+        let wrapped = base.join("wrapped/Invented Mod/GameData");
+        fs::create_dir_all(wrapped.join("data/shaderpatch")).unwrap();
+        fs::write(wrapped.join("Shader Patch.yml"), b"Shader Patch Enabled: yes\n").unwrap();
+        fs::write(wrapped.join("invented.spfx"), b"Bloom:\n").unwrap();
+        fs::write(wrapped.join("data/shaderpatch/deeper.spfx"), b"Bloom:\n").unwrap();
+        assert_eq!(shader_patch_settings(&base.join("wrapped")), Some(wrapped.join("Shader Patch.yml")));
+        // A preset alone: the one nearest the top.
+        let preset = base.join("preset/Invented Preset");
+        fs::create_dir_all(preset.join("more")).unwrap();
+        fs::write(preset.join("more/a.spfx"), b"Bloom:\n").unwrap();
+        fs::write(preset.join("b.SPFX"), b"Bloom:\n").unwrap();
+        assert_eq!(shader_patch_settings(&base.join("preset")), Some(preset.join("b.SPFX")));
+        // None at all.
+        fs::create_dir_all(base.join("none/data/_lvl_pc")).unwrap();
+        assert_eq!(shader_patch_settings(&base.join("none")), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn standalone_server_addons_exclude_the_mods_tree_and_their_own_work_folder() {
+        let library = tempfile::tempdir().unwrap();
+        let base = library.path();
+        fs::create_dir_all(base.join("mods")).unwrap();
+        fs::create_dir_all(base.join("common")).unwrap();
+        fs::write(base.join("mods/state.json"), b"settings").unwrap();
+        fs::write(base.join("common/common.json"), b"library").unwrap();
+        fs::write(base.join(".prepare-swbf2.json"), b"{}").unwrap();
+        for folder in ["mods", "custom"] {
+            let root = base.join(folder).join("pack/prepared/21.work/swbf2/.content");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("own"), b"addon").unwrap();
+            fill_from_library(&root, base, GameFamily::Swbf2, &[]).unwrap();
+            assert_eq!(fs::read(root.join("common/common.json")).unwrap(), b"library");
+            assert!(!root.join("mods").exists() && !root.join(folder).exists());
+        }
+    }
+
+    #[test]
     fn a_mods_root_gets_its_own_loading_entries_and_the_library_keeps_its_file() {
         let base = std::env::temp_dir().join(format!("bfe-mods-load-{}-{}", std::process::id(), crate::archive::random_hex_suffix()));
         let library = base.join("library");
@@ -460,22 +884,124 @@ mod tests {
         fs::create_dir_all(library.join("common/shell")).unwrap();
         let catalog = serde_json::json!({"display": {"fallbackPicture": "load/common/zz/fallback.png"},
             "maps": {"aa1": {"durationTicks": 600}, "bb1": {"durationTicks": 900}, "cc1": {"durationTicks": 900}},
-            "languages": {"english": {"titles": {"aa1": "Aa"}}, "german": {"titles": {}}}});
+            "languages": {"english": {"titles": {"aa1": "Aa"}}, "german": {"titles": {"aa1": "Küste"}}}});
         fs::write(library.join("common/shell/load2.json"), catalog.to_string()).unwrap();
         fs::write(library.join(".prepare-swbf2.json"), b"{}").unwrap();
         fs::create_dir_all(&root).unwrap();
-        fill_from_library(&root, &library, GameFamily::Swbf2).unwrap();
+        fill_from_library(&root, &library, GameFamily::Swbf2, &[]).unwrap();
         let mission = ModMission { id: "swbf2/qq1:cw:con".into(), map: "qq1".into(), map_name: "Quarry".into(),
+            map_color: None,
+            map_name_key: None, mode_description: None,
             era: "cw".into(), era_name: String::new(), mode: "con".into(), mode_name: String::new(),
-            script: "qq1c_con".into(), online: true };
-        write_root_loading(&root, &[mission]).unwrap();
+            script: "qq1c_con".into(), singleplayer: true, online: true };
+        let alias = ModMission { map: "aa1c".into(), map_name_key: Some("mapname.name.aa1".into()),
+            ..mission.clone() };
+        write_root_loading(&root, &[mission, alias]).unwrap();
         let written: Value = serde_json::from_slice(&fs::read(root.join("common/shell/load2.json")).unwrap()).unwrap();
         assert_eq!(written["maps"]["qq1"]["durationTicks"], 900, "the length most worlds load for");
         assert_eq!(written["maps"]["qq1"]["pictures"][0], "load/common/zz/fallback.png");
+        assert_eq!(written["maps"]["aa1c"], written["maps"]["aa1"]);
+        assert_eq!(written["languages"]["german"]["titles"]["aa1c"], "Küste");
         assert_eq!((written["languages"]["english"]["titles"]["qq1"].as_str(), written["languages"]["german"]["titles"]["qq1"].as_str()), (Some("Quarry"), Some("Quarry")));
         let untouched: Value = serde_json::from_slice(&fs::read(library.join("common/shell/load2.json")).unwrap()).unwrap();
         assert_eq!(untouched, catalog, "the library's catalog is never written");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_mods_root_takes_the_librarys_enhanced_sound_only_where_it_fits() {
+        let base = std::env::temp_dir().join(format!("bfe-mods-enh-{}-{}", std::process::id(), crate::archive::random_hex_suffix()));
+        let (library, root) = (base.join("library"), base.join("root"));
+        let put = |at: &Path, rel: &str, text: &str| {
+            fs::create_dir_all(at.join(rel).parent().unwrap()).unwrap();
+            fs::write(at.join(rel), text).unwrap();
+        };
+        put(&library, ".prepare-swbf2.json", "{}");
+        let streams = r#"{"streams":{"s1":{"kind":"music"},"s2":{"kind":"music"}}}"#;
+        for bank in ["aa", "bb", "cc"] {
+            put(&library, &format!("audio/{bank}/sound.json"), bank);
+            put(&library, &format!("audio/enhanced/{bank}/manifest.json"), streams);
+            put(&library, &format!("audio/enhanced/{bank}/samples/1.flac"), bank);
+        }
+        put(&library, "audio/enhanced/samples/cache.flac", "cache");
+        put(&library, "audio/voices/fr/ready.json", "{}");
+        put(&library, "audio/streams/s1.bin", "s1");
+        put(&library, "sides/zz/classes.json", r#"{"ordc":{"zz_bolt":{"speed":1},"zz_rocket":{"speed":1}}}"#);
+        // The mod's own sound of bb without an Enhanced version, its own Enhanced version of cc,
+        // its own s1 stream and a changed class.
+        put(&root, "audio/index.json", r#"{"missions":{"qq1c_con":"aa","other":"unused"}}"#);
+        put(&library, "audio/aa/sound.json", r#"{"streams":["s1","s2"]}"#);
+        put(&library, "audio/aa/bank.bin", "original");
+        put(&root, "audio/bb/qq1c_con.json", r#"{"mission":{"streams":[["x","live"]],"appendedStreams":[["live","extra"]]}}"#);
+        put(&library, "audio/streams/live.json", "{}");
+        put(&library, "audio/streams/extra.bin", "appended");
+        put(&library, "audio/streams/s2.bin", "required");
+        put(&library, "audio/streams/s3.bin", "unrelated");
+        put(&library, "audio/unused/bank.bin", "unrelated");
+        put(&library, "audio/enhanced/unused/manifest.json", "{}");
+        put(&root, "audio/bb/sound.json", "mine");
+        put(&root, "audio/cc/sound.json", "mine");
+        put(&root, "audio/enhanced/cc/manifest.json", r#"{"streams":{"s1":{"kind":"music"}}}"#);
+        put(&root, "audio/streams/s1.bin", "mine");
+        put(&root, "sides/zz/classes.json", r#"{"ordc":{"zz_bolt":{"speed":2},"zz_rocket":{"speed":1}}}"#);
+        let mission = ModMission { id: "swbf2/qq1:cw:con".into(), map: "qq1".into(), map_name: "Quarry".into(),
+            map_color: None,
+            map_name_key: None, mode_description: None,
+            era: "cw".into(), era_name: String::new(), mode: "con".into(), mode_name: String::new(),
+            script: "qq1c_con".into(), singleplayer: true, online: true };
+        fill_from_library(&root, &library, GameFamily::Swbf2, &[mission]).unwrap();
+        assert!(!root.join("audio/unused").exists());
+        assert!(!root.join("audio/enhanced/unused").exists());
+        assert!(!root.join("audio/streams/s3.bin").exists());
+        assert!(root.join("audio/streams/s2.bin").is_file());
+        let read = |at: &Path, rel: &str| fs::read_to_string(at.join(rel)).unwrap_or_default();
+        assert_eq!(read(&root, "audio/enhanced/aa/manifest.json"), r#"{"streams":{"s2":{"kind":"music"}}}"#, "less the mod's stream");
+        assert_eq!(read(&library, "audio/enhanced/aa/manifest.json"), streams, "the library's is never written");
+        assert_eq!(read(&root, "audio/enhanced/aa/samples/1.flac"), "aa");
+        assert!(!root.join("audio/enhanced/bb").exists(), "the mod's own sound of bb plays as it is");
+        assert_eq!(read(&root, "audio/enhanced/cc/manifest.json"), r#"{"streams":{"s1":{"kind":"music"}}}"#);
+        assert_eq!(read(&root, "audio/enhanced/cc/samples/1.flac"), "cc", "the library's files the mod left out");
+        assert!(!root.join("audio/voices").exists(), "local language packs stay out of the mod digest");
+        assert!(!root.join("audio/enhanced/samples").exists(), "never the tools' caches");
+        let changes = bfe_content::mods_changes::ModChanges::read(&root);
+        assert!(changes.class("ordc", "zz_bolt") && !changes.class("ordc", "zz_rocket"), "the class the mod changed, and only it");
+        assert!(!changes.file("audio/streams/s1.bin"), "sound is not a look the Enhanced effects step aside for");
+        fs::remove_dir_all(root.join("audio/enhanced")).unwrap();
+        assert_eq!(read(&root, "audio/aa/bank.bin"), "original");
+        assert_eq!(read(&root, "audio/streams/live.json"), "{}");
+        assert_eq!(read(&root, "audio/streams/extra.bin"), "appended");
+        assert_eq!(read(&library, "audio/enhanced/aa/samples/1.flac"), "aa");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parallel_script_batches_advance_once_and_do_not_double_count_cached_steps() {
+        let start = Instant::now();
+        let mut p = RunProgress::default();
+        p.line(r#"@@{"event":"plan","steps":[{"key":"skins","weight":6},{"key":"arms","weight":2},{"key":"map","weight":2}]}"#, start);
+        p.line(r#"@@{"event":"step","key":"map","status":"done","cached":true}"#, start);
+        p.line(r#"@@{"event":"step","key":"skins","status":"start","label":"Class looks"}"#, start);
+        let now = start + Duration::from_secs(8);
+        let line = r#"@@{"event":"step","key":"skins","label":"Class looks","status":"running","progress":0.5}"#;
+        assert!(p.line(line, now));
+        assert_eq!(p.label, "Class looks (50%)");
+        assert_eq!(p.fraction(), 0.5);
+        assert!(!p.line(line, now));
+        assert!(!p.line(&line.replace("0.5", "0.25"), now));
+        assert!(!p.line(&line.replace("0.5", "1.5"), now));
+        assert!(!p.line(&line.replace("skins", "unknown"), now));
+        assert!(!p.line(&line.replace("skins", "map"), now));
+        assert!(p.line(&line.replace("skins", "arms"), now));
+        assert_eq!(p.fraction(), 0.6);
+        assert_eq!(p.eta(now), Some(8.));
+        p.line(r#"@@{"event":"step","key":"arms","status":"done"}"#, now);
+        assert_eq!(p.fraction(), 0.7);
+        assert!(p.line(&line.replace("0.5", "1.0"), now));
+        assert_eq!(p.fraction(), 0.99);
+        p.line(r#"@@{"event":"step","key":"skins","status":"done"}"#, now);
+        assert!(!p.line(line, now));
+        assert_eq!(p.fraction(), 1.);
+        assert_eq!(p.eta(now), Some(0.));
     }
 
     #[test]
@@ -507,7 +1033,9 @@ mod tests {
         let receipt = serde_json::json!({
             "complete": true, "problems": ["qq9c_con: listed but not held"],
             "missions": [
-                {"id": "swbf2/qq1:cw:con", "map": "qq1", "era": "cw", "mode": "con", "script": "qq1c_con", "online": true,
+                {"id": "swbf2/qq1:cw:con", "map": "qq1", "era": "cw", "mode": "con", "script": "qq1c_con", "singleplayer": false, "online": true,
+                 "mapColor": {"instant": {"modLevel": true, "rgb": [255, 0, null]}},
+                 "mapNameKey": "mapname.name.qry", "modeDescription": "Défendre la carrière",
                  "mapName": "Quarry", "modeName": "Conquest", "eraName": "Clone Wars", "plays": true},
                 {"id": "swbf2/qq1:gcw:con", "map": "qq1", "era": "gcw", "mode": "con", "script": "qq1g_con", "plays": false},
                 {"id": "swbf2/zz1:cw:con", "map": "qq1", "era": "cw", "mode": "con", "script": "odd", "plays": true}
@@ -517,14 +1045,102 @@ mod tests {
         let (complete, missions, problems) = read_receipt(&dir).unwrap();
         assert!(complete);
         assert_eq!(missions.len(), 1, "only playable missions whose id matches their fields");
+        assert!(missions[0].online && !missions[0].singleplayer);
         assert_eq!((missions[0].map_name.as_str(), missions[0].mode_name.as_str()), ("Quarry", "Conquest"));
+        assert_eq!(missions[0].map_name_key.as_deref(), Some("mapname.name.qry"));
+        assert_eq!(missions[0].mode_description.as_deref(), Some("Défendre la carrière"));
+        assert_eq!(missions[0].map_color.unwrap().instant, Some(bfe_content::mods::MapListColor {
+            mod_level: true, rgb: [Some(255), Some(0), None],
+        }));
         assert_eq!(problems.len(), 1);
-        let (hash, bytes) = prepared_digest(&dir).unwrap();
+        let mut checks = Vec::new();
+        let (hash, bytes) = prepared_digest(&dir, |done, total| checks.push((done, total))).unwrap();
+        assert_eq!(checks, [(0, 1), (1, 1)]);
         fs::write(dir.join(RECEIPT), b"{\"complete\":true,\"game\":\"elsewhere\"}").unwrap();
-        assert_eq!(prepared_digest(&dir).unwrap(), (hash.clone(), bytes), "the record is not part of the content");
+        assert_eq!(prepared_digest(&dir, |_, _| {}).unwrap(), (hash.clone(), bytes), "the record is not part of the content");
         assert_eq!(bytes, 2.0);
+        fs::write(dir.join(bfe_content::mods::MOD_PLAY_FILE), b"{}").unwrap();
+        assert_eq!(prepared_digest(&dir, |_, _| {}).unwrap(), (hash.clone(), bytes), "how it plays online is not part of it");
         fs::write(dir.join("maps/qq1/map.json"), b"{ }").unwrap();
-        assert_ne!(prepared_digest(&dir).unwrap().0, hash);
+        assert_ne!(prepared_digest(&dir, |_, _| {}).unwrap().0, hash);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_same_installed_files_hash_alike_however_they_were_laid_down() {
+        let base = std::env::temp_dir().join(format!("bfe-mod-source-{}-{}", std::process::id(), crate::archive::random_hex_suffix()));
+        let (one, two) = (base.join("one"), base.join("two"));
+        for (root, first) in [(&one, "data/_lvl_pc/side/aaa.lvl"), (&two, "data/_lvl_pc/maps/qq1.lvl")] {
+            fs::create_dir_all(root.join("data/_lvl_pc/side")).unwrap();
+            fs::create_dir_all(root.join("data/_lvl_pc/maps")).unwrap();
+            fs::write(root.join(first), b"first").unwrap();
+        }
+        fs::write(one.join("data/_lvl_pc/maps/qq1.lvl"), b"first").unwrap();
+        fs::write(two.join("data/_lvl_pc/side/aaa.lvl"), b"first").unwrap();
+        let mut checks = Vec::new();
+        let hash = source_digest_with_progress(&one, &[], &[], |done, total| checks.push((done, total))).unwrap();
+        assert_eq!(checks.first(), Some(&(0, 2)));
+        assert_eq!(checks.last(), Some(&(2, 2)));
+        assert_eq!(hash, source_digest(&two, &[], &[]).unwrap(), "written in another order");
+        fs::write(two.join("data/_lvl_pc/side/aaa.lvl"), b"other").unwrap();
+        assert_ne!(source_digest(&one, &[], &[]).unwrap(), source_digest(&two, &[], &[]).unwrap());
+
+        // The same add-on from an archive with a wrapping folder and from a folder of other
+        // letter case, beside a readme the game never reads.
+        let (zip, folder) = (base.join("zip"), base.join("folder"));
+        fs::create_dir_all(zip.join("Pack 1.2/addon/QQX/data/_LVL_PC")).unwrap();
+        fs::write(zip.join("Pack 1.2/addon/QQX/addme.script"), b"addme").unwrap();
+        fs::write(zip.join("Pack 1.2/addon/QQX/data/_LVL_PC/QQX.lvl"), b"map").unwrap();
+        fs::write(zip.join("Pack 1.2/readme.txt"), b"thanks").unwrap();
+        fs::create_dir_all(folder.join("addon/qqx/data/_lvl_pc")).unwrap();
+        fs::write(folder.join("addon/qqx/addme.script"), b"addme").unwrap();
+        fs::write(folder.join("addon/qqx/data/_lvl_pc/qqx.lvl"), b"map").unwrap();
+        let from_zip = source_digest(&zip, &["Pack 1.2/addon/QQX".into()], &["Pack 1.2/addon/QQX/data/_LVL_PC".into()]).unwrap();
+        let from_folder = source_digest(&folder, &["addon/qqx".into()], &["addon/qqx/data/_lvl_pc".into()]).unwrap();
+        assert_eq!(from_zip, from_folder, "the same mod however it came");
+        // The add-on folder itself added (its folder is the mod's source), with a picture of it.
+        let added = base.join("added");
+        fs::create_dir_all(added.join("data/_lvl_pc")).unwrap();
+        fs::write(added.join("addme.script"), b"addme").unwrap();
+        fs::write(added.join("data/_lvl_pc/qqx.lvl"), b"map").unwrap();
+        fs::write(added.join("preview.jpg"), b"picture").unwrap();
+        assert_eq!(source_digest(&added, &[".".into()], &["data/_lvl_pc".into()]).unwrap(), from_zip, "the add-on folder added");
+
+        // Two data folders of another spelling, and a bare one beside its read-me.
+        let (upper, lower) = (base.join("upper"), base.join("lower"));
+        for (root, names) in [(&upper, ["A_Part", "B_Part"]), (&lower, ["a_part", "B_Part"])] {
+            for (name, bytes) in names.iter().zip([b"first" as &[u8], b"second"]) {
+                fs::create_dir_all(root.join(name).join("side")).unwrap();
+                fs::write(root.join(name).join("side/aaa.lvl"), bytes).unwrap();
+            }
+        }
+        let parts = |root: &Path, names: [&str; 2]| source_digest(root, &[], &names.map(String::from)).unwrap();
+        assert_eq!(parts(&upper, ["B_Part", "A_Part"]), parts(&lower, ["a_part", "B_Part"]), "data folders in the order of their names");
+        let bare = base.join("bare");
+        fs::create_dir_all(bare.join("side")).unwrap();
+        fs::write(bare.join("side/aaa.lvl"), b"first").unwrap();
+        fs::write(bare.join("readme.txt"), b"thanks").unwrap();
+        let wrapped = base.join("wrapped");
+        fs::create_dir_all(wrapped.join("Pack/data/_lvl_pc/side")).unwrap();
+        fs::write(wrapped.join("Pack/data/_lvl_pc/side/aaa.lvl"), b"first").unwrap();
+        assert_eq!(source_digest(&bare, &[], &[".".into()]).unwrap(), source_digest(&wrapped, &[], &["Pack/data/_lvl_pc".into()]).unwrap());
+
+        // Its options file counts, wherever it is kept.
+        fs::write(wrapped.join("Pack/bfe-mod-options.json"), b"{\"options\":[]}").unwrap();
+        assert_ne!(source_digest(&bare, &[], &[".".into()]).unwrap(), source_digest(&wrapped, &[], &["Pack/data/_lvl_pc".into()]).unwrap());
+
+        let settings_hash = || source_digest(&bare, &[], &[".".into()]).unwrap();
+        for rel in ["side/Skinchanger/501st.txt", "Look.spfx", "data/shaderpatch/fx/look.spfx"] {
+            let before = settings_hash();
+            let file = bare.join(rel);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, b"setting").unwrap();
+            assert_ne!(before, settings_hash(), "{rel} changes what plays");
+        }
+
+        fs::write(folder.join("addon/qqx/data/_lvl_pc/qqx.lvl"), b"another map").unwrap();
+        let changed = source_digest(&folder, &["addon/qqx".into()], &["addon/qqx/data/_lvl_pc".into()]).unwrap();
+        assert_ne!(from_zip, changed, "other files");
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1038,7 +1038,7 @@ impl ClassicSpawnView {
             }
         }
 
-        // 4. Test eligible command post icons owned by the picked team on the tactical spawn map.
+        // 4. Test the command posts available to the picked team, including allied posts.
         let place = spawn_map_place(height);
         let half = self.map_proj.post_icon_size.max(self.post_hit_size) * 0.5;
         for post in port.posts(model.team) {

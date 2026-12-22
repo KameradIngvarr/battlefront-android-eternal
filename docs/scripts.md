@@ -125,8 +125,12 @@ Each call to `AddUnitClass` appends a slot to that team's roster in script order
 Slot zero supplies the default player class. Spare bot places go to slots
 in the same order, within the script's limits and the admission bot preference.
 `ScriptCB_GetASSNumBots` reads that preference. `ScriptCB_SetNumBots`
-records the requested value for inspection. Admission sets the fielded
-population. A roster, score or ticket write for a team outside the playable
+requests a limit on living bots for armies with reserves. `SetUberMode(1)`
+lets the two main armies field more than 32 soldiers from the admitted roster.
+It can run in setup or in `ScriptPostLoad`, including in Conquest. Explicit
+bot settings, class limits, battle size and the map's capacity still apply.
+The switch leaves score targets and local factions unchanged.
+A roster, score or ticket write for a team outside the playable
 range of 1 through 7 returns false and records the operation. Spawns use
 integer 60 Hz ticks, a four-second personal delay after death and separate
 team release times. A ready solo human skips the team wave. Network
@@ -142,6 +146,46 @@ The world supplies the handle allocator before the entry chunk runs.
 Replacing or clearing goals and retrying installation preserve its cursor.
 A refused installation retains the prepared mission for the next attempt.
 2004 Conquest uses its released spawn clock.
+
+In a Battlefront II campaign, the local player starts on the scripted attacking
+team unless they choose a unit explicitly. `OnCharacterSpawn` fires once per
+deployed life. A player waiting at the class screen can therefore leave a
+human-triggered objective pending while bots deploy. A mission can use
+`GetPathPoint` and `SpawnCharacter` to deploy an admitted bot at an authored
+spawn point. The first Kamino objective uses both mechanisms.
+
+Before running the script, the host collects the base map’s spawn paths
+and those from the selected mission layers, in read order. A later layer
+can replace or clear an earlier path, including one spelled with different
+capitalization. A saved path handle stays valid across setup and deployment.
+`SetProperty(post, "SpawnPath", name)` can select a path that no post used
+at startup. These additional paths do not change the default spawn order.
+
+A script can call `SelectCharacterClass(character, index)` before
+`SpawnCharacter` in the same simulation tick. Indices start at zero.
+`GetCharacterClass` reflects the pending choice. The host rechecks the
+bot's team, availability and spawn limits at deployment. A failed selection
+also prevents a following spawn in that tick from using a different class.
+Players, living bots and places reserved for a native hero stay under their
+existing controls.
+
+An XL script can name a hero in `ScriptPostLoad`. When that class is
+absent from the regular roster, it occupies the last script index returned
+by `GetTeamClassCount(team) - 1`. The class needs an available prepared
+body and both heroes and AI heroes enabled. It stays off the player's
+class selection screen. A dead hero keeps its identity for death callbacks
+and the kill feed. The next ordinary wave selects a regular class.
+
+`SetProperty` accepts positive, finite `MaxHealth` and `CurHealth` values
+on a living unit handle. The host limits both to the range 1–65,535 and
+caps current health at the maximum. A script that intends to raise both
+should set the maximum first. The change lasts for that unit life. The
+HUD uses the same maximum in local and network battles.
+
+Polis Massa calls `ForceAIOutOfVehicles(team, true)` before deployment.
+The team's bots skip ground vehicles when choosing a seat and check again
+before boarding. Passing `false` lets them board again. This leaves existing
+occupants, human players, turrets and space pilots alone.
 
 `ScriptPostLoad` runs against admitted native objects before spawning
 begins. A landing region declared during setup is registered when the
@@ -163,6 +207,32 @@ The 4,096-command allowance covers simultaneous linked-section updates, kill
 awards and repairs. Diagnostics expose peak commands per tick, count every
 command-budget refusal and retain a warning when the limit is reached.
 A saved userdata retains the original object's generation and life.
+
+A script can lock or unlock a group of identically named doors with
+`SetProperty(name, "IsLocked", value)`. The host checks every handle and
+the command budget first. All panels must have the same class. A query
+for a single object with that name still reports an ambiguous match.
+
+In Space Assault, two copies of a ship section can share a name. If the
+class and model match, the engine uses a unique matching instance label
+on the same team. For an unlabelled armed hull named after its class, a
+faction-owned section takes precedence over a neutral copy. Both objects
+keep their physical bodies and handles. Other duplicate names remain
+ambiguous, including ties between opposing teams, turrets and terminals.
+
+On 2005 maps without terrain, `EntityFlyerTakeOff`, `EntityFlyerLand` and
+`EntityFlyerInitAsLanded` accept a fleet callback's vehicle handle or the
+unique name of a vehicle spawn with a single fighter slot. A handle expires
+with that craft's life. A name addresses the current live craft. Takeoff and
+landing use the normal flight transitions, even for an empty transport.
+Landing needs a registered region with a deck. Initialization sets the gear
+down at the current pose and leaves the craft's health and riders intact.
+These calls return no values. The host records rejected commands in the
+mission diagnostics.
+
+`SetProperty(pad, "SpawnTime", seconds)` sets a named fleet pad's next
+respawn interval. It also works on pads with several slots. A countdown
+already underway keeps its remaining time.
 
 Soldier and system credit carries the attacker's captured team and human
 status. The authority stores signed personal points and team totals. Human

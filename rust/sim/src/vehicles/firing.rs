@@ -177,14 +177,15 @@ impl Hull {
             .map(|k| &p.seats[seat].weapons[weapon].aimers[k])
             .filter(|a| a.bone.is_some())
         {
-            if let Some(direction) = target.and_then(|target| converged_direction(from, target)) {
+            if let Some(target) = target {
+                let Some(direction) = converged_direction(from, target) else { return a.facing; };
                 let along = direction.dot(&a.facing);
                 let aligned = if self.human_gunner_sight(seat) {
                     along >= v8math::cos(std::f64::consts::PI / 180.0)
                 } else {
                     a.on_target && along > 0.0
                 };
-                if aligned {
+                if aligned || self.split_gun_converges(seat, a, from, target) {
                     return direction;
                 }
             }
@@ -247,14 +248,15 @@ impl Hull {
     }
 }
 
-fn converged_direction(muzzle: &Vector3, target: &Vector3) -> Option<Vector3> {
+/// Unit direction from a weapon's muzzle to its convergence point.
+pub fn converged_direction(muzzle: &Vector3, target: &Vector3) -> Option<Vector3> {
     let mut direction = *target;
     direction.sub(muzzle);
     (direction.length_sq() > 1e-8).then(|| *direction.normalize())
 }
 
 /// Use the standard seat arc when the weapon has no separate aimer node.
-fn mount_direction(muzzle: &Vector3, target: &Vector3, forward: Vector3) -> Vector3 {
+pub fn mount_direction(muzzle: &Vector3, target: &Vector3, forward: Vector3) -> Vector3 {
     let Some(direction) = converged_direction(muzzle, target) else { return forward };
     let along = direction.dot(&forward);
     // A close target under a chase camera can be behind the muzzle.

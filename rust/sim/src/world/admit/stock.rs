@@ -17,6 +17,13 @@ use bfe_content::{js::to_number, Value};
 fn error(message: impl Into<String>) -> AdmitError { AdmitError::Content { stage: Stage::Ai, message: message.into() } }
 fn refused(call: &str) -> AdmitError { AdmitError::Refused { stage: Stage::Ai, call: call.into() } }
 
+/// Reserve a fresh registry id per roster place for later lives and class
+/// changes. Surplus corpses can stay in the cold factory until first use.
+/// Neither the publication limits nor the final session census change.
+fn warm_budget(next: usize, unborn: usize, places: usize) -> usize {
+    crate::wire::bounds::Capacity::FULL.known.saturating_sub(next + unborn + places)
+}
+
 /// Whether UnitFactory.prepare succeeds for the class: a soldier or
 /// droideka with a prepared body on some side (UnitFactory.sideOf).
 fn prepared(cx: &Cx, class_name: &str) -> bool { bodies::prepare::parts(cx, class_name).is_ok() }
@@ -55,7 +62,7 @@ pub fn build(world: &mut World, cx: &mut Cx) -> Result<Calls, AdmitError> {
             }
         }
     }
-    let mut locals: Vec<String> = Vec::new();
+    let mut locals: Vec<String> = scripted_classes(cx).map(str::to_owned).collect();
     for team in &fielded {
         for (name, _) in classes_for(*team) { if !armies.contains(&name) && !locals.contains(&name) { locals.push(name); } }
     }
@@ -77,27 +84,54 @@ pub fn build(world: &mut World, cx: &mut Cx) -> Result<Calls, AdmitError> {
         if let Some(table) = side.units.as_object() {
             for (name, def) in table.entries() {
                 let model = def.get("model").and_then(Value::as_str).unwrap_or("undefined");
-                if loaded.iter().any(|(s, m)| s == &side.name && m == model) { ready.push(name.to_string()); }
+                if loaded.iter().any(|(s, m)| s == &side.name && m == model) && prepared(cx, name) {
+                    ready.push(name.to_string());
+                }
             }
         }
     }
     let mut receipts = cx.ids.ai.take().unwrap_or_default();
     receipts.prepared = ready;
     cx.ids.ai = Some(receipts);
+    let mut room = usize::MAX;
+    if world.has_mission() {
+        let scale = cx.options.bots.unit_scale();
+        let places = teams.into_iter().flat_map(|t| t.entries()).map(|(id, row)| {
+            let count = row.get("units").and_then(Value::as_f64).unwrap_or_default();
+            let scaled = super::mission::scaled_places(count as u32, scale);
+            if matches!(id, "1" | "2") { cx.army_size.map_or(scaled.max(1), |n| n as usize) } else { scaled }
+        }).sum();
+        room = warm_budget(world.sim.store.units.next_id as usize, crate::units::f3_hulls::unborn_in(&world.units), places);
+    }
+    // Give every class its first lives before spending ids on extra corpses.
+    let mut first_lives = if world.has_mission() {
+        fielded.iter().flat_map(|team| classes_for(*team)).map(|(_, n)| n as usize).sum::<usize>()
+    } else { 0 };
     let mut calls = Vec::new();
     for team in &fielded {
         for (name, count) in classes_for(*team) {
+            first_lives = first_lives.saturating_sub(count as usize);
             if !prepared(cx, &name) { continue; }
-            // Half again as many as the roster: Math.ceil(count * 1.5).
-            let bodies = (count * 1.5).ceil();
             let mut built = 0.0;
-            while built < bodies {
+            while built < count * 1.5 && room > first_lives {
                 calls.extend(body(world, cx, &name)?);
                 built += 1.0;
+                room -= 1;
             }
         }
     }
     Ok(calls)
+}
+
+/// Additional scripted soldiers have no ordinary wave quota. As with the
+/// other prepared-only classes, the cold factory reserves a live body and a corpse.
+pub(super) fn scripted_classes<'a>(cx: &'a Cx<'_>) -> impl Iterator<Item = &'a str> {
+    // The native award flag in cx.options tracks only the heroes already
+    // declared in ScriptInit. Late declarations have their own admission check.
+    let enabled = cx.options.family == bfe_family::GameFamily::Swbf2;
+    cx.battle.world.get("mission").filter(|_| enabled).and_then(|m| m.get("scriptedClasses"))
+        .and_then(Value::as_array).unwrap_or(&[]).iter().filter_map(Value::as_str)
+        .take(crate::battle::spawning::CLASS_CAPACITY)
 }
 
 /// One warm body: UnitFactory.build, then F3's adoption, game.js
@@ -256,4 +290,21 @@ fn construct(world: &mut World, cx: &mut Cx, class_name: &str, holders: &[bodies
         if dispatch(world, cx, &mut calls, "f3_command", units::call(F3Change::WORDS, |r, h| change.put(r, h)))? == Returned::Scalar(0.0) { return Err(refused("f3_command")); }
     }
     Ok(calls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crowded_space_assault_leaves_room_for_every_replacement() {
+        let places = 2 * 32;
+        let warm = places * 3 / 2;
+        let fixed = 530 - warm - places;
+        let budget = warm_budget(fixed - 8, 8, places);
+        assert!(budget >= places);
+        assert_eq!(warm - budget, 18);
+        assert_eq!(fixed + budget + places, crate::wire::bounds::Capacity::FULL.known);
+        assert!(warm_budget(2, 8, places) >= warm);
+    }
 }

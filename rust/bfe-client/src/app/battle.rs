@@ -135,7 +135,7 @@ use bfe_battle_ui::{
         interface_height, root_anchor, to_interface, BattleUiAssets, GameFamily, HudBatchSurface,
     },
     spawn::{
-        CameraShot, HumanSpawnFacts, MapProjection, OpenReason, SpawnClassEntry, SpawnInputAction,
+        CameraShot, HumanSpawnFacts, MapProjection, OpenReason, SpawnClassEntry, SpawnHitTarget, SpawnInputAction,
         SpawnPort, SpawnPostEntry, SpawnRequest, SpawnScreenController, SpawnTeamFacts,
     },
 };
@@ -191,6 +191,7 @@ fn next_online_launch(launch: &MultiplayerLaunch, next: Option<&crate::online::r
 /// each medal it holds; none for a fresh one).
 #[derive(Clone, Copy, Debug)]
 pub struct IaPlayer<'a> {
+    pub audio_language: &'a str,
     pub name: &'a str,
     pub career: Option<[u16; 9]>,
 }
@@ -239,8 +240,8 @@ impl OnlineAdmission {
         let client = crate::online::lobby_client::LobbyClient::connect(self.endpoint, expected);
         let recording=record.and_then(|dir|crate::online::recording::Scores::create(dir,&self.selection,&self.server_info).map_err(|e|eprintln!("Score recording unavailable: {e}")).ok());
         // A battle on a server's mod map the player lacks names the mod.
-        let needs_mod=bfe_online::mods::mod_for_map(&self.server_info.mods,&self.selection.map).map(|m|m.name.clone());
-        let mut session=SitOut::new(client,self.target,self.server_info.query,why);session.recording=recording;session.needs_mod=needs_mod;
+        let needs = crate::online::info::needed_mods(&self.server_info, &self.selection);
+        let mut session=SitOut::new(client,self.target,self.server_info.query,why);session.recording=recording;session.needs=needs;
         Ok((session,self.launch))
     }
 }
@@ -371,13 +372,14 @@ fn online_scene(
     server: &crate::online::info::Server,
     selection: &mut crate::online::selection::Selection,
     textures: crate::scene::TextureOptions,
+    audio_language: &str,
 ) -> Result<Option<crate::scene::Prepared>, String> {
     match selection.family {
         _ if selection.sits_out() => Ok(None),
-        GameFamily::Swbf1 => Scene::prepare_online(root, &server.query, textures).map(Some),
+        GameFamily::Swbf1 => Scene::prepare_online(root, &server.query, textures, audio_language).map(Some),
         GameFamily::Swbf2 => {
             let content = online_content_swbf2(root, server, selection, textures)?;
-            Scene::prepare_online_content(content, &selection.map).map(Some)
+            Scene::prepare_online_content(content, &selection.map, audio_language).map(Some)
         }
     }
 }
@@ -443,8 +445,8 @@ pub struct PendingSpawnChoice {
     pub team: u8,
     /// Zero-based class index within the team's spawn roster.
     pub class_idx: usize,
-    /// Zero-based command post index within the mission's post list.
-    pub post_idx: usize,
+    /// The picked position for finding the nearest alternative if this post disappears.
+    pub post_position: [f64; 3],
     /// Network registry ID of the selected unit class (`OnlineClient` spawn request).
     pub class_reg_id: u16,
     /// Network registry ID of the selected command post (`OnlineClient` spawn request).
@@ -509,6 +511,8 @@ pub struct MissionLauncher {
     pub count: super::spawn_count::CountMotion,
     /// The mission places a player who names no post.
     pub places: bool,
+    /// Scripted and mobile pins follow these permanent map posts.
+    pub placed_posts: usize,
     /// A post without a display name shows none (the 2005 game names none of
     /// these posts on its spawn screen), never its mission label.
     pub unnamed_posts: bool,
@@ -911,6 +915,31 @@ impl MissionLauncher {
 }
 
 impl LiveSpawnPort {
+    /// The authority lists the player's eligible posts. A team preview
+    /// uses ownership until that team's own list arrives.
+    fn post_open(&self, team: u8, index: usize) -> bool {
+        let Some(post) = self.posts.get(index) else { return false };
+        post.eligible && if let Some(listed) = self.spawn_eligibility.listed_posts(team) {
+            self.post_ids.get(index).is_some_and(|&id| listed.contains(&(id as u16)))
+        } else {
+            post.owner == team
+        }
+    }
+
+    /// Input uses the hotspots of the frame the player saw. A mobile row can
+    /// move in the list before the click is handled, so retain its pad name.
+    pub(super) fn post_target(&self, team: u8, index: usize) -> Option<SpawnHitTarget> {
+        let post = self.posts.get(index)?;
+        if !self.post_open(team, index) {
+            return None;
+        }
+        Some(if self.mission.places && index >= self.mission.placed_posts {
+            SpawnHitTarget::Post(post.name.clone())
+        } else {
+            SpawnHitTarget::PostIndex(index)
+        })
+    }
+
     /// Constructs a [`LiveSpawnPort`] from the mission's extracted HUD class metadata,
     /// command post metadata, localization strings, and era (`"cw"` or `"gcw"`).
     ///
@@ -1208,12 +1237,7 @@ impl SpawnPort for LiveSpawnPort {
             .filter(|(_, post)| !post.name.starts_with("space-transport-") || (post.eligible && post.owner == team))
             .map(|(i, p)| {
                 let mut e = p.clone();
-                e.eligible = p.eligible && if self.spawn_eligibility.valid && self.spawn_eligibility.team == team {
-                    self.spawn_eligibility.posts[..self.spawn_eligibility.post_count]
-                        .contains(&(self.post_ids[i] as u16))
-                } else {
-                    p.owner == team
-                };
+                e.eligible = self.post_open(team, i);
                 if let Some(vehicles)=self.post_vehicles.get(&p.name) {e.vehicles.clone_from(&vehicles[usize::from(team==2)]);}
                 e
             })
@@ -1242,15 +1266,12 @@ impl SpawnPort for LiveSpawnPort {
         // eligible for the team, else one the team holds, as a local battle's
         // authority picks one; never at the list's first post, which may be the
         // enemy's and is refused.
-        let eligibility = &self.spawn_eligibility;
-        let listed = |i: usize| eligibility.valid && eligibility.team == team
-            && eligibility.posts[..eligibility.post_count.min(eligibility.posts.len())]
-                .contains(&(self.post_ids.get(i).copied().unwrap_or(0) as u16));
+        let listed = self.spawn_eligibility.listed_posts(team);
         let post_idx = self
             .posts
             .iter()
             .position(|p| p.name == choice.post)
-            .or_else(|| (0..self.posts.len()).find(|&i| listed(i)))
+            .or_else(|| self.post_ids.iter().position(|&id| listed.is_some_and(|ids| ids.contains(&(id as u16)))))
             .or_else(|| (0..self.posts.len()).find(|&i| self.posts[i].owner == team))
             .unwrap_or(0);
         let post_reg_id = self.post_ids.get(post_idx).copied().unwrap_or(1) as u16;
@@ -1262,7 +1283,7 @@ impl SpawnPort for LiveSpawnPort {
         self.pending_spawn = Some(PendingSpawnChoice {
             team,
             class_idx,
-            post_idx,
+            post_position: self.posts.get(post_idx).map_or([0.; 3], |p| p.position),
             class_reg_id,
             post_reg_id,
             class_name: choice.class_name.clone(),
@@ -1935,7 +1956,7 @@ impl BattleController {
                     .stack_size(8 << 20)
                     .spawn_scoped(scope, move || {
                         let (query, mission) = announced.recv().ok()?;
-                        scene_ready(Scene::prepare_scripted(content_dir, map_name, &query, &mission, textures, true));
+                        scene_ready(Scene::prepare_scripted(content_dir, map_name, &query, &mission, textures, true, player.audio_language));
                         Some((query, mission))
                     });
                 let admission = WorldThread::admit_scripted(content_dir, options, selection, preferences, move |query: &str, mission: &str| {
@@ -1997,7 +2018,7 @@ impl BattleController {
                 let admission = WorldThread::admit_selected(content_dir, options, spawn_screen, population.friendly_fire);
                 (admission, started.elapsed())
             });
-            let scene = Scene::prepare_selected(content_dir, family, &map_id, &query, textures, true);
+            let scene = Scene::prepare_selected(content_dir, family, &map_id, &query, textures, true, player.audio_language);
             scene_ready(scene);
             eprintln!(
                 "battle loading: scene content prepared in {:.0} ms",
@@ -2106,9 +2127,7 @@ impl BattleController {
             stream.configure(&mut receiver,&replay,replicas.wire_bounds)?;
             if let Some(space)=&replay.space { replicas.reserve_space_fleet(space.meta.counts.fighters); }
         }
-        let mut sender = Box::new(Sender::new(&replicas.turns));
-        sender.set_swbf2_models(replicas.swbf2_turn_models.clone());
-        sender.aim_scene=Some(replicas.shot_aim.clone());
+        let mut sender = Box::new(Sender::for_battle(replicas));
         sender.auto_spawn = false;
 
         // Drain the initial tick-0 publication so `replicas.hud` has the mission's
@@ -2209,7 +2228,10 @@ impl BattleController {
         // Targets in order: the listing's endpoints (or the LAN/direct address),
         // then an explicit override, then a `HOST:PORT` server id or `BFE_SERVER_TARGET`.
         let mut targets = launch.direct_targets();
-        if targets.is_empty() {
+        // Explicit fallback addresses must not bypass a relay-only listing.
+        let relay_only = launch.kind == bfe_shell::screens::MultiplayerKind::Online
+            && bfe_online::relay_ping::always_relay();
+        if targets.is_empty() && !relay_only {
             targets.extend(server_address.or_else(|| {
                 if launch.server_id.contains(':') && launch.server_id != "host:local" {
                     Some(launch.server_id.clone())
@@ -2245,8 +2267,9 @@ impl BattleController {
             )?;
             on_map(selection.family, &selection.map);
             let mut selection = selection;
-            let root = crate::online::info::session_root(content_dir, &server_info, &selection);
-            let graphics = online_scene(&root, &server_info, &mut selection, textures)?;
+            let played = crate::online::info::session_root_held(content_dir, &server_info, &selection);
+            let language = settings.audio_language(selection.family);
+            let graphics = online_scene(&played.root, &server_info, &mut selection, textures, &language)?;
             return Ok(OnlineAdmission {
                 launch,
                 target: format!("{}{id}", crate::online::info::LISTED),
@@ -2283,8 +2306,9 @@ impl BattleController {
         on_map(selection.family, &selection.map);
 
         // A battle on a server's mod map reads the player's copy of that mod.
-        let root = crate::online::info::session_root(content_dir, &server_info, &selection);
-        let graphics = online_scene(&root, &server_info, &mut selection, textures)?;
+        let played = crate::online::info::session_root_held(content_dir, &server_info, &selection);
+        let language = settings.audio_language(selection.family);
+        let graphics = online_scene(&played.root, &server_info, &mut selection, textures, &language)?;
         Ok(OnlineAdmission {
             launch,
             target,
@@ -2604,6 +2628,13 @@ impl BattleController {
         Ok(())
     }
 
+    pub(super) fn menu_chat(&mut self, band: Option<f64>) -> Option<slint::Image> {
+        let screen = self.mission_screen.as_mut()?;
+        let tick = self.authority.receiver().mission_view.as_deref()?.tick;
+        let fraction = (self.input_accumulator / STEP).clamp(0., 1.) as f32;
+        screen.menu_chat(&mut self.chat, self.elapsed_s * 1000., tick, fraction, self.size, band)
+    }
+
     /// A 2005 mission's team icons stand on the launcher's stage as its emblems.
     fn launcher_emblems(&mut self) -> Result<(), String> {
         let Some(screen) = &self.mission_screen else {
@@ -2638,7 +2669,8 @@ impl BattleController {
         let Some(observed) = receiver.mission_view.as_deref() else {
             return false;
         };
-        let hero = screen.feed_launcher(&mut self.spawn_port, observed, &replicas.hud, (receiver.own.team, receiver.own.alive), receiver.declined_offer.as_ref());
+        let selected_team = (observed.choose_team && self.spawn_ctrl.is_open()).then_some(self.spawn_ctrl.model.team);
+        let hero = screen.feed_launcher(&mut self.spawn_port, observed, &replicas.hud, receiver, selected_team);
         // The awarded hero is the picked class when its row appears (the game's deployment
         // screen shows it picked); when the offer ends the picked class falls back to his last ordinary one.
         match hero {
@@ -2670,6 +2702,9 @@ impl BattleController {
         self.height = interface_height(new_size[0] as f64, new_size[1] as f64);
         self.pause_page.blur.resize(&self.scene.bridge.r.core.gl, new_size);
         self.scene.resize(new_size, make_gl)?;
+        if let Some(screen) = &mut self.mission_screen {
+            screen.resize_fonts(&mut self.scene.bridge, new_size);
+        }
         match &mut self.authority {
             BattleAuthority::InstantAction { camera, .. } => camera.resize(new_size),
             BattleAuthority::Online { client, .. } => client.camera.resize(new_size),
@@ -2687,7 +2722,8 @@ impl BattleController {
     }
 
     pub(super) fn can_spectate(&self) -> bool {
-        (matches!(self.authority, BattleAuthority::InstantAction { .. }) || self.watch_available)
+        (matches!(self.authority, BattleAuthority::InstantAction { .. })
+            || self.watch_available || self.scene.spectator.is_some())
             && !self.scoreboard_ctrl.ended && !self.scoreboard_ctrl.model.is_open()
             && !self.pause_menu.is_open && !self.chat.is_open()
     }
@@ -2731,6 +2767,21 @@ impl BattleController {
             || self.pause_menu.is_open
             || self.pause_menu.waiting()
             || self.chat.is_open()
+    }
+
+    pub fn map_touch_bounds(&self) -> Option<[f32; 4]> {
+        self.mission_screen.as_ref()?.screens.map_touch_bounds
+    }
+
+    pub fn toggle_tactical_map(&mut self) {
+        if let Some(screen) = &mut self.mission_screen {
+            screen.screens.toggle_map();
+        } else {
+            self.scene.bridge.hud_model_observe(
+                bfe_render::hud_model::layout::HudCommand::TOGGLE_MAP,
+                0., 0., 0., 0.,
+            );
+        }
     }
 
     /// Whether the 2005 mission scoreboard (Tab) is currently open: the 2005 boards are the scoreboard's pages.
@@ -2863,20 +2914,6 @@ impl BattleController {
             .and_then(|id| self.spawn_port.class_registry_ids[side].iter().position(|&r| r == usize::from(id)))
             .filter(ordinary);
         by_name.or(by_record).unwrap_or(0)
-    }
-
-    /// Whether `team` may deploy at post row `index`, as the page lists the posts (the authority's eligible list
-    /// when it names the team, else the team's own posts).
-    fn post_open(&self, team: u8, index: usize) -> bool {
-        let port = &self.spawn_port;
-        let Some(post) = port.posts.get(index) else { return false };
-        let eligibility = &port.spawn_eligibility;
-        post.eligible && if eligibility.valid && eligibility.team == team {
-            let listed = &eligibility.posts[..eligibility.post_count.min(eligibility.posts.len())];
-            port.post_ids.get(index).is_some_and(|&id| listed.contains(&(id as u16)))
-        } else {
-            post.owner == team
-        }
     }
 
     /// Returns true when the window should lock/grab the mouse cursor for 3D camera look.
@@ -3060,8 +3097,8 @@ impl BattleController {
         self.modifiers_chat = chat_modifiers;
     }
 
-    /// Synchronizes the battle family's bindings and starfighter response settings into
-    /// `self.input` whenever `settings.interface.revision` advances (zero steady-frame allocations).
+    /// Synchronizes live battle settings, including graphics and input, when
+    /// `settings.interface.revision` advances (zero steady-frame allocations).
     fn sync_input_settings(&mut self, settings: &AppSettingsStore) {
         // Runs every frame: nothing to do unless a setting changed.
         if self.settings_revision == settings.interface.revision {
@@ -3105,6 +3142,10 @@ impl BattleController {
         }
         self.settings_revision = rev;
         // Graphics settings the client applies as they change.
+        self.scene.bridge.r.post_chain.set_picture(
+            settings.interface.get_f64("brightness"),
+            settings.interface.get_f64("contrast"),
+        );
         let target=settings.interface.get_string("dynamicResolution").parse().unwrap_or(0.);
         let limit=settings.interface.get_string("frameLimit").parse().unwrap_or(0.);
         if let Err(err)=self.scene.set_resolution(settings.interface.get_f64("renderScale"),target,limit){eprintln!("battle settings: resolution not applied: {err}");}
@@ -3606,9 +3647,10 @@ impl BattleController {
             facts.team_ours = own == 0 || own == pick.team;
             // A battle that hides its posts (Capture the Flag) places him itself.
             if !o.posts_hidden && !self.spawn_port.posts.is_empty() {
+                // A different transport can occupy the old row after takeoff.
                 facts.post_ours = self.spawn_port.post_ids.iter().position(|&id| id == usize::from(pick.post_reg_id))
-                    .is_some_and(|index| self.post_open(pick.team, index));
-                facts.any_post = (0..self.spawn_port.posts.len()).any(|i| self.post_open(pick.team, i));
+                    .is_some_and(|index| self.spawn_port.post_open(pick.team, index));
+                facts.any_post = (0..self.spawn_port.posts.len()).any(|i| self.spawn_port.post_open(pick.team, i));
             }
         }
         let held = self.spawn_answer.pick().cloned();
@@ -3654,11 +3696,10 @@ impl BattleController {
             }
             spawn_answer::Act::Repost(lost) => {
                 // The post he picked was lost: his team's nearest post to it.
-                let from = self.spawn_port.posts.iter().find(|post| post.name == lost.post_name)
-                    .map_or([0.0; 3], |post| post.position);
+                let from = lost.post_position;
                 let distance = |p: [f64; 3]| (p[0] - from[0]).powi(2) + (p[2] - from[2]).powi(2);
                 let Some(index) = (0..self.spawn_port.posts.len())
-                    .filter(|&i| self.post_open(lost.team, i))
+                    .filter(|&i| self.spawn_port.post_open(lost.team, i))
                     .min_by(|&a, &b| distance(self.spawn_port.posts[a].position).total_cmp(&distance(self.spawn_port.posts[b].position)))
                 else {
                     return;
@@ -3667,7 +3708,7 @@ impl BattleController {
                 let name = post.name.clone();
                 let shown = Some(post.display_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "the nearest command post".into());
                 let pick = PendingSpawnChoice {
-                    post_idx: index,
+                    post_position: post.position,
                     post_reg_id: self.spawn_port.post_ids.get(index).and_then(|&id| u16::try_from(id).ok()).unwrap_or(lost.post_reg_id),
                     post_name: name.clone(),
                     ..lost
@@ -3728,7 +3769,6 @@ impl BattleController {
         active_gameplay: bool,
         settings: &AppSettingsStore,
     ) -> (ClientCommand, ClientLook, ClientFlightCommand, ViewActions, crate::input::Swbf2Actions) {
-        self.sync_input_settings(settings);
         self.sync_swbf2_context();
         #[cfg(feature = "host-stills")]
         stills_aim::step(self, settings);
@@ -3778,6 +3818,10 @@ impl BattleController {
             _ => return None,
         };
         let resources = self.scene.online.as_ref()?;
+        if receiver.control_family == GameFamily::Swbf2 && receiver.own.remote.is_some() {
+            // The soldier's muzzle and aim ray stay with him while he pilots.
+            return None;
+        }
         let (enemy, target) = resources.hud.controller_enemy()?;
         let (origin, facing) = resources.aim_ray(receiver, replay)?;
         receiver.record(enemy.kind, f64::from(enemy.key.0), f64::from(enemy.key.1))?;
@@ -3855,6 +3899,9 @@ impl BattleController {
         let dt = dt.clamp(0.0, 0.1);
         self.record_career(settings);
         self.pause_page.save(settings);
+        // A paused frame can cache its backdrop before the next input tick.
+        // Apply the revision that will key the cache before drawing it.
+        self.sync_input_settings(settings);
         self.elapsed_s += elapsed_dt;
 
         if std::mem::take(&mut self.switch_role) {
@@ -4068,13 +4115,7 @@ impl BattleController {
         }
         for (_, _, _, actions, _) in step_cmds.iter().flatten() {
             if actions.map {
-                self.scene.bridge.hud_model_observe(
-                    bfe_render::hud_model::layout::HudCommand::TOGGLE_MAP,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                );
+                self.toggle_tactical_map();
             }
             if actions.stats {
                 let next = !settings.interface.get_bool("showStats");
@@ -4108,11 +4149,13 @@ impl BattleController {
                 // must keep getting commands (empty ones: input is shut).
                 // A decided 2005 battle goes on under its end display; it stops once the statistics show.
                 let result_shown = self.playback.is_none() && self.mission_screen.as_ref().and_then(|s| s.end_shown()).is_some_and(|end| end.stats_due());
-                let battle_dt = self.playback.as_ref().map_or(dt, |p| {
-                    if p.paused || world.latest_tick() >= f64::from(p.duration) { 0. }
-                    else { dt * f64::from(p.quarters) / 4. }
-                });
                 let halted = self.pause_menu.is_open || hidden || result_shown;
+                let (battle_dt, playout_dt) = self.playback.as_ref().map_or((dt, dt), |p| {
+                    super::replays::playback_deltas(
+                        dt, p.quarters, halted || p.paused || p.seek.is_some(),
+                        world.latest_tick() >= f64::from(p.duration),
+                    )
+                });
                 if !halted {
                     *now_ms += battle_dt * 1000.0;
                 }
@@ -4142,7 +4185,7 @@ impl BattleController {
                 }
                 sender.feedback(receiver);
                 sender.local_lateness(world.command_counts()[2]);
-                receiver.clock.advance(dt).map_err(str::to_string)?;
+                receiver.clock.advance(playout_dt).map_err(str::to_string)?;
 
                 camera.set_flight_mode(receiver.uses_flight_controls());
                 let mut held_now = 0;
@@ -4239,17 +4282,7 @@ impl BattleController {
                     sender.yaw = replay.fleet.aim[0];
                     sender.pitch = replay.fleet.aim[1];
                 }
-                if let Some(body) = &replay.displayed {
-                    own.position = body.position;
-                    own.posture = body.posture as usize;
-                    own.air = body.air.map_or(0, |a| a as u8 + 1);
-                    sender.yaw = body.aim_yaw;
-                    sender.pitch = body.aim_pitch;
-                }
-                if let Some(walker) = &replay.walker {
-                    own.position = walker.position;
-                }
-                replay.view = [sender.yaw, sender.pitch];
+                replay.follow(receiver, sender, &mut own, dt);
                 if receiver.corrections != 0 {
                     let pos =
                         three::Vector3::new(own.position[0], own.position[1], own.position[2]);
@@ -4510,6 +4543,9 @@ impl BattleController {
             if screen.end_shown().is_some_and(|end| end.stats_due()) {
                 view = *screen.end_camera.get_or_insert(view);
             }
+            if !own_alive || self.spawn_ctrl.is_open() {
+                screen.screens.close_map();
+            }
             screen.apply_bindings(&settings.interface);
             let held = replicas.animated.held(receiver.own.id as u32, receiver.own.generation as u32).is_some();
             (self.scene.spectator.is_none() || receiver.mission_score.is_some_and(|s| s.outcome.is_some())) && !self.pause_menu.is_open && !self.spawn_ctrl.is_open() && !board && screen.draw_live(receiver,&replicas.hud,held,replicas.flags.anchors(),&view,
@@ -4519,7 +4555,7 @@ impl BattleController {
         if mission_drawn {
             // The Enhanced reticle's pictures this frame asked for, for the next frames.
             if let Some(screen) = self.mission_screen.as_mut() {
-                screen.make_sharp(&mut self.scene.bridge.r.core, &mut self.scene.bridge.hud_model.assets);
+                screen.make_sharp(&mut self.scene.bridge);
             }
         }
         self.hud_lists_chat = mission_drawn && self.mission_screen.as_ref().is_some_and(|screen| screen.messages_drawn());
@@ -5095,7 +5131,7 @@ impl BattleController {
     ///    (class selection), `ArrowLeft`/`ArrowRight` (post selection), and team switch keys.
     /// 4. **`ScoreboardController` (`Tab` or post-match end screen)**: Opens or navigates
     ///    `Table`, `Details`, `Awards`, and `DONE`.
-    /// 5. **3D Gameplay (`Input`)**: Handles `KeyM` (open spawn screen) and forwards
+    /// 5. **3D Gameplay (`Input`)**: Handles `KeyM` (toggle tactical map) and forwards
     ///    movement/action keys (`WASD`, `Space`, `KeyE`, `KeyR`, `KeyC`, `F1..F4`) to `self.input`.
     pub fn handle_key(
         &mut self,
@@ -5910,7 +5946,7 @@ mod tests {
     // list's first post when that is the enemy's.
     #[test]
     fn a_spawn_naming_no_post_deploys_at_a_post_of_the_players_team() {
-        let meta = |id, name: &str, team| HudPostMeta { id, name: name.into(), display_name: String::new(), position: [0.; 3], team, active: true, switch_radius: 0., spawnable: true };
+        let meta = |id, name: &str, team| HudPostMeta { map_number: None, id, name: name.into(), display_name: String::new(), position: [0.; 3], team, active: true, switch_radius: 0., spawnable: true };
         let metas = [meta(1, "east_yard", 2), meta(2, "west_yard", 1), meta(3, "dock", 2), meta(4, "mill", 1)];
         let mut port = LiveSpawnPort::from_hud_meta(&[], &metas, &std::collections::HashMap::new(), "cw");
         let request = |port: &mut LiveSpawnPort, post: &str| {
@@ -5940,6 +5976,7 @@ mod tests {
             weapon_ids: vec![],
         }];
         let metas = [HudPostMeta {
+            map_number: None,
             id: 2,
             name: "west_yard".into(),
             display_name: "West Yard".into(),
@@ -6033,6 +6070,7 @@ mod tests {
     #[test]
     fn mobile_spawn_choice_follows_live_position_and_authority_eligibility() {
         let mut meta = HudPostMeta {
+            map_number: None,
             id: 22, name: "transport-14".into(), display_name: "AT-AT".into(),
             position: [158., -6., 119.], team: 1, active: false, switch_radius: 0., spawnable: true,
         };
@@ -6050,9 +6088,16 @@ mod tests {
         port.sync_from_hud(&[[0.; 4]; 8], &[meta.clone()], &summary, false, 1);
         assert!(!port.posts(1)[0].eligible);
         summary.post_count = 1;
+        // Server eligibility also covers allied or captured posts. The
+        // pointer should accept exactly the posts available to the keyboard.
+        summary.team = 2;
+        port.sync_from_hud(&[[0.; 4]; 8], &[meta.clone()], &summary, false, 2);
+        assert!(port.posts(2)[0].eligible);
+        assert_eq!(port.post_target(2, 0), Some(SpawnHitTarget::PostIndex(0)));
         meta.active = false;
-        port.sync_from_hud(&[[0.; 4]; 8], &[meta], &summary, false, 1);
-        assert!(!port.posts(1)[0].eligible);
+        port.sync_from_hud(&[[0.; 4]; 8], &[meta], &summary, false, 2);
+        assert!(!port.posts(2)[0].eligible);
+        assert!(port.post_target(2, 0).is_none());
     }
 
     #[test]
@@ -6222,7 +6267,7 @@ mod startup_policy_tests {
         request.mode = "eli".into();
         let textures = crate::scene::TextureOptions { compressed: false, max_size: 512, capabilities: 0 };
         let error = BattleController::prepare_instant_action(folder, request, 0, &BotSettings::default(),
-            IaPlayer { name: "Player", career: None }, textures, |_| panic!("setup draw sent a scene")).err().unwrap();
+            IaPlayer { audio_language: "", name: "Player", career: None }, textures, |_| panic!("setup draw sent a scene")).err().unwrap();
         let common: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("common/common.json")).unwrap()).unwrap();
         let label = |key| common["strings"][bfe_content::zero_hash::fnv1a_hex(key)].as_str().unwrap();
         let expected = format!("{} ({}) could not start. The battle ended in a draw.",
@@ -6392,7 +6437,7 @@ mod family_tests {
     fn prepare(request: BattleRequest, index: usize) -> String {
         let textures = crate::scene::TextureOptions { compressed: false, max_size: 0, capabilities: 0 };
         let root = std::path::Path::new("/nonexistent/content");
-        BattleController::prepare_instant_action(root, request, index, &BotSettings::default(), super::IaPlayer { name: "Pilot", career: None }, textures, |_| {})
+        BattleController::prepare_instant_action(root, request, index, &BotSettings::default(), super::IaPlayer { audio_language: "", name: "Pilot", career: None }, textures, |_| {})
             .err()
             .unwrap_or_default()
     }
@@ -6571,6 +6616,145 @@ mod invented;
 #[cfg(test)]
 mod local_own_shot_tests {
     use bfe_family::GameFamily;
+
+    #[test]
+    fn a_broken_mission_chain_cannot_join_as_an_empty_field() {
+        let dir = std::env::temp_dir().join(format!("bfe-client-field-setup-{}", std::process::id()));
+        let folder = GameFamily::Swbf2.content_dir(&dir);
+        super::invented::invented_mission(&folder, &["cw"]);
+        let textures = crate::scene::TextureOptions { compressed: false, max_size: 4096, capabilities: 0 };
+        let load = || crate::scene::Scene::online_content_swbf2(
+            &folder, "yard", "?map=yard&mode=eli&era=cw", textures, None,
+        );
+        load().unwrap();
+        std::fs::write(folder.join("maps/yard/scripts/cw-eli.json"), b"{}").unwrap();
+        let err = load().err().expect("invalid mission must reject the join");
+        assert!(err.contains("mission setup for yard/cw-eli failed"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_space_aim_follows_the_field_even_without_infantry_prediction_or_group_clocks() {
+        use crate::local::space::{Counts, History};
+        use crate::online::{input::Sender, receiver::Receiver, replay::Replay};
+        use bfe_content::{collision::BodyTriangles, content::PropBodies};
+        let dir = std::env::temp_dir().join(format!("bfe-client-local-field-{}", std::process::id()));
+        let folder = GameFamily::Swbf2.content_dir(&dir);
+        super::invented::invented_battle(&folder);
+        let textures = crate::scene::TextureOptions { compressed: false, max_size: 4096, capabilities: 0 };
+        let mut content = crate::scene::Scene::online_content_swbf2(
+            &folder, "yard", "?map=yard&mode=duel&era=cw", textures, None,
+        ).unwrap();
+        content.content.battle.props = Some(bfe_content::json::parse(r#"{
+            "models":{"rock":{}},"instances":[{
+              "class":"rock","base":"asteroid","name":"__asteroid_0_0","model":"rock",
+              "matrix":[1,0,0,0,0,1,0,0,0,0,1,0,10,0,0,1],
+              "collision":[0,1],"asteroidMotion":[2,0,0,0,0,0]
+            }]
+        }"#).unwrap());
+        content.content.prop_bodies = vec![PropBodies {
+            instance: 0, world_animated: true, destroyed: None, unbuilt: None,
+            built: Some(BodyTriangles {
+                positions: vec![0.,0.,0., 0.,1.,0., 0.,0.,1.].into(),
+                indices: vec![0,1,2], polygons: vec![0], masks: vec![0],
+            }),
+        }];
+        let mut replay = Replay::new(&content).unwrap();
+        let mut receiver = Receiver::new(serde_json::Value::Null);
+        receiver.enable_local_infantry_view();
+        receiver.space = Some(History::new(Counts { props: 1, buildings: 1, ..Default::default() }));
+        let sender = Sender::new(&[]);
+        for (tick, x) in [(60., 12.), (120., 14.)] {
+            receiver.clock.arrive(tick, tick / 60., 3.).unwrap();
+            replay.present_local(&receiver, &sender);
+            let collision = replay.collision.borrow();
+            let rock = collision.state.bodies.iter().find(|body| body.prop).unwrap();
+            assert_eq!(rock.matrix[12], x);
+            assert_eq!(rock.inverse[12], -x);
+            assert_eq!(rock.bounds[0], x);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recon_aim_survives_the_parked_soldier_and_applied_corrections_on_both_inputs() {
+        use crate::generated_input::{ClientCommand, ClientLook};
+        use crate::input_family::WireInputs;
+        use crate::online::{input::Sender, receiver::{Own, Receiver}, replay::{ReconTurn, Replay}};
+        let dir = std::env::temp_dir().join(format!("bfe-client-recon-{}", std::process::id()));
+        let folder = GameFamily::Swbf2.content_dir(&dir);
+        super::invented::invented_battle(&folder);
+        let textures = crate::scene::TextureOptions { compressed: false, max_size: 4096, capabilities: 0 };
+        let content = crate::scene::Scene::online_content_swbf2(&folder, "yard", "?map=yard&mode=duel&era=cw", textures, None).unwrap();
+        let def = bfe_content::json::parse(r#"{"MaxTurnSpeed":4,"PitchLimits":[-25,30],"weapons":[{"ZoomMax":4}]}"#).unwrap();
+        for local in [true, false] {
+            let mut replay = Replay::new(&content).unwrap();
+            let mut r = Receiver::new(serde_json::Value::Null);
+            r.control_family = GameFamily::Swbf2;
+            r.welcomed = true;
+            r.complete = true;
+            r.corrections = 1;
+            r.latest = 11.;
+            r.own = Own {
+                id: 3., generation: 1., alive: true, tick: 11., yaw: -1., pitch: -0.25, zoom: 8.,
+                remote: Some((7, 2, 5)), remote_position: [4., 1., 8.], remote_yaw: 1., remote_pitch: 0.125,
+                remote_zoom_step: 1, ..Default::default()
+            };
+            // Instant Action carries the second game's commands over the released input format.
+            let mut sender = if local {
+                r.enable_local_infantry_view();
+                for tick in [10., 11.] {
+                    r.infantry_view.as_mut().unwrap().publish(&Own { tick, ..r.own });
+                }
+                r.clock.shown = 10.5;
+                let mut s = Sender::default();
+                s.local_lateness(0);
+                s.local_next_tick(12.);
+                s
+            } else {
+                Sender::for_inputs(WireInputs::new(GameFamily::Swbf2))
+            };
+            sender.recon_turns.push((5, ReconTurn::read(&def, 4.)));
+            sender.feedback(&mut r);
+            let look = ClientLook { x: 128., y: 64. };
+            let command = ClientCommand { has_mouse_scale: true, mouse_scale: 0.5, invert: Some(true), ..Default::default() };
+            sender.set_loose(&look, 0.5, true, 0.5);
+            let draw = |replay: &mut Replay, sender: &mut Sender, r: &Receiver| {
+                sender.preview(r);
+                sender.ease_walker_turn(r, 1. / 120.);
+                if local {
+                    replay.present_local(r, sender);
+                    let body = replay.displayed.as_ref().unwrap();
+                    assert_eq!([body.aim_yaw, body.aim_pitch], [r.own.yaw, r.own.pitch]);
+                } else {
+                    replay.frame(r, sender);
+                    replay.present(0.5, 1. / 120., &sender.history.loose, &r.own);
+                }
+                let mut own = r.own;
+                replay.follow(r, sender, &mut own, 1. / 120.);
+                assert_eq!(replay.view, [sender.yaw, sender.pitch]);
+                replay.recon
+            };
+            let expected = [0.875, 0.140625];
+            assert_eq!(draw(&mut replay, &mut sender, &r).unwrap().aim, expected);
+            sender.tick(&command, &look, &Default::default(), &r, 10., 0.);
+            r.ack = sender.command_sequence();
+            sender.feedback(&mut r);
+            assert_eq!(draw(&mut replay, &mut sender, &r).unwrap().aim, expected, "receipt keeps pending look");
+            r.corrected_sequence = r.ack;
+            r.own.tick = sender.command_tick();
+            [r.own.remote_yaw, r.own.remote_pitch] = expected;
+            r.own.remote_position[0] += 1.;
+            sender.feedback(&mut r);
+            let corrected = draw(&mut replay, &mut sender, &r).unwrap();
+            assert_eq!(corrected.aim, expected, "applied look must not turn the camera twice");
+            assert!(corrected.position[0] > 4. && corrected.position[0] < 5.);
+            r.own.remote = None;
+            assert!(draw(&mut replay, &mut sender, &r).is_none());
+            assert_eq!(replay.view, [r.own.yaw, r.own.pitch]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // A local 2005 battle draws the player's body from the world's own ticks:
     // no arsenal of his is replayed in this client, so no shot of his is shown

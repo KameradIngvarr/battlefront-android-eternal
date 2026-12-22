@@ -6,6 +6,7 @@ import zlib
 import io
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -50,6 +51,44 @@ def lvl(name, *inner):
 
 
 class Swbf2ReaderTests(unittest.TestCase):
+    def test_skeleton_placement_and_export_resolve_the_same_forward_parent(self):
+        def rig(names, parent):
+            data = (chunk(b"INFO", b"body\0" + struct.pack("<H", len(names)))
+                    + chunk(b"NAME", b"".join(n + b"\0" for n in names))
+                    + chunk(b"PRNT", parent + bytes(len(names)))
+                    + chunk(b"XFRM", b"".join(struct.pack("<12f", 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, y, 0)
+                                              for y in range(1, len(names) + 1))))
+            skeleton = zero_model.parse_skeleton(data, 0, len(data))
+            return skeleton["model"][0][13], zero_model.bind_bones(skeleton)[0]["parent"]
+
+        self.assertEqual(rig([b"hand", b"Arm"], b"ARM"), (3., 1))
+        self.assertEqual(rig([b"hand", b"Arm", b"arm"], b"Arm"), (3., 1))
+        self.assertEqual(rig([b"hand", b"Arm", b"arm"], b"ARM"), (1., -1))
+
+    def test_actor_override_channels_follow_material_names_in_part_order(self):
+        from extract import write_actor
+
+        def segment(name):
+            data = (chunk(b"BNAM", b"root\0") + chunk(b"TNAM", struct.pack("<I", 0) + b"shared\0")
+                    + chunk(b"IBUF", struct.pack("<I3H", 3, 0, 1, 2))
+                    + chunk(b"VBUF", struct.pack("<III", 3, 12, zero_model.POS) + bytes(36)))
+            if name:
+                data += chunk(b"MNAM", name + b"\0")
+            return zero_model.parse_segment(data, 0, len(data), None, swbf2=True)
+
+        skeleton = {"names": ["root"], "parents": [None], "local": [[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]]}
+        parts = [segment(name) for name in [b"Override_Texture2", None, b"override_texture", b"fixed"]]
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            write_actor({"crew": parts}, {"crew": skeleton}, "crew", out, swbf2=True)
+            self.assertEqual((out / "crew.skin").read_bytes(), bytes([2, 0, 1, 0]))
+            actor = (out / "crew.json").read_bytes()
+            write_actor({"crew": [segment(None)] * 4}, {"crew": skeleton}, "crew", out, swbf2=True)
+            self.assertEqual((out / "crew.skin").read_bytes(), bytes(4))
+            self.assertEqual((out / "crew.json").read_bytes(), actor)
+            write_actor({"old": parts}, {"old": skeleton}, "old", out)
+            self.assertFalse((out / "old.skin").exists())
+
     def test_swbf2_mtrl_and_72byte_model_bounds(self):
         raw_flags = zero_model.SWBF2_NORMAL | zero_model.SWBF2_SPECULAR | zero_model.SWBF2_DOUBLESIDED | zero_model.SWBF2_ATTACHED_LIGHT
         mtrl_bytes = struct.pack("<6I", raw_flags, 0xFF112233, 0xFF445566, 32, 0, 0) + b"point_01\x00"
@@ -70,6 +109,95 @@ class Swbf2ReaderTests(unittest.TestCase):
         modl = chunk(b"modl", chunk(b"INFO", info72))
         bounds = zero_model.model_bounds(modl, 8, len(modl), swbf2=True)
         self.assertEqual(bounds["box"], [[-5.0, -6.0, -7.0], [5.0, 6.0, 7.0]])
+
+    def test_model_detail_and_atlas_boundaries_keep_signed_unwrapped_uvs(self):
+        from extract import save_mesh_buffers
+        from extract_swbf2 import _fix_material_textures, _material_bucket
+        from xform import IDENTITY
+
+        def segment(detail, pair, mode=0):
+            vertices = b"".join(struct.pack("<5f", i, 0, 0, -1.25, 2.5) for i in range(3))
+            data = (chunk(b"MTRL", struct.pack("<4I2i", zero_model.SWBF2_NORMAL | mode, 0, 0, 0, *pair))
+                    + chunk(b"TNAM", struct.pack("<I", 0) + b"panel\0")
+                    + chunk(b"TNAM", struct.pack("<I", 2) + detail + b"\0")
+                    + chunk(b"IBUF", struct.pack("<I3H", 3, 0, 1, 2))
+                    + chunk(b"VBUF", struct.pack("<III", 3, 20, zero_model.POS | zero_model.UV) + vertices))
+            return zero_model.parse_segment(data, 0, len(data), None, swbf2=True)
+
+        parts = [segment(b"dark.tga", (4, 6)), segment(b"prison", (4, 6)), segment(b"prison", (8, 4)),
+                 segment(b"", (8, 4)), segment(b"missing", (0, 0))]
+        parts.extend(segment(b"", pair, zero_model.SWBF2_ANIMATED) for pair in [(16, 10), (64, 10), (16, 7)])
+        textures = dict.fromkeys(["panel", "Dark", "prison"], object())
+        self.assertEqual(_fix_material_textures(({"room": parts},), textures), {"missing"})
+        self.assertEqual(list(zero_model.material_textures(parts[0])), ["panel", "Dark"])
+        self.assertEqual(list(zero_model.material_textures(parts[4])), ["panel"])
+        buckets = {}
+        for part in parts + parts[:1]:
+            _material_bucket(buckets, part, False).add(part, IDENTITY)
+        verts, _, meshes = save_mesh_buffers(buckets)
+        self.assertEqual([m["indexCount"] for m in meshes], [6] + [3] * 7)
+        self.assertEqual(list(verts[6:8]), [-1.25, 2.5])
+        mats = [m["material"] for m in meshes]
+        self.assertEqual([m["detailScale"] for m in mats[:3]], [[4, 6], [4, 6], [8, 4]])
+        self.assertEqual(mats[4]["missingDetail"], "missing")
+        self.assertEqual([m["atlas"] for m in mats[5:]], [[16, 10], [64, 10], [16, 7]])
+        for mode in [zero_model.SWBF2_SCROLLING, zero_model.SWBF2_ENERGY, zero_model.SWBF2_TILED_NORMALMAP]:
+            mat = segment(b"dark", (-1, 7), mode)["material"]
+            self.assertEqual(mat["parameters"], [-1, 7])
+            self.assertNotIn("detailScale", mat)
+
+    def test_merged_archives_keep_each_models_own_image_and_share_identical_sources(self):
+        from extract_swbf2 import _collect_section_resources, _fix_material_textures, _scope_model_images
+        from test_extract_swbf2 import _make_modl_swbf2, _make_tex
+
+        first = _make_tex("animated1")
+        second = first.replace(bytes([255, 128, 64, 255]), bytes([1, 2, 3, 255]))
+        archives = [ucfb(first, _make_modl_swbf2("room", "ANIMATED1")),
+                    ucfb(second, _make_modl_swbf2("post", "Animated1.tga")),
+                    ucfb(first, _make_modl_swbf2("copy", "animated1")),
+                    ucfb(_make_modl_swbf2("shared", "animated1"))]
+        models, _, _, images, *_ = _collect_section_resources(
+            [(d, list(ucfb_mod.iter_all_archives(d))) for d in archives])
+        self.assertEqual(_fix_material_textures((models,), images), set())
+        lookup = lambda model: images[models[model][0]["texture"].lower()]
+        self.assertEqual(len(images), 2)
+        self.assertIs(lookup("room"), lookup("copy"))
+        self.assertIs(lookup("room"), lookup("shared"))
+        self.assertEqual(lookup("room").rgba, bytes([64, 128, 255, 255]))
+        self.assertEqual(lookup("post").rgba, bytes([3, 2, 1, 255]))
+        part = {"bump": "base", "material": {"detail": "BASE.tga"}}
+        textures = {"base": lookup("room")}
+        _scope_model_images(textures, [([[part]], {"base": lookup("post")})])
+        self.assertEqual(part["material"]["detail"], part["bump"])
+        self.assertIs(textures[part["bump"]], lookup("post"))
+
+    def test_nonfinite_uvs_use_the_missing_coordinate_default(self):
+        flags = zero_model.POS | zero_model.NORMAL | zero_model.UV
+        uvs = [(float("nan"), float("nan")), (0.25, float("inf")), (-1.0, 2.0)]
+        vertices = b"".join(struct.pack("<8f", i, 2, 3, 0, 1, 0, *uv) for i, uv in enumerate(uvs))
+        data = (chunk(b"IBUF", struct.pack("<I3H", 3, 0, 1, 2))
+                + chunk(b"VBUF", struct.pack("<III", 3, 32, flags) + vertices))
+        part = zero_model.parse_segment(data, 0, len(data), None, swbf2=True)
+        self.assertEqual(part["uvs"], [(0.0, 0.0), (0.25, 0.0), (-1.0, 2.0)])
+        self.assertEqual(part["positions"], [(0, 2, 3), (1, 2, 3), (2, 2, 3)])
+        self.assertEqual(part["indices"], [0, 1, 2])
+
+    def test_long_linear_motion_uses_world_endpoints_and_keeps_offstage_poses_for_rendering(self):
+        from extract_swbf2 import _empty_bounds, _update_motion_bounds
+
+        # Local Z points along world X. A round trip fits despite travelling
+        # 100 km; the separate hiding pose cannot share the wire with the ship.
+        matrix = [0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 10, 20, 30, 1]
+        objects = [{"name": "ship", "class": "carrier", "matrix": matrix}]
+        models = {"carrier": [{"positions": [(3, 4, 0)]}]}
+        clip = {"localTranslation": False, "rotations": [],
+                "positions": [{"type": 1, "value": [0, 0, z]} for z in [0, 50000, 0, -99999]]}
+        motion = {"clips": {"fly": clip}, "hierarchies": [],
+                  "groups": {"intro": {"bindings": [{"object": "ship", "clip": "fly"}]}}}
+        bounds, render = _empty_bounds(), _empty_bounds()
+        _update_motion_bounds(bounds, [motion], objects, models, {}, {}, render_only=render)
+        self.assertEqual(bounds, [[5, 15, 25], [50015, 25, 35]])
+        self.assertEqual(render, [[-99994, 15, 25], [-99984, 25, 35]])
 
     def test_surface_intent_from_native_materials(self):
         z = zero_model
@@ -108,6 +236,25 @@ class Swbf2ReaderTests(unittest.TestCase):
         for high_byte in range(128, 256):
             self.assertEqual(speed(high_byte - 256, 17), speed(high_byte, 17))
             self.assertEqual(speed(17, high_byte - 256), [17 / 255, high_byte / 255])
+
+    def test_wrapped_terrain_red_only_on_the_identified_overview(self):
+        import hashlib
+        from unittest.mock import patch
+        import extract_swbf2
+
+        raw = bytes([8, 160, 64, 255, 218, 105, 32, 245]) * (256 * 128)
+        original = zero_texture.Image(256, 256, rgba=raw)
+        other = zero_texture.Image(256, 256, rgba=raw[:-1] + b"\xff")
+        textures = {"Geo1": original, "other": original, "geo1": other}
+        with patch.object(extract_swbf2, "_WRAPPED_GEO1", hashlib.sha256(raw).hexdigest()):
+            extract_swbf2._repair_terrain_overview(textures, "other")
+            self.assertIs(textures["Geo1"], original)
+            extract_swbf2._repair_terrain_overview(textures, "GEO1")
+            extract_swbf2._repair_terrain_overview(textures, "GEO1")
+        self.assertEqual(textures["Geo1"][2], bytes([255, 160, 64, 255, 218, 105, 32, 245]) * (256 * 128))
+        self.assertIs(textures["geo1"], other)
+        self.assertIs(textures["other"], original)
+        self.assertEqual(original.rgba, raw)
 
     def test_l8_and_a8l8_textures(self):
         l8 = zero_texture.decode_pixels(zero_texture.L8, bytes([10, 200]), 2, 1)

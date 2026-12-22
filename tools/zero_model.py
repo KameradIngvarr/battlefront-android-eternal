@@ -209,6 +209,14 @@ def parse_skeleton(data, body, end):
         local.append(mat4(f))
 
     index = {bone: i for i, bone in enumerate(names)}
+    # Resolve a case-only PRNT mismatch once, so placement and exported
+    # parent indices use the same chain. Never guess between spellings.
+    if any(parent and parent not in index for parent in parents):
+        unique = {}
+        for bone in names:
+            key = bone.lower()
+            unique[key] = bone if key not in unique else None
+        parents = [p if not p or p in index else unique.get(p.lower()) or p for p in parents]
     model = [None] * count
 
     def world(i, stack=()):
@@ -315,6 +323,7 @@ def parse_material(data, b, e, swbf2=False):
         material = {
             "flags": flags,
             "swbf2Flags": raw_flags,
+            "parameters": [p0, p1],
             **swbf2_surface(raw_flags),
             "diffuse": [((diffuse >> 16) & 255) / 255, ((diffuse >> 8) & 255) / 255,
                         (diffuse & 255) / 255, ((diffuse >> 24) & 255) / 255],
@@ -322,7 +331,11 @@ def parse_material(data, b, e, swbf2=False):
         if raw_flags & SWBF2_SPECULAR:
             material["specular"] = [float(exponent), ((specular >> 16) & 255) / 255,
                                     ((specular >> 8) & 255) / 255, (specular & 255) / 255]
-        if raw_flags & SWBF2_SCROLLING:
+        if raw_flags & SWBF2_ANIMATED:
+            # The mesh already addresses one cell. Keep count and frames/sec,
+            # including malformed pairs, separate from continuous scrolling.
+            material["atlas"] = [p0, p1]
+        elif raw_flags & SWBF2_SCROLLING:
             # The two bytes can be sign-extended into their 32-bit storage.
             if not (-128 <= p0 <= 255 and -128 <= p1 <= 255):
                 raise ValueError(f"Invalid 2005 MTRL scroll words at {b}: {(p0, p1)}; expected byte values")
@@ -351,6 +364,14 @@ def parse_material(data, b, e, swbf2=False):
     return material
 
 
+def material_textures(part):
+    """Images referenced by a model segment or its prepared record."""
+    material = part.get("material") or {}
+    for name in (part.get("texture"), part.get("bump"), material.get("detail")):
+        if name:
+            yield name
+
+
 def _fallback_basis(normal):
     """A tangent and binormal perpendicular to a normal, for vertices whose
     stored basis is missing (about 1% of float tangents are NaN)."""
@@ -365,6 +386,7 @@ def _fallback_basis(normal):
 def parse_segment(data, body, end, box, swbf2=False):
     topology = TRI_LIST
     textures = {}
+    texture_override = 0
     vbufs = []
     indices = []
     material = {"flags": LIT, **swbf2_surface(0)} if swbf2 else {"flags": LIT}
@@ -381,6 +403,9 @@ def parse_segment(data, body, end, box, swbf2=False):
             bone = cstr_at(data, b, e)
         elif t == b"MTRL" and e - b >= 4:
             material = parse_material(data, b, e, swbf2)
+        elif swbf2 and t == b"MNAM":
+            # The material name selects a class override independently of its base texture.
+            texture_override = {"override_texture": 1, "override_texture2": 2}.get(cstr_at(data, b, e).lower(), 0)
         elif t == b"RTYP":
             render = cstr_at(data, b, e)
         elif t == b"TNAM":
@@ -424,6 +449,13 @@ def parse_segment(data, body, end, box, swbf2=False):
     vertices = [read_vertex(data, vert_at + i * stride, flags, box) for i in range(count)]
     if any(v["pos"] is None for v in vertices):
         return None
+    if swbf2 and flags & UV and not flags & UV_C:
+        # Some 2005 debris meshes mark unmapped vertices with NaN UVs.
+        # Use the missing-coordinate default without altering the geometry.
+        for vertex in vertices:
+            u, v = vertex["uv"]
+            if not math.isfinite(u) or not math.isfinite(v):
+                vertex["uv"] = (u if math.isfinite(u) else 0.0, v if math.isfinite(v) else 0.0)
     tris = triangles(topology, indices)
     if len(tris) < 3:
         return None
@@ -433,6 +465,13 @@ def parse_segment(data, body, end, box, swbf2=False):
         tris = tris[: len(tris) - (len(tris) % 3)]
     if len(tris) < 3:
         return None
+    if swbf2 and textures.get(2):
+        material["detail"] = textures[2]
+        # These modes repurpose the same two words. Their detail image
+        # follows the original UVs independently of the diffuse transform.
+        other = SWBF2_SCROLLING | SWBF2_ENERGY | SWBF2_ANIMATED | SWBF2_TILED_NORMALMAP
+        if not material.get("swbf2Flags", 0) & other and "parameters" in material:
+            material["detailScale"] = material["parameters"]
     mflags = material["flags"]
     is_bump = render.lower() == "bump" or bool(material.get("swbf2Flags", 0) & SWBF2_BUMPMAP)
     bump = textures.get(1) if is_bump and flags & TANGENTS else None
@@ -453,10 +492,24 @@ def parse_segment(data, body, end, box, swbf2=False):
         # The skeleton node a rigid segment hangs from (BNAM).
         "bone": bone,
     }
+    if swbf2 and textures.get(3):
+        # The non-tangent environment pass uses the geometric normal and
+        # diffuse gloss, even on armor with a named slot 1 and the bump bit.
+        # Retain the original names outside the gameplay material record.
+        part["environment"] = textures[3]
+        part["sourceBump"] = textures.get(1, "")
+    if texture_override:
+        part["textureOverride"] = texture_override
     if blend is not None and len(blend) == count:
         # The weights the renderer blends by are the vertex buffer's floats;
         # SKIN's bytes are the same weights rounded to 1/255.
         exact = [v.get("weights") for v in vertices]
+        if swbf2 and not all(w is not None for w in exact):
+            # The richest lighting stream need not be the weighted one.
+            for n, step, fields, start in vbufs:
+                if n == count and fields & BONE_W and not fields & BONE_C:
+                    exact = [read_vertex(data, start + i * step, fields, box)["weights"] for i in range(n)]
+                    break
         if all(w is not None for w in exact):
             blend = [(slots, (w[0], w[1], max(0.0, 1.0 - w[0] - w[1]))) for (slots, _), w in zip(blend, exact)]
         part["blend"] = blend

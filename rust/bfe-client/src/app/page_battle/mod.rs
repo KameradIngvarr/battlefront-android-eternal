@@ -563,17 +563,14 @@ impl PageBattle {
         ih: f64,
         regions: &mut Vec<([f64; 4], SpawnHitTarget)>,
     ) {
-        let posts = bfe_battle_ui::spawn::model::SpawnPort::posts(port, model.team);
-        for (index, post) in posts.iter().enumerate() {
-            if !post.eligible {
-                continue;
-            }
+        for (index, post) in port.posts.iter().enumerate() {
+            let Some(target) = port.post_target(model.team, index) else { continue };
             let p = self.pin_point(post, projection);
             let reach = self.map_metrics.hit_diameter_logical * 0.5;
             regions.push((
                 self.layout
                     .interface([p[0] - reach, p[1] - reach, p[0] + reach, p[1] + reach], ih),
-                SpawnHitTarget::PostIndex(index),
+                target,
             ));
         }
     }

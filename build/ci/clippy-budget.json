@@ -27,7 +27,7 @@
     "clippy::for_kv_map": 1,
     "clippy::if_same_then_else": 1,
     "clippy::int_plus_one": 1,
-    "clippy::items_after_test_module": 4,
+    "clippy::items_after_test_module": 3,
     "clippy::large_enum_variant": 7,
     "clippy::manual_is_multiple_of": 22,
     "clippy::manual_memcpy": 2,
@@ -66,7 +66,6 @@
   "bfe-content-native": {
     "clippy::needless_update": 3,
     "clippy::some_filter": 1,
-    "clippy::too_many_arguments": 1,
     "unused_mut": 1
   },
   "bfe-presentation": {
@@ -135,7 +134,7 @@
     "clippy::needless_range_loop": 16,
     "clippy::needless_return": 22,
     "clippy::needless_update": 6,
-    "clippy::neg_cmp_op_on_partial_ord": 156,
+    "clippy::neg_cmp_op_on_partial_ord": 154,
     "clippy::neg_multiply": 1,
     "clippy::new_without_default": 12,
     "clippy::option_as_ref_deref": 1,
@@ -173,7 +172,7 @@
     "private_interfaces": 1,
     "unreachable_patterns": 1,
     "unused_imports": 4,
-    "unused_must_use": 4,
+    "unused_must_use": 3,
     "unused_mut": 2,
     "unused_unsafe": 1
   }

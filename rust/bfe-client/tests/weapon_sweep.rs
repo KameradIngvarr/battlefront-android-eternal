@@ -340,7 +340,7 @@ fn candidates(game: GameFamily, root: &Path, class: &Class) -> Result<Vec<String
             let id = m["id"].as_str()?.strip_prefix("swbf2/")?.to_owned();
             let mut parts = id.split(':');
             let (_, mission_era, mode) = (parts.next()?, parts.next()?, parts.next()?);
-            if era.is_some_and(|e| e != mission_era) {
+            if era.is_some_and(|e| e != mission_era) && !(hero && mode == "eli") {
                 return None;
             }
             let rank = match mode {
@@ -383,10 +383,27 @@ fn spawn_of(mission: &str) -> (&str, bool) {
 /// (or, with `SWEEP_DIRECT=1`, already on the field by the developer launch's direct spawn).
 fn admit(class: &Class, root: &Path, mission: &str) -> Result<Battle, String> {
     let (mission, direct) = spawn_of(mission);
+    // Hunt and Hero Assault can field soldiers from a different archive
+    // (e.g. des for Jawas). Admission uses the mission era's team selectors.
+    let teams = if mission.split(':').nth(1) == Some("cw") { ["rep", "cis"] } else { ["all", "imp"] };
+    if class.game == GameFamily::Swbf2 && !teams.contains(&class.side.as_str()) {
+        let [first, second] = teams;
+        return admit_team(class, root, mission, direct, first).or_else(|why| {
+            if why.contains("selected class is outside the mission roster") {
+                admit_team(class, root, mission, direct, second)
+            } else {
+                Err(why)
+            }
+        });
+    }
+    admit_team(class, root, mission, direct, &class.side)
+}
+
+fn admit_team(class: &Class, root: &Path, mission: &str, direct: bool, side: &str) -> Result<Battle, String> {
     let context = Context::new();
     let mut options = Options {
         family: class.game,
-        side: class.side.clone(),
+        side: side.into(),
         unit: Some(class.name.clone()),
         seed: 7,
         bots: bots(),
@@ -842,6 +859,20 @@ mod harness_honesty_tests {
     }
 
     #[test]
+    fn hero_assault_can_field_classes_from_the_other_era() {
+        let dir = temp_dir("hero_assault");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("missions.json"), r#"{"missions":[
+            {"id":"swbf2/tat2:gcw:con"}, {"id":"swbf2/tat2:gcw:eli"}, {"id":"swbf2/tat2:cw:con"}
+        ]}"#).unwrap();
+        let mut unit = Class { game: GameFamily::Swbf2, side: "cis".into(), name: "cis_hero_countdooku".into(), weapons: vec![] };
+        assert_eq!(candidates(unit.game, &dir, &unit).unwrap(), ["tat2:gcw:eli", "tat2:cw:con"]);
+        unit.name = "cis_inf_rifleman".into();
+        assert_eq!(candidates(unit.game, &dir, &unit).unwrap(), ["tat2:cw:con"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn bad_shard_game_action_and_tick_values_fail() {
         for bad in ["0/0", "1/0", "4/4", "5/4", "abc", "1/", "/4", "-1/4", "0/1/2"] {
             assert!(parse_shard(Some(bad)).is_err(), "expected shard {bad:?} to fail");
@@ -935,4 +966,142 @@ mod harness_honesty_tests {
         cfg.only = vec!["all_inf_soldier".into()];
         assert!(games_without_runs(&cfg, &selected[..1], &ran(&[(GameFamily::Swbf1, 13)])).is_empty());
     }
+}
+
+/// The caster spends ammunition on release. Its bolt must reach the client even
+/// on a miss, when no target can produce a hit or a damage effect of its own.
+#[test]
+#[ignore = "requires prepared Battlefront II content"]
+fn hoth_arc_caster_publishes_a_bolt_on_release() {
+    check_arc_caster("imp_inf_dark_trooper", "hot1:gcw:con direct");
+}
+
+#[test]
+#[ignore = "requires prepared Battlefront II content"]
+fn jawa_arc_caster_publishes_a_bolt_on_release() {
+    check_arc_caster("tat_inf_jawa", "tat2:gcw:hunt direct");
+}
+
+fn check_arc_caster(name: &str, mission: &str) {
+    use bfe_sim::host::journal::Presentation;
+    let root = PathBuf::from(std::env::var_os("BFE_SWBF2_PREPARED").expect("BFE_SWBF2_PREPARED"));
+    let class = classes(GameFamily::Swbf2, &root).unwrap().into_iter()
+        .find(|c| c.name == name).unwrap();
+    let mut battle = admit(&class, &root, mission).unwrap();
+    let mut seen = 0;
+    let mut shots = Vec::new();
+    let mut bolts = Vec::new();
+    let mut names = Vec::new();
+    for t in 0u32..360 {
+        let (held, actions) = t.checked_sub(60).map_or((0, 0), |t| input("charge", 0, t, class.game));
+        step_command(&mut battle, held, actions);
+        battle.context.world_host_journal(|journal| {
+            for record in journal.since(seen) {
+                match record.event {
+                    Event::Shot { source, .. } => shots.push((t, source)),
+                    Event::Presentation(Presentation::Lightning { owner, channel: Some(0.), from, to, charge, name }) => {
+                        assert!(charge > 0. && from != to);
+                        bolts.push((t, owner));
+                        names.push(name);
+                    }
+                    _ => {}
+                }
+            }
+            seen = journal.seq;
+        }).unwrap();
+    }
+    eprintln!("Caster shots {shots:?}, bolts {bolts:?}");
+    assert_eq!(shots.len(), 2);
+    assert_eq!(bolts, shots);
+    for effect in names {
+        assert_eq!(String::from_utf16(&battle.context.string(effect).unwrap()).unwrap(), "com_sfx_lightning");
+    }
+    assert_eq!(battle.runtime.publication_faults().0, 0);
+}
+
+/// The commander carries one Rally charge. The screen and the power must spend
+/// the same round on release, after the initial salvo delay.
+#[test]
+#[ignore = "requires prepared Battlefront II content"]
+fn commander_rally_consumes_the_visible_charge() {
+    let root = PathBuf::from(std::env::var_os("BFE_SWBF2_PREPARED").expect("BFE_SWBF2_PREPARED"));
+    let class = classes(GameFamily::Swbf2, &root).unwrap().into_iter()
+        .find(|c| c.name == "rep_inf_ep3_officer").unwrap();
+    let mut battle = admit(&class, &root, "kam1:cw:con direct").unwrap();
+    let mut changes = Vec::new();
+    for t in 0u32..180 {
+        let (held, actions) = if t == 60 { input("tap", 1, 0, class.game) } else { (0, 0) };
+        step_command(&mut battle, held, actions);
+        battle.context.owned(|world| world.visit_screen_soldiers(|s| {
+            if s.human && s.alive {
+                let weapon = s.slots[1].unwrap();
+                if changes.last().is_none_or(|&(_, rounds)| rounds != weapon.rounds) {
+                    eprintln!("Tick {t} {} {:?} reserve {:?}", weapon.name, weapon.rounds, weapon.reserve);
+                    changes.push((t, weapon.rounds));
+                }
+            }
+        })).unwrap();
+    }
+    assert!(matches!(changes.as_slice(), [(0..=59, Some(1)), (83..=85, Some(0))]), "{changes:?}");
+    assert_eq!(battle.runtime.publication_faults().0, 0);
+}
+
+fn step_command(battle: &mut Battle, held: u32, actions: u32) {
+    let tick = battle.runtime.tick() + 1.;
+    let command = ClientCommand {
+        tick,
+        sequence: tick,
+        generation: battle.slot.infantry.map_or(1., |s| s.generation),
+        held, actions, look_count: 1, has_aspect: true, aspect: 16. / 9.,
+        has_mouse_scale: true, mouse_scale: 1., ..Default::default()
+    };
+    let flight = ClientFlightCommand { scale: 1., curve: 1., ..Default::default() };
+    battle.runtime.submit(&command, &ClientLook::default(), &flight, tick - 1., None, false).unwrap();
+    battle.runtime.step_into_slot(&mut battle.slot).unwrap();
+}
+
+/// PC Kamino Conquest, Clone Trooper. The rifle stopped consuming rounds
+/// during a jump even with fire already held. An airborne tap was discarded,
+/// and a held burst continued after landing without a second press.
+#[test]
+#[ignore = "requires prepared Battlefront II content"]
+fn kamino_clone_rifle_pauses_a_burst_and_discards_an_airborne_tap() {
+    let root = PathBuf::from(std::env::var_os("BFE_SWBF2_PREPARED").expect("BFE_SWBF2_PREPARED"));
+    let class = classes(GameFamily::Swbf2, &root).unwrap().into_iter()
+        .find(|c| c.name == "rep_inf_ep3_rifleman").unwrap();
+    let mut battle = admit(&class, &root, "kam1:cw:con direct").unwrap();
+    let mut last = None;
+    let mut floor = 0.;
+    let mut jumps = 0;
+    let mut above = false;
+    let mut before = false;
+    let mut after = false;
+    for t in 0..300 {
+        let mut actions = 0;
+        if t == 60 || t == 210 { actions |= 1 << ClientAction::Jump as u32; }
+        if t == 30 || t == 217 { actions |= 1 << ClientAction::FirePrimary as u32; }
+        let held = if (30..145).contains(&t) || (217..225).contains(&t) { 1 << ClientHeld::Primary as u32 } else { 0 };
+        step_command(&mut battle, held, actions);
+        let mut sample = None;
+        battle.context.owned(|world| world.visit_screen_soldiers(|s| {
+            if s.human && s.alive {
+                sample = Some((s.position[1], s.slots[0].unwrap().rounds.unwrap()));
+            }
+        })).unwrap();
+        let (height, rounds) = sample.unwrap();
+        if t < 60 { floor = height; }
+        let in_air = height > floor + 0.01;
+        if in_air && !above { jumps += 1; }
+        if t == 217 || t == 224 { assert!(in_air, "tap must be airborne"); }
+        if last.is_some_and(|r| rounds < r) {
+            assert!(!in_air && t < 210, "shot at tick {t}, height {height}, rounds {rounds}");
+            before |= t < 60;
+            after |= jumps == 1;
+        }
+        last = Some(rounds);
+        above = in_air;
+    }
+    assert_eq!(jumps, 2);
+    assert!(before && after && !above);
+    assert_eq!(battle.runtime.publication_faults().0, 0);
 }

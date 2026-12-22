@@ -65,6 +65,7 @@ internal class TouchOverlayView(
 
     // Right look surface & floating drag-to-aim fire
     private var lookPointerId = -1
+    private var mapPointerId = -1
     private var lastLookX = 0f
     private var lastLookY = 0f
     private var lookMinX = 0f
@@ -543,6 +544,11 @@ internal class TouchOverlayView(
                 val y = event.getY(pIdx)
                 val slop = 6f * density
 
+                if (mapPointerId == -1 && isMapTouch(x, y)) {
+                    mapPointerId = pid
+                    return
+                }
+
                 val hitBtn = buttons.firstOrNull { btn ->
                     btn.activePointerId == -1 && btn.hitTest(x, y, slop)
                 }
@@ -619,6 +625,13 @@ internal class TouchOverlayView(
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val pIdx = event.actionIndex
                 val pid = event.getPointerId(pIdx)
+                if (pid == mapPointerId) {
+                    mapPointerId = -1
+                    if (isMapTouch(event.getX(pIdx), event.getY(pIdx))) {
+                        BfeNative.nativeGameplayAction(BfeNative.ACTION_MAP, true)
+                    }
+                    return
+                }
                 releasePointer(pid)
             }
 
@@ -628,6 +641,9 @@ internal class TouchOverlayView(
             }
         }
     }
+
+    private fun isMapTouch(x: Float, y: Float): Boolean =
+        width > 0 && height > 0 && BfeNative.nativeIsMapTouch(x / width, y / height)
 
     private val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -782,5 +798,6 @@ internal class TouchOverlayView(
             releaseStick()
         }
         lookPointerId = -1
+        mapPointerId = -1
     }
 }

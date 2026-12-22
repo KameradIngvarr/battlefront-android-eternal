@@ -82,6 +82,7 @@ pub(super) enum BattleUiAction {
     SpawnSelectPin(String),
     SpawnClicked,
     Spectate,
+    SpectatorKey(String),
     SpawnFigureDown(f32, f32),
     SpawnFigureMove(f32, f32),
     SpawnFigureUp,
@@ -130,6 +131,8 @@ pub(super) fn register_battle_callbacks(
     bm.on_select_pin(move |id| push(&q, BattleUiAction::SpawnSelectPin(id.into())));
     let q = Rc::clone(actions);
     bm.on_spectate(move || push(&q, BattleUiAction::Spectate));
+    let q = Rc::clone(actions);
+    bm.on_spectator_key(move |key| push(&q, BattleUiAction::SpectatorKey(key.into())));
     let q = Rc::clone(actions);
     bm.on_spawn_clicked(move || push(&q, BattleUiAction::SpawnClicked));
     let q = Rc::clone(actions);
@@ -212,6 +215,7 @@ pub(super) fn battle_overlay_visible(root: &GameUi) -> bool {
         // The pause menu just closed is still drawn while it leaves (motion.slint).
         || root.global::<super::slint_ui::Motion>().get_leaving_drawing() == "pause"
         || bm.get_chat_open()
+        || bm.get_chat_ink_width() > 0.
         || bm.get_chat_lines().row_count() > 0
         || bm.get_spectate_available() || !bm.get_spectator_mode().is_empty()
         || bm.get_waiting_prompt_visible()
@@ -303,7 +307,9 @@ pub(super) fn sync_battle(root: &GameUi, lists: &BattleLists, battle: &mut Battl
     if bm.get_spawn_page_opacity() != fade {
         bm.set_spawn_page_opacity(fade);
     }
-    let mode = battle.scene.spectator.as_ref().filter(|_| !pause_open && !scoreboard_visible).map_or("", |s| s.label());
+    let mode = battle.scene.spectator.as_ref()
+        .filter(|_| !pause_open && !board_open && !battle.chat.is_open())
+        .map_or("", |s| s.label());
     if bm.get_spectator_mode().as_str() != mode { bm.set_spectator_mode(mode.into()); }
     let status = battle.playback.as_ref().map(|p| p.label(match &battle.authority { super::battle::BattleAuthority::InstantAction { world,.. }=>world.latest_tick() as u32, _=>0 })).unwrap_or_default();
     if bm.get_replay_status().as_str() != status { bm.set_replay_status(status.into()); }
@@ -338,7 +344,7 @@ pub(super) fn sync_battle(root: &GameUi, lists: &BattleLists, battle: &mut Battl
     }
 }
 
-fn sync_chat_model(root: &GameUi, lists: &BattleLists, battle: &BattleController) {
+fn sync_chat_model(root: &GameUi, lists: &BattleLists, battle: &mut BattleController) {
     use bfe_battle_ui::ChatChannel;
     let bm = root.global::<BattleModel>();
     let color = |channel| match channel {
@@ -346,23 +352,6 @@ fn sync_chat_model(root: &GameUi, lists: &BattleLists, battle: &BattleController
         ChatChannel::Team => slint::Color::from_rgb_u8(80, 255, 112),
         ChatChannel::Server => slint::Color::from_rgb_u8(96, 184, 255),
     };
-    // The 2005 HUD lists chat with its kill messages and draws its own entry line; this
-    // box shows it only over that game's other screens.
-    let shown = !battle.hud_lists_chat;
-    let open = shown && battle.chat.is_open();
-    if open && (!bm.get_chat_open() || bm.get_chat_draft().as_str() != battle.chat.draft) {
-        bm.set_chat_caret_visible(true);
-        let weak = root.as_weak();
-        lists.chat_caret.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(500), move || {
-            if let Some(root) = weak.upgrade() {
-                let bm = root.global::<BattleModel>();
-                bm.set_chat_caret_visible(!bm.get_chat_caret_visible());
-            }
-        });
-    } else if !open {
-        lists.chat_caret.stop();
-    }
-    bm.set_chat_open(open);
     // Over a 2005 board the box keeps to the strip above its page tabs, left of the title, so it
     // covers none of the board; the end display's fade darkens it with everything else.
     let board = battle.authority.family() == bfe_family::GameFamily::Swbf2
@@ -378,12 +367,43 @@ fn sync_chat_model(root: &GameUi, lists: &BattleLists, battle: &BattleController
         bm.set_chat_band_height(height);
     }
     bm.set_chat_opacity(1. - battle.hud_end_darkness.clamp(0., 1.));
+    let shown = !battle.hud_lists_chat;
+    let open = shown && battle.chat.is_open();
+    let pixel = battle.page_size[0] as f32 / battle.size[0].max(1) as f32;
+    let ink = if shown && (open || !battle.chat.log.messages.is_empty()) {
+        battle.menu_chat(band.map(|rect| f64::from(rect[2] / pixel)))
+    } else {
+        None
+    };
+    let fallback = shown && ink.is_none();
+    if let Some(image) = ink {
+        bm.set_chat_ink_width(image.size().width as f32 * pixel);
+        bm.set_chat_ink_height(image.size().height as f32 * pixel);
+        bm.set_chat_ink(image);
+    } else if bm.get_chat_ink_width() > 0. {
+        bm.set_chat_ink_width(0.);
+        bm.set_chat_ink_height(0.);
+        bm.set_chat_ink(slint::Image::default());
+    }
+    if fallback && open && (!bm.get_chat_open() || bm.get_chat_draft().as_str() != battle.chat.draft) {
+        bm.set_chat_caret_visible(true);
+        let weak = root.as_weak();
+        lists.chat_caret.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(500), move || {
+            if let Some(root) = weak.upgrade() {
+                let bm = root.global::<BattleModel>();
+                bm.set_chat_caret_visible(!bm.get_chat_caret_visible());
+            }
+        });
+    } else if !open || !fallback {
+        lists.chat_caret.stop();
+    }
+    bm.set_chat_open(open);
     bm.set_chat_draft(battle.chat.draft.as_str().into());
     let channel = battle.chat.active_channel.unwrap_or(ChatChannel::Global);
     bm.set_chat_prompt(channel.prompt().into());
     bm.set_chat_color(color(channel));
     sync_rows(&lists.chat_lines, &battle.chat.log.messages.iter()
-        .filter(|message| shown && (open || battle.elapsed_s * 1000.0 - message.time <= 12_000.0))
+        .filter(|message| fallback && (open || battle.elapsed_s * 1000.0 - message.time <= 12_000.0))
         .map(|message| BattleChatLine {
             text: message.formatted_line().into(),
             color: color(message.channel),
@@ -971,6 +991,7 @@ fn sync_pause_model(bm: &BattleModel<'_>, lists: &BattleLists, battle: &mut Batt
                 let players: Vec<ListEntry> = names
                     .iter()
                     .map(|name| ListEntry {
+                        label_color: Default::default(),
                         badge: SharedString::default(),
                         cells: ModelRc::new(VecModel::from(vec![SharedString::from(name.as_str())])),
                         disabled: false,
@@ -1056,6 +1077,11 @@ pub(super) fn drain_battle_actions(
                 }
             }
             BattleUiAction::Spectate => battle.toggle_spectator(),
+            BattleUiAction::SpectatorKey(key) => {
+                if battle.scene.spectator.is_some() && !battle.is_overlay_open() && !battle.options_open {
+                    battle.handle_key(&key, true, false, settings);
+                }
+            }
             BattleUiAction::SpawnClicked => battle.commit_spawn(),
             BattleUiAction::SpawnFigureDown(x, y) => {
                 battle.page_battle.drag_start([x as f64, y as f64]);

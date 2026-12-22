@@ -157,6 +157,22 @@ impl PowerState {
         self.rounds.get(usize::from(index)).copied().unwrap_or(0)
     }
 
+    /// Live soldiers use the same loaded rounds as the arsenal that the HUD
+    /// and owner corrections read. Reserve ammunition becomes usable only
+    /// when the weapon has finished reloading.
+    pub(super) fn sync_loaded(&mut self, kit: &PowerKit, weapons: &[crate::gen::Weapon]) {
+        for (i, def) in kit.iter() {
+            if !matches!(def.cost.rounds, Some(1..)) { continue; }
+            let Some(slot) = kit.slot(i).and_then(|s| s.checked_sub(1)) else { continue };
+            let Some(weapon) = weapons.get(slot as usize) else { continue };
+            if !weapon.bottomless && weapon.per_shot > 0. {
+                self.rounds[usize::from(i)] = if weapon.reloading() { 0 } else {
+                    ((weapon.clip + 1e-6) / weapon.per_shot) as u16
+                };
+            }
+        }
+    }
+
     fn phase(&self, index: u8) -> Phase {
         self.phases.get(usize::from(index)).copied().unwrap_or_default()
     }
@@ -247,8 +263,8 @@ impl PowerState {
         let i = usize::from(index);
         let Phase::Windup { left: 0 } = self.phases[i] else { return };
         match def.effect {
-            Effect::Area(_) => {
-                if held {
+            Effect::Area(area) => {
+                if held || area.fire_on_press {
                     out.requests[i] = Some(Request::Acquire(index));
                     self.phases[i] = Phase::Hold { recheck: HOLD_RECHECK_TICKS };
                 } else {
@@ -324,7 +340,8 @@ impl PowerState {
             }
             // The selected power starts from the trigger while it is down and
             // unspent: a repeating trigger casts again for as long as it is held.
-            let start = input.selected == Some(index) && (input.pressed || input.held) && !self.spent;
+            let needs_press = matches!(def.effect, Effect::Area(area) if area.fire_on_press);
+            let start = input.selected == Some(index) && (input.pressed || (input.held && !needs_press)) && !self.spent;
             if start && self.phases[i] == Phase::Idle {
                 self.begin(kit, index, energy, tuning, &mut out);
             }

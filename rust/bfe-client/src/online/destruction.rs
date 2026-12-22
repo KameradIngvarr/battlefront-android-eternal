@@ -763,3 +763,23 @@ impl Destructions {
         (self.pieces.len(), self.phase.fx.hot.count, self.phase.fx.smoke.count, self.phase.fx.arcs.live)
     }
 }
+
+const DROID_DEATH: &[&str] = &[
+    "base", "ExplosionName", "NumChunks", "ChunkGeometryName", "ChunkNodeName", "ChunkSpeed", "ChunkTrailEffect",
+    "ChunkSmokeEffect", "ChunkTerrainEffect",
+];
+
+/// Whether an enabled mod changed what the Enhanced death of `class` is drawn from (its pieces, its
+/// explosion or that explosion's effect): the class then dies as the mod has it.
+pub fn mod_death(content: &BattleContent, defs: &bfe_content::defs::Defs, class: &bfe_content::defs::ClassDef) -> bool {
+    let changes = &content.mod_changes;
+    if changes.is_empty() {
+        return false;
+    }
+    changes.class_look("entc", defs.names.text(class.name), DROID_DEATH)
+        || explosion_of(&class.record).is_some_and(|name| {
+            explosion_ids(defs, name).any(|id| {
+                defs.registry.combat.get(id - 1).is_some_and(|(_, def)| super::combat::mod_explosion(changes, name, def))
+            })
+        })
+}

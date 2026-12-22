@@ -26,9 +26,7 @@ impl Panel for Plain {
 impl Plain {
     fn read(&mut self, receiver: &Receiver) {
         for field in receiver.publications.iter().filter(|f| f.row[r::KIND] == f64::from(k::SUMMARY) && f.row[r::SCHEMA] == 3. && f.length >= 24) {
-            let bytes = &field.bytes[..field.length];
-            (self.0.valid, self.0.team, self.0.phase, self.0.ended) = (true, bytes[8], bytes[9], bytes[15] != 0);
-            self.0.dead_time = f64::from_le_bytes(bytes[16..24].try_into().unwrap());
+            self.0.read(&field.bytes[..field.length]);
         }
     }
 }
@@ -54,7 +52,6 @@ struct Player {
     receiver: Box<Receiver>,
     sender: Box<Sender>,
     replay: Replay,
-    ceiling_applied: bool,
     started: bool,
     next: Instant,
     /// What the server sent and when it is let in: `delay` after it came, and
@@ -72,6 +69,8 @@ struct Player {
     lenient: bool,
 }
 
+type PreparedJoin = (info::Server, crate::online::selection::Selection, Box<Endpoint>);
+
 impl Player {
     fn join(server: &LocalDedicatedServer, root: &std::path::Path, key: &std::path::Path, delay: Duration) -> Self {
         Self::join_at(&format!("127.0.0.1:{}", server.port), root, key, delay)
@@ -84,7 +83,11 @@ impl Player {
     /// A 2004 battle's join as the client makes it (the released hello, no
     /// signed match), every refusal as its text.
     fn try_join_2004(address: &str, root: &std::path::Path, key: &std::path::Path) -> Result<Self, String> {
-        let (reply, selection, endpoint) = info::prepare(address, root, key, "Pilot", None, None, bfe_test_gate::OPEN).map_err(|e| e.to_string())?;
+        let join = info::prepare(address, root, key, "Pilot", None, None, bfe_test_gate::OPEN).map_err(|e| e.to_string())?;
+        Self::from_join_2004(join, root)
+    }
+
+    fn from_join_2004((reply, selection, endpoint): PreparedJoin, root: &std::path::Path) -> Result<Self, String> {
         if selection.family != GameFamily::Swbf1 || selection.sits_out() { return Err("not a 2004 battle the client plays".into()); }
         let query = bfe_content::mission::Query::parse(&reply.query);
         let (mut loader, map) = bfe_content_native::loader::Loader::for_map(root, query.get("map"));
@@ -98,12 +101,16 @@ impl Player {
         receiver.clock = crate::online::clock::Clock::online();
         receiver.control_family = GameFamily::Swbf1;
         let sender = Box::new(Sender::new(&[]));
-        Ok(Self { endpoint, receiver, sender, replay, ceiling_applied: false, started: false, next: Instant::now(), delay: Duration::ZERO, rough: false, states: 0, due: VecDeque::new(), received: 0, results: [0; 2], lenient: false })
+        Ok(Self { endpoint, receiver, sender, replay, started: false, next: Instant::now(), delay: Duration::ZERO, rough: false, states: 0, due: VecDeque::new(), received: 0, results: [0; 2], lenient: false })
     }
 
     /// A join as the client makes it, every refusal as its text.
     fn try_join_at(address: &str, root: &std::path::Path, key: &std::path::Path, delay: Duration) -> Result<Self, String> {
-        let (reply, mut selection, mut endpoint) = info::prepare(address, root, key, "Pilot", None, None, bfe_test_gate::OPEN).map_err(|e| e.to_string())?;
+        let join = info::prepare(address, root, key, "Pilot", None, None, bfe_test_gate::OPEN).map_err(|e| e.to_string())?;
+        Self::from_join_2005(join, root, delay)
+    }
+
+    fn from_join_2005((reply, mut selection, mut endpoint): PreparedJoin, root: &std::path::Path, delay: Duration) -> Result<Self, String> {
         if selection.sits_out() { return Err("a client with the map sits the battle out".into()); }
         let query = bfe_family::swbf2::content_query(&reply.query, &selection.map).ok_or("no content query")?;
         let textures = crate::scene::TextureOptions { compressed: false, max_size: 4096, capabilities: 0 };
@@ -142,7 +149,7 @@ impl Player {
         receiver.network.borrow_mut().check_records(Box::new(Checks::new(joined.plan.clone(), replay.swbf2_classes.clone())));
         receiver.swbf2_plan = Some(joined.plan.clone());
         for (text, bytes, now) in held.drain() { receiver.message(text, &bytes, now); }
-        Ok(Self { endpoint, receiver, sender, replay, ceiling_applied: false, started: false, next: Instant::now(), delay, rough: false, states: 0, due: VecDeque::new(), received: 0, results: [0; 2], lenient: false })
+        Ok(Self { endpoint, receiver, sender, replay, started: false, next: Instant::now(), delay, rough: false, states: 0, due: VecDeque::new(), received: 0, results: [0; 2], lenient: false })
     }
 
     /// Takes what has arrived and, every sixtieth of a second, sends the
@@ -158,7 +165,7 @@ impl Player {
         &mut self,
         command: impl FnOnce(&Receiver) -> (ClientCommand, ClientLook, ClientFlightCommand),
     ) -> bool {
-        let Self { endpoint, receiver, sender, replay, ceiling_applied, due, delay, rough, states, received, results, lenient, .. } = self;
+        let Self { endpoint, receiver, sender, replay, due, delay, rough, states, received, results, lenient, .. } = self;
         if *lenient && receiver.error().is_some() { return false; }
         endpoint.pump(&mut |lane, text, bytes, now| if text || lane == Lane::State {
             *received += bytes.len();
@@ -187,10 +194,7 @@ impl Player {
             if !endpoint.send(Lane::Events, true, bytes).unwrap() { break; }
             receiver.pong_sent();
         }
-        if let Some(ceiling) = receiver.flight_ceiling.filter(|_| !*ceiling_applied) {
-            replay.set_flight_ceiling(ceiling);
-            *ceiling_applied = true;
-        }
+        replay.apply_flight_welcome(receiver).unwrap();
         if receiver.welcomed && !self.started {
             self.started = endpoint.send(Lane::Events, true, br#"{"type":"call","id":1,"method":"start","args":{}}"#).unwrap();
         }
@@ -1625,6 +1629,71 @@ fn specialist_deployment_uses_the_server_rule_for_current_and_older_clients() {
     }
     assert_eq!(living, [true, true], "both players can still deploy the starting class");
     assert!(bot_specialist, "the server lets a bot take an available specialist place");
+}
+
+/// A network player chooses the walker's published pad, first on joining,
+/// then on Hoth again at the other AT-AT after a death and respawn wave.
+fn online_walker_deployment(entry: &str, walker: &str, count: usize) {
+    let folder = std::path::PathBuf::from(std::env::var_os("BFE_SWBF2_PREPARED").unwrap());
+    let root = folder.parent().unwrap().parent().unwrap();
+    let mut battle = SteppedBattle::start(root, entry, "off");
+    battle.join(root, entry, "off", "one", false, true, 40., false);
+    battle.clients[0].sender.auto_spawn = false;
+    let posts = battle.host.defs.registry.posts.clone();
+    let classes = battle.host.defs.registry.classes.clone();
+    let class_id = |name: &str| classes.iter().position(|n| n.eq_ignore_ascii_case(name)).unwrap() + 1;
+    let hull_class = class_id(walker);
+    let mut panel = Plain::default();
+    let mut picked: Option<(usize, f64, f64)> = None;
+    let mut deployed = 0;
+    for _ in 0..1800 {
+        battle.step(|_, _| (ClientCommand::default(), ClientLook::default()));
+        let SteppedClient { receiver, sender, replay, .. } = &mut battle.clients[0];
+        panel.read(receiver);
+        receiver.observe_mission(&panel, replay);
+        receiver.publications.clear();
+        let Some(view) = receiver.mission_view.as_deref() else { continue };
+        if receiver.own.alive {
+            let Some((id, x, z)) = picked.take() else { continue };
+            let me = receiver.own.position;
+            let distance = (me[0] - x).hypot(me[2] - z);
+            assert_eq!(receiver.own.team, 1);
+            assert!(receiver.own.mount.is_none());
+            assert!((6.0..=10.0).contains(&distance), "{entry} post {id} spawned {distance} m from {walker}");
+            deployed += 1;
+            if deployed == count { return; }
+            sender.request_suicide(receiver);
+            continue;
+        }
+        if picked.is_some() || !view.deploy_ready || !receiver.complete || receiver.corrections == 0 { continue; }
+        let Some(listed) = panel.0.listed_posts(1) else { continue };
+        let mut hulls = receiver.active().filter(|row| {
+            row[r::KIND] == f64::from(k::VEHICLE) && row[r::CLASS_ID] as usize == hull_class
+                && row[r::TEAM] == 1. && row[r::HEALTH] > 0. && row[r::STATE] != 6.
+        }).collect::<Vec<_>>();
+        if hulls.len() != count { continue; }
+        hulls.sort_by_key(|row| row[r::SLOT] as usize);
+        let row = hulls[deployed];
+        let pad = format!("transport-{}", row[r::SLOT] as usize);
+        let id = posts.iter().position(|name| *name == pad).unwrap() + 1;
+        if !listed.contains(&(id as u16)) { continue; }
+        let soldier = &view.admission.teams[0].classes[0];
+        picked = Some((id, row[r::POSITION], row[r::POSITION + 2]));
+        sender.request_spawn(receiver, 1, class_id(soldier), id);
+    }
+    panic!("{entry} deployed at {deployed}/{count} walkers, pending {picked:?}, summary {:?}", panel.0);
+}
+
+#[test]
+#[ignore = "requires prepared 2005 Hoth content in BFE_SWBF2_PREPARED"]
+fn online_walker_deployment_hot1() {
+    online_walker_deployment("swbf2/hot1:gcw:con", "imp_walk_atat", 2);
+}
+
+#[test]
+#[ignore = "requires prepared 2005 Geonosis content in BFE_SWBF2_PREPARED"]
+fn online_walker_deployment_geo1() {
+    online_walker_deployment("swbf2/geo1:cw:con", "rep_walk_atte", 1);
 }
 
 #[test]
@@ -3370,4 +3439,5 @@ fn a_battle_with_scripted_players_for_the_bot_table() {
 }
 
 mod herospawn;
+mod modded;
 mod spacesnap;

@@ -24,8 +24,6 @@ use v8math::{max, min};
 const PI: f64 = std::f64::consts::PI;
 /// DEG (`Math.PI / 180`).
 const DEG: f64 = PI / 180.0;
-/// TURRET_PITCH: a turret seat's pitch bound when its section sets none.
-const TURRET_PITCH: f64 = 1.5;
 /// three-mesh-bvh FLOAT32_EPSILON (`Math.pow(2, -24)`).
 const FLOAT32_EPSILON: f64 = 5.960464477539063e-8;
 
@@ -84,6 +82,24 @@ pub fn local_bounds(positions: &[f32], indices: &[u32]) -> ([f64; 3], [f64; 3]) 
         }
     }
     (lo.map(fround), hi.map(fround))
+}
+
+/// A 2005 hull can explicitly exclude all shot triangles while retaining
+/// the vertices of its collision model for movement and ground probes.
+pub fn hull_bounds(template: &VehicleTemplate) -> ([f64; 3], [f64; 3]) {
+    let shape = &template.shape;
+    if !shape.indices.is_empty() || template.rig.get("drawModel").is_none() {
+        return local_bounds(&shape.positions, &shape.indices);
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for vertex in shape.positions.as_chunks::<3>().0 {
+        for axis in 0..3 {
+            lo[axis] = v8math::min(lo[axis], f64::from(vertex[axis]));
+            hi[axis] = v8math::max(hi[axis], f64::from(vertex[axis]));
+        }
+    }
+    (lo, hi)
 }
 
 /// groundMotion: top speeds forward, back and
@@ -251,7 +267,7 @@ fn seat_limits(settings: Option<&Value>, index: usize, flying: bool) -> ([f64; 2
     let pitch = degrees(key("PitchLimits"));
     let pitch_limits = match pitch {
         Some(p) if p[0] > -PI && p[1] < PI => [-p[1], -p[0]],
-        _ => [-TURRET_PITCH, TURRET_PITCH],
+        _ => crate::rig::hull::DEFAULT_TURRET_PITCH,
     };
     let yaw = degrees(key("YawLimits"));
     let wrap = yaw.is_some_and(|y| y[0] > 0.0 && y[0] <= PI && y[1] >= PI && y[1] < 2.0 * PI);
@@ -287,7 +303,7 @@ pub fn build(src: &HullSource, index: usize, id: crate::store::Ref<crate::gen::V
     let has_pose = rig.pose_root.is_some();
     // The box, its centre and size (Box3 getCenter, getSize: zero for an
     // empty box).
-    let (lo, hi) = local_bounds(&template.shape.positions, &template.shape.indices);
+    let (lo, hi) = hull_bounds(template);
     let bounds_min = Vector3::new(lo[0], lo[1], lo[2]);
     let bounds_max = Vector3::new(hi[0], hi[1], hi[2]);
     let empty = hi[0] < lo[0] || hi[1] < lo[1] || hi[2] < lo[2];
@@ -567,6 +583,17 @@ fn floor_probe_height(swbf2: bool, repulsor: bool, flying: bool, bounds_min_y: f
 #[cfg(test)]
 mod probe_tests {
     use super::floor_probe_height;
+
+    #[test]
+    fn vehicle_pack_keeps_finite_probe_bounds_after_ordnance_targets_are_cleared() {
+        let shape = bfe_content::json::parse(r#"{"positions":[-1,-3,0,3,0,1,0,2,2],"indices":[]}"#).unwrap();
+        let template = super::VehicleTemplate {
+            name: "sled".into(), rig: bfe_content::json::parse(r#"{"drawModel":"sled"}"#).unwrap(),
+            parts: Default::default(), shape: bfe_content::collision::json_shape(&shape),
+            clips: None, wheel_radii: vec![], muzzle_tips: vec![], gear_foot: None,
+        };
+        assert_eq!(super::hull_bounds(&template), ([-1., -3., 0.], [3., 2., 2.]));
+    }
 
     #[test]
     fn only_a_2005_hover_reaching_under_its_floor_has_its_probes_start_from_it() {

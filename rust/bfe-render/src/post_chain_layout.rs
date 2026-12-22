@@ -27,9 +27,11 @@ pub mod facts {
     pub const HDR_FACTOR: usize = 69;
     pub const HDR_PASSES: usize = 70;
     pub const HDR_WEIGHT: usize = 71;
-    pub const LEN: usize = 129;
-    pub const RESOURCES: usize = 72;
-    pub const PROGRAMS: usize = 116;
+    pub const SCENE_GRADE: usize = 72;
+    pub const UNDERWATER_TINT: usize = 74;
+    pub const LEN: usize = 135;
+    pub const RESOURCES: usize = 78;
+    pub const PROGRAMS: usize = 122;
 }
 pub mod state {
     pub const READ: usize = 0;
@@ -99,7 +101,7 @@ pub mod aa {
     pub const FXAA: usize = 1;
     pub const FAST: usize = 2;
 }
-pub const TYPES: [&[u32]; 13] = [&[32], &[32, 2], &[32, 2], &[32, 32, 32, 1, 1, 1, 1, 1], &[16, 16, 32, 2], &[16, 16, 32, 2], &[32], &[32, 2, 2], &[32, 32, 16, 16, 1], &[32, 32, 32, 2, 1, 9, 9, 32, 32, 16, 16, 1], &[32, 1], &[32, 1], &[32, 2, 1]];
+pub const TYPES: [&[u32]; 13] = [&[32], &[32, 2], &[32, 2], &[32, 32, 32, 1, 1, 1, 1, 1, 4, 2], &[16, 16, 32, 2, 4, 2], &[16, 16, 32, 2, 4, 2], &[32, 4, 2], &[32, 2, 2, 4, 2], &[32, 32, 16, 16, 1], &[32, 32, 32, 2, 1, 9, 9, 32, 32, 16, 16, 1], &[32, 1, 4, 2], &[32, 1], &[32, 2, 1]];
 pub mod uniform {
 pub mod copy {
     pub const MAP: usize = 0;
@@ -121,26 +123,36 @@ pub mod composite {
     pub const SPEED_BLUR: usize = 5;
     pub const SPEED_TURN: usize = 6;
     pub const GLOW_ADD: usize = 7;
+    pub const UNDERWATER_TINT: usize = 8;
+    pub const SCENE_GRADE: usize = 9;
 }
 pub mod fxaa {
     pub const PROJECTION_MATRIX: usize = 0;
     pub const MODEL_VIEW_MATRIX: usize = 1;
     pub const T_DIFFUSE: usize = 2;
     pub const RESOLUTION: usize = 3;
+    pub const UNDERWATER_TINT: usize = 4;
+    pub const SCENE_GRADE: usize = 5;
 }
 pub mod fxaa_fast {
     pub const PROJECTION_MATRIX: usize = 0;
     pub const MODEL_VIEW_MATRIX: usize = 1;
     pub const T_DIFFUSE: usize = 2;
     pub const RESOLUTION: usize = 3;
+    pub const UNDERWATER_TINT: usize = 4;
+    pub const SCENE_GRADE: usize = 5;
 }
 pub mod bilinear {
     pub const MAP: usize = 0;
+    pub const UNDERWATER_TINT: usize = 1;
+    pub const SCENE_GRADE: usize = 2;
 }
 pub mod spatial {
     pub const MAP: usize = 0;
     pub const INPUT_SIZE: usize = 1;
     pub const OUTPUT_SIZE: usize = 2;
+    pub const UNDERWATER_TINT: usize = 3;
+    pub const SCENE_GRADE: usize = 4;
 }
 pub mod motion {
     pub const DEPTH_MAP: usize = 0;
@@ -166,6 +178,8 @@ pub mod resolve {
 pub mod sharpen {
     pub const MAP: usize = 0;
     pub const SHARPNESS: usize = 1;
+    pub const UNDERWATER_TINT: usize = 2;
+    pub const SCENE_GRADE: usize = 3;
 }
 pub mod hdr_extract {
     pub const MAP: usize = 0;

@@ -106,8 +106,14 @@ pilot lifts off again; a hull it comes down on sends it back up.
 
 World metadata accepts `flight: {space, ceiling, bounds: {min, max},
 landingZones: [{min, max, floorY}]}`. Without explicit bounds the engine derives
-the horizontal extent from map collision geometry. No source-game selector
-participates in the model. Space omits world-up leveling.
+the horizontal extent from map collision geometry. Space omits world-up leveling.
+
+In Battlefront I a craft takes damage from the speed into a surface before
+it slides. The hull's `CollisionThreshold` and `CollisionScale` use the
+same directional quadratic rule as soldiers. A TIE bomber hitting a wall
+squarely at 50 m/s takes 1.5 × (50 − 5)² damage, enough to destroy it.
+Skimming the same wall at 5 m/s along its normal costs no health.
+A normal touchdown uses the landing sequence above.
 
 ## Tuning
 
@@ -134,11 +140,22 @@ drain 25/s, recharge 12/s; tricks cost 30, shared cooldown 1 s, input window
 .3 s. Barrel roll .6 s with 12 m lateral displacement; loop 1.8 s; Immelmann
 1.5 s. The view blends .25 s between chase and cockpit.
 
-Lock range 1600 m, acquisition/retention cones 15°/25°, dwell 1 s,
-LOS grace .3 s. Missiles use proportional navigation gain 3.5, speed 180 m/s,
+In Battlefront I, keeping an enemy in a pilot missile's sights automatically
+starts acquisition. Its weapon defines target categories, range, acquisition
+and release angles, and dwell. The LAAT/i can track infantry and vehicles
+at up to 250 m. Its weapon omits the angles and time, so it uses the fighter
+launchers' 6°/10° and 1 s defaults. The X-wing and TIE bomber track vehicles
+within 150 m. The lock key releases a track and resets its progress.
+The general flight targeting defaults are 1600 m, 15°/25° and 1 s, with
+.3 s grace for lost sight. Missiles use proportional navigation gain 3.5, speed 180 m/s,
 turn cap 1.1 rad/s, lifetime 8 s, seeker half-angle 15°. A powered roll exceeding
 8 rad/s inside 300 m breaks seeker tracking; tracking loss is irreversible.
 This is the port's own counterplay tuning.
+
+In Battlefront II space battles, a rolling fighter can evade an incoming
+missile while the pilot keeps a completed lock. The target still has to
+remain visible, within range and ahead. The weapon's normal release cone
+applies again when the roll ends.
 
 ## Movement
 
@@ -427,6 +444,12 @@ the player included: `VehicleDriver.presentRider` hides his body there every
 frame, since each correction from the world shows it again (otherwise it
 stands on top of the droid starfighter on Bespin: Platforms).
 
+In both games, an enclosed first-person camera hides the exterior hull and
+the protected riders aboard that particular vehicle. This keeps the rear
+gunner out of the snowspeeder pilot's view. Open seats such as a roof gun
+stay visible. Switching to chase view shows the crew again immediately,
+even between network snapshots. Seat poses and hit detection keep running.
+
 - What is struck (`Vehicle.exposedSeat`, `SeatLease.exposed`,
   `Unit.updateSpheres`): his body as his seat poses it, from the same clip
   and point in it that his seat draws (`riderSample`), carried down his
@@ -645,8 +668,16 @@ AT-ST's `cube5`, the spider walker's `turret_y_*`).
 - `FireOutsideLimits` is per aimer (0 unless set): an aimer whose step had
   to be held back at its `AimerYawLimits` or `AimerPitchLimits` fires no
   round (the shot's turn still passes) unless it says 1. An axis
-  whose limits are equal is pinned and never counts (the AT-TE main cannon's
-  -0 0). The AT-AT chin guns and the spider's laser set it.
+  whose limits are equal has no independent travel and never counts against
+  this check. The AT-AT chin guns and the spider's laser set it.
+- The AT-TE main gun splits the gunner's aim across a yaw-only turret and
+  its direct child, the barrel pivot. Both independent aimer limits are
+  zero. The barrel takes the seat's pitch (10° down and 15° up in 2004,
+  15° each way in 2005). The muzzle moves with the barrel while the
+  gunner stays level on the turret. At close range the shot can converge
+  on the gunner’s sight line when the point is ahead of the muzzle and
+  within the seat’s elevation limits. A camera with no defined pitch arc
+  does not by itself move a fixed gun.
 - Unchanged and confirmed: the aim point is the camera ray's first hit up to
   512 m (a bot's target's aim point); the reticle sits on the screen's
   centre line at the height of the point 1024 m along the view aim; bolts
@@ -1271,8 +1302,10 @@ does its `Damage` inside `DamageRadiusInner`, falling to nothing at
 buildings, the scales of their own after those, and `ShieldScale` to a shield.
 The distance is to the centre of the bounding sphere of the thing's model (a
 craft's prepared `sphere`) less half its radius, so a blast at the skin of
-something big does not reach it. Terrain and buildings between the blast and
-that centre shield the thing; craft and soldiers shield nothing. The bombs and
+something big does not reach it. Terrain, buildings and live asteroid meshes
+between the blast and that centre block splash. Craft and soldiers give no
+cover. A rocket hitting a rock explodes just outside the impact face, so the
+same rock shields targets on its far side. The bombs and
 the V-wing's torpedo do 1,000 within 4.5 m, to 30 m; the gunship's missile and
 the droid torpedo 500 to 30 m.
 
@@ -1316,8 +1349,12 @@ PitchFilterDecel while slowing or reversing. Below 0.7 of full stick an axis
 turns at the smaller of TurnRate and PitchRate, blending to its own rate at
 full stick; a long full deflection builds up by the buildup multipliers; above
 MaxSpeed the rates fall to 0.7 at BoostSpeed (0.5 for a command flyer). The velocity follows the nose at
-MomentumFilter while the forward speed stays the airspeed, so a hard turn
-slides a little. A and D roll past 0.3 of the key's travel, eased at
+MomentumFilter. During forward flight thrust keeps the forward speed at
+the airspeed, so a hard turn slides a little. After a hangar wall stops the
+craft, thrust restores only its forward speed. If an asteroid pushes the
+craft backwards, the momentum filter brings it back into forward flight
+gradually. This keeps a sustained push from dealing the initial impact
+damage every tick. A and D roll past 0.3 of the key's travel, eased at
 RollRateFilter, at RollRate; the craft stays rolled when they are let go, and
 its wings level at LevelFilter only after 14 seconds without steering once a
 yaw past 0.3 has started that wait. Roll lock turns the yaw axis into roll. The
@@ -1422,6 +1459,14 @@ times faster than it speeds up; with the throttle at rest it flies at MidSpeed
 there too, so it never stops in the air. A landing may start anywhere inside a
 landing region, at any speed; outside every region the key does nothing.
 
+Both triggers on a 2005 craft, including those in its gunner seats, work
+only in flight with the craft's model sphere clear of every box the mission
+registered with `AddLandingRegion`. This applies in either side's hangar,
+even if the deck ray missed. Entering cancels pending salvos and stops
+mounted beams. Rounds already launched keep flying. Reloads and cooling
+continue. A held trigger can fire again once the sphere clears the box.
+Capital-ship turrets and soldiers on foot keep their own fire rules.
+
 ### Seats in a craft
 
 A craft's seats are its chassis (the pilot's) and then each seat section in
@@ -1483,8 +1528,13 @@ tick's flight step consumes them. Nothing else of a craft is written.
   (Aiming at the opening's middle, a few metres ahead and well above a craft
   off a low deck, pointed the avoidance at the hangar roof, which turned craft
   into the deck: Space Kashyyyk's CIS lost about a quarter of their take-offs.)
-  Outside it follows the map's launch path: the flyer path whose first node
-  lies nearest outside that opening; a node not reached in 12 s is skipped.
+  Outside it chooses the least exposed destination among the four nearest
+  launch paths that start beyond the opening. The mission can call
+  `EnableFlyerPath(name, 1)` to give a named route or group priority, including
+  on open pads. Pilots join within 450 m of the start, prefer a matching
+  aircraft class, and visit nodes in authored order. A call with `0` also
+  releases pilots already following the route. A pilot skips a node it
+  cannot reach in 12 s.
   For 4 s after the path's end a fighter flies level or climbing, below boost
   (a rule of ours: Mygeeto's CIS paths end a few tens of metres over their own
   ship, and a first fight turn diving at boost speed struck its hull).

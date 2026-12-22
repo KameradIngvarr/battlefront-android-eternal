@@ -21,6 +21,20 @@ pub use crate::mods_overlay::{prune_overlay_cache, COMPOSED_OPTIONS_FILE};
 use crate::mods_overlay::{compose_root_held, fnv1a_32, OverlayLayer};
 pub use crate::mods_overlay::{hold_overlay, mod_footprint, HeldRoot, MeasureOverlays, ModFootprint, OverlayHold};
 
+/// The release's 2005 tools and runtime must agree about the layout of packed assets.
+pub fn swbf2_prepared_generation() -> u32 {
+    #[derive(Deserialize)]
+    struct Versions {
+        swbf2: u32,
+    }
+    static VERSION: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        serde_json::from_str::<Versions>(crate::prepare::CHECKOUT_CONTENT_VERSION_JSON)
+            .expect("embedded 2005 content generation")
+            .swbf2
+    })
+}
+
 /// Schema version of `bfe-mod.json`.
 pub const MOD_RECORD_SCHEMA: u32 = 1;
 
@@ -100,6 +114,9 @@ pub struct ModMission {
     pub map: String,
     /// Localized display title from the mod's localization table or script.
     pub map_name: String,
+    /// Optional 2005 AddMe map-list styling, independent of the battle's HUD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_color: Option<MapListColors>,
     /// Era code (`"cw"`, `"gcw"`, or a custom era code).
     pub era: String,
     /// Localized era display name.
@@ -110,12 +127,37 @@ pub struct ModMission {
     /// Localized mode display name.
     #[serde(default)]
     pub mode_name: String,
+    /// The map's original localization key, also for split worlds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_name_key: Option<String>,
+    /// AddMe can supply a literal description or a text key for this mission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_description: Option<String>,
     /// Mission script identifier inside the mod's `mission.lvl`.
     pub script: String,
-    /// Whether the mod listed this mission for multiplayer as well as Instant Action.
+    /// Older catalogs implicitly listed every mission for Instant Action.
+    #[serde(default = "singleplayer_default", skip_serializing_if = "is_singleplayer")]
+    pub singleplayer: bool,
+    /// Whether the mod listed this mission for multiplayer.
     #[serde(default)]
     pub online: bool,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapListColor {
+    pub mod_level: bool,
+    pub rgb: [Option<u8>; 3],
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapListColors {
+    pub instant: Option<MapListColor>,
+    pub hosted: Option<MapListColor>,
+}
+
+fn singleplayer_default() -> bool { true }
+fn is_singleplayer(value: &bool) -> bool { *value }
 
 /// One stock asset tree or archive replaced by a mod.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +282,16 @@ pub struct ModOptionGroup {
 }
 
 impl ModOptionGroup {
+    /// The built-in interface switches have fixed consumers. A player group
+    /// with a reserved gameplay id cannot become a server rule by accident.
+    pub(crate) fn valid_battle_scope(&self) -> bool {
+        match self.id.as_str() {
+            "ai-heroes" | "award-weapons" => self.scope == ModOptionScope::ServerChoice,
+            "hero-voice-over" | "custom-map-color" | "award-effects" => self.scope == ModOptionScope::PlayerChoice,
+            _ => true,
+        }
+    }
+
     /// Returns the choice matching `wanted` (if valid), else the group's default choice,
     /// else the first choice when the list is non-empty.
     pub fn resolve_choice(&self, wanted: Option<&str>) -> Option<&ModOptionChoice> {
@@ -275,7 +327,10 @@ pub struct ModPart {
     pub kind: String,
     /// The installer's own title (its product name), else the file's name.
     pub title: String,
-    /// SHA-256 of the downloaded file, when it was the installer or archive itself.
+    /// SHA-256 of the enclosing download when the installer is a member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_sha256: Option<String>,
+    /// SHA-256 of this installer or archive itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     /// Size of the installer or archive.
@@ -295,7 +350,7 @@ pub struct ModPart {
     pub listed_as: Option<String>,
 }
 
-/// The parts named in `package_parts` (a catalogue's list, in its order) that none of `parts`
+/// The required parts named in `package_parts` (empty slots stand for optional parts) that none of `parts`
 /// is: a part listed under a catalogue name is that part; one listed under none (the catalogue
 /// does not know it, or the record is older than the names) is the part at its number (1 for
 /// the first name).
@@ -303,6 +358,7 @@ pub fn missing_parts_of(package_parts: &[String], parts: &[ModPart]) -> Vec<Stri
     package_parts
         .iter()
         .enumerate()
+        .filter(|(_, name)| !name.is_empty())
         .filter(|(index, name)| {
             !parts.iter().any(|p| match &p.listed_as {
                 Some(listed) => listed == *name,
@@ -343,6 +399,8 @@ pub struct KeptPrepared {
     /// The earlier install's kinds; none as [`Self::addon_dirs`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kinds: Option<Vec<ModKind>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provides: Option<Vec<String>>,
 }
 
 /// On-disk record stored at `mods/<id>/bfe-mod.json`.
@@ -458,6 +516,9 @@ impl ModRecord {
         if let Some(kept) = self.kept_prepared.take() {
             self.replaces = kept.replaces;
             self.options = kept.options;
+            if let Some(provides) = kept.provides {
+                self.provides = provides;
+            }
             if let Some(addon_dirs) = kept.addon_dirs {
                 self.addon_dirs = addon_dirs;
             }
@@ -497,11 +558,27 @@ impl ModRecord {
             .join(generation.to_string())
     }
 
+    /// Installed 2005 mods are deltas against the game data they were prepared with.
+    /// An older map manifest can address the wrong vertices in the refreshed index file.
+    /// A pending update to the mod itself can still use its last *compatible* preparation.
+    pub fn needs_swbf2_refresh(&self) -> bool {
+        self.game == GameFamily::Swbf2
+            && self.installed_at.is_some()
+            && self.prepared_generation.is_some_and(|generation| generation != swbf2_prepared_generation())
+    }
+
     /// Directory holding this mod's currently recorded prepared generation, if any.
     pub fn active_prepared_dir(&self, mods_dir: &Path) -> Option<PathBuf> {
         let gen = self.prepared_generation?;
         let dir = self.prepared_dir(mods_dir, gen);
-        dir.is_dir().then_some(dir)
+        if !dir.is_dir() {
+            return None;
+        }
+        if let Err(error) = crate::mods_overlay::validate_prepared(self, &dir) {
+            eprintln!("Skipping {}. {error} Using the remaining layers over the game library.", self.id);
+            return None;
+        }
+        Some(dir)
     }
 
     /// The hash a server declares for this mod and a player's copy is compared with: the
@@ -534,6 +611,9 @@ impl ModRecord {
     ) -> BTreeMap<String, String> {
         let mut resolved = BTreeMap::new();
         for group in &self.options {
+            if !group.valid_battle_scope() {
+                continue;
+            }
             let wanted = if allow_server_scope || group.scope == ModOptionScope::PlayerChoice {
                 selected.and_then(|m| m.get(&group.id).map(String::as_str))
             } else {
@@ -848,11 +928,8 @@ pub fn prepared_dirs_for_ids(
     Ok(dirs)
 }
 
-/// The enabled mods of `family` that are prepared, in load order (later wins), each as its
-/// prepared files play ([`ModRecord::as_prepared`]), for
-/// `profile`; none while "Classic only" is on or no mod is installed (nothing is read
-/// but the absence of `mods/state.json`).
-pub fn enabled_prepared(mods_dir: &Path, family: GameFamily, profile: Option<&str>) -> Vec<ModRecord> {
+/// The enabled mods as installed, before testing whether they can play together.
+pub fn enabled_records(mods_dir: &Path, family: GameFamily, profile: Option<&str>) -> Vec<ModRecord> {
     if !mods_dir.join(MOD_STATE_FILE).is_file() {
         return Vec::new();
     }
@@ -867,8 +944,24 @@ pub fn enabled_prepared(mods_dir: &Path, family: GameFamily, profile: Option<&st
         .enabled
         .iter()
         .filter(|id| validate_mod_id(id).is_ok())
-        .filter_map(|id| read_mod_record(&mods_dir.join(id)).ok().map(ModRecord::as_prepared))
-        .filter(|record| record.game == family && record.active_prepared_dir(mods_dir).is_some())
+        .filter_map(|id| read_mod_record(&mods_dir.join(id)).ok())
+        .filter(|record| record.game == family)
+        .collect()
+}
+
+/// The enabled mods of this game in load order. Keep an incompatible 2005 stack
+/// together and out of both the menus and the battle until it can be used as a whole.
+/// Skipping only a patch could leave its dependent maps or options half enabled.
+/// This does not change the saved Classic only switch, load order or mod choices.
+pub fn enabled_prepared(mods_dir: &Path, family: GameFamily, profile: Option<&str>) -> Vec<ModRecord> {
+    let records = enabled_records(mods_dir, family, profile);
+    if records.iter().any(ModRecord::needs_swbf2_refresh) {
+        return Vec::new();
+    }
+    records
+        .into_iter()
+        .map(ModRecord::as_prepared)
+        .filter(|record| record.active_prepared_dir(mods_dir).is_some())
         .collect()
 }
 
@@ -920,7 +1013,9 @@ impl<'a> ServerMod<'a> {
 /// prepared again ([`ModRecord::prepared_stale`]) is none: its prepared files are an earlier
 /// install's, not the ones its hashes describe.
 pub fn server_copy<'r>(records: &'r [ModRecord], family: GameFamily, server: &ServerMod<'_>) -> Option<&'r ModRecord> {
-    let same = |record: &&ModRecord| record.game == family && !record.prepared_stale && server.same_files(record);
+    let same = |record: &&ModRecord| {
+        record.game == family && !record.prepared_stale && !record.needs_swbf2_refresh() && server.same_files(record)
+    };
     records.iter().filter(same).find(|record| record.id == server.id).or_else(|| records.iter().find(same))
 }
 
@@ -1709,12 +1804,14 @@ mod tests {
             id: format!("swbf2/{map}:{era}:{mode}"),
             map: map.to_string(),
             map_name: name.to_string(),
+            map_color: None,
             era: era.to_string(),
             era_name: String::new(),
             mode: mode.to_string(),
+            map_name_key: None, mode_description: None,
             mode_name: String::new(),
             script: format!("{map}{}_{mode}", &era[..1]),
-            online: true,
+            singleplayer: true, online: true,
         }
     }
 
@@ -1763,10 +1860,10 @@ mod tests {
 
     /// Installs `record` with its prepared files as they are: a replacement mod's own files only.
     fn add_delta_mod(mods_dir: &Path, record: &ModRecord, own: &[(&str, &str)]) -> PathBuf {
-        let dir = mods_dir.join(&record.id).join("prepared/14/swbf2/.content");
-        put(&dir, own);
+        let prepared = record.prepared_dir(mods_dir, record.prepared_generation.unwrap());
+        put(&family(prepared.clone()), own);
         fs::write(mods_dir.join(&record.id).join(MOD_RECORD_FILE), serde_json::to_vec(record).unwrap()).unwrap();
-        mods_dir.join(&record.id).join("prepared/14")
+        prepared
     }
 
     /// Installs `record` with a prepared root of its own, as the desktop prepares a mod that adds maps
@@ -1832,12 +1929,14 @@ mod tests {
             id: "swbf2/aur1:cw:con".to_string(),
             map: "aur1".to_string(),
             map_name: "Aurora Outpost".to_string(),
+            map_color: None,
             era: "cw".to_string(),
             era_name: "Clone Wars".to_string(),
             mode: "con".to_string(),
+            map_name_key: None, mode_description: None,
             mode_name: "Conquest".to_string(),
             script: "aur1c_con".to_string(),
-            online: true,
+            singleplayer: true, online: true,
         });
         let text = serde_json::to_string(&rec).unwrap();
         assert!(text.contains("\"archiveBytes\":5368709120"), "{text}");
@@ -1907,12 +2006,14 @@ mod tests {
                 id: format!("swbf2/{map}:cw:con"),
                 map: map.to_string(),
                 map_name: map.to_uppercase(),
+                map_color: None,
                 era: "cw".to_string(),
                 era_name: String::new(),
                 mode: "con".to_string(),
+                map_name_key: None, mode_description: None,
                 mode_name: String::new(),
                 script: format!("{map}c_con"),
-                online: true,
+                singleplayer: true, online: true,
             });
             fs::create_dir_all(mods_dir.join(id).join("prepared/14")).unwrap();
             fs::write(mods_dir.join(id).join(MOD_RECORD_FILE), serde_json::to_vec(&rec).unwrap()).unwrap();
@@ -1949,7 +2050,9 @@ mod tests {
         rec.archive_sha256 = Some("a".repeat(64));
         rec.missions.push(ModMission {
             id: "swbf1/qq1:cw:conquest".into(), map: "qq1".into(), map_name: "QUARRY".into(), era: "cw".into(),
-            era_name: String::new(), mode: "conquest".into(), mode_name: String::new(), script: "qq1c".into(), online: true,
+            map_color: None,
+            map_name_key: None, mode_description: None,
+            era_name: String::new(), mode: "conquest".into(), mode_name: String::new(), script: "qq1c".into(), singleplayer: true, online: true,
         });
         rec.prepared_generation = Some(16);
         rec.content_sha256 = Some("f".repeat(64));
@@ -1982,6 +2085,172 @@ mod tests {
         assert!(held_server_mod(&mods_dir, GameFamily::Swbf1, &ServerMod::new("city", &a)).is_none());
         assert_eq!(rec.credit(), "Invented city 1.0 by Test Author");
         let _ = fs::remove_dir_all(&mods_dir);
+    }
+
+    #[test]
+    fn standalone_battles_do_not_link_the_servers_mod_store_into_itself() {
+        let root = temp_dir("standalone-mod-store");
+        for store in ["mods", "custom-store"] {
+            let library = root.join(store);
+            let mods = library.join(store);
+            invented_library(&library);
+            let mut record = invented_record("only", GameFamily::Swbf2, vec![ModKind::Side]);
+            record.replaces.push(ModReplacement { kind: ModKind::Side, target: "side/aaa.lvl".into() });
+            add_delta_mod(&mods, &record, &[("sides/aaa/actors/test.bin", "replacement")]);
+            put(&mods, &[("only/source/unprepared", "never link this")]);
+            enable(&mods, &["only"], &[]);
+            let battle = battle_content_root(&mods, &library, GameFamily::Swbf2, "qq1", None);
+            assert_ne!(battle, library);
+            let stage = family(battle);
+            assert_eq!(text_of(&stage, "sides/aaa/actors/test.bin"), "replacement");
+            assert_eq!(text_of(&stage, "maps/qq1/map.json"), r#"{"world":"base"}"#);
+            assert!(!stage.join(store).exists());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_pre_update_map_delta_never_reads_the_new_index_buffer() {
+        let root = temp_dir("map-generation");
+        let mods = root.join("mods");
+        let library = root.join("library");
+        let base = family(library.clone());
+        invented_library(&base);
+        let map = "maps/qq1/map.json";
+        let index = "maps/qq1/index.bin";
+        put(&base, &[(map, r#"{"meshes":[{"vertexCount":6}]}"#), (index, "new indices")]);
+        let game = GameFamily::Swbf2;
+        let generation = swbf2_prepared_generation();
+        let mut layer = invented_record("update", game, vec![ModKind::Map]);
+        layer.installed_at = Some("2026-12-19".into());
+        layer.replaces.push(ModReplacement { kind: ModKind::Other, target: "mission.lvl".into() });
+        layer.prepared_generation = Some(generation - 1);
+        let receipt = |v| serde_json::json!({
+            "family":"swbf2", "complete":true, "swbf2Version":v, "overlayFiles":[map]
+        }).to_string();
+        let previous = add_delta_mod(&mods, &layer, &[
+            (map, r#"{"meshes":[{"vertexCount":3}]}"#),
+            (".prepare-mod.json", &receipt(generation - 1)),
+        ]);
+        let mut now = invented_record("compatible", game, vec![ModKind::Side]);
+        now.installed_at = layer.installed_at.clone();
+        now.prepared_hash = Some("b".repeat(64));
+        now.prepared_generation = Some(generation);
+        now.replaces.push(ModReplacement { kind: ModKind::Side, target: "side/aaa.lvl".into() });
+        add_delta_mod(&mods, &now, &[
+            ("sides/aaa/marker.bin", "custom"),
+            (".prepare-mod.json", r#"{"complete":true,"family":"swbf2","overlayFiles":["sides/aaa/marker.bin"]}"#),
+        ]);
+        enable(&mods, &["compatible", "update"], &[("update", "sound", "off")]);
+        let mut state = read_mod_state(&mods).unwrap();
+        state.for_profile_mut(Some("solo")).enabled.pop();
+        fs::write(mods.join(MOD_STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
+        let battle = || battle_content_root(&mods, &library, game, "qq1", None);
+        assert_eq!(battle(), library);
+        assert_eq!(shell_content_root(&mods, &library, game, None), library);
+        assert!(enabled_prepared(&mods, game, None).is_empty());
+        assert!(layer.active_prepared_dir(&mods).is_none());
+        let remote = ServerMod::new(&layer.id, layer.declared_hash().unwrap());
+        assert!(held_server_mod(&mods, game, &remote).is_none());
+        // A compatible copy of the same files under another ID is still usable.
+        let mut same = now.clone();
+        same.prepared_hash = layer.prepared_hash.clone();
+        let copies = [layer.clone(), same];
+        assert_eq!(server_copy(&copies, game, &remote).unwrap().id, "compatible");
+        let solo = battle_content_root(&mods, &library, game, "qq1", Some("solo"));
+        assert_eq!(text_of(&family(solo), "sides/aaa/marker.bin"), "custom");
+        assert_eq!(read_mod_state(&mods).unwrap(), state);
+        assert!(family(previous).join(map).is_file());
+
+        // Merely renaming a folder does not make the old receipt current.
+        layer.prepared_generation = Some(generation);
+        let prepared = add_delta_mod(&mods, &layer, &[
+            (map, r#"{"meshes":[{"vertexCount":6}],"world":"updated"}"#),
+            (".prepare-mod.json", &receipt(generation - 1)),
+        ]);
+        assert!(layer.active_prepared_dir(&mods).is_none());
+        fs::write(family(prepared).join(".prepare-mod.json"), receipt(generation)).unwrap();
+        let played = family(battle());
+        assert_eq!(json(&played.join(map))["world"], "updated");
+        assert_eq!(text_of(&played, index), "new indices");
+        assert_eq!(text_of(&played, "sides/aaa/marker.bin"), "custom");
+        assert_eq!(read_mod_state(&mods).unwrap(), state);
+        assert_eq!(enabled_prepared(&mods, game, None).len(), 2);
+
+        // A portable library from the previous release still works on its own.
+        fs::write(base.join(crate::layout::SWBF2_PREPARE_STATE_FILE),
+            serde_json::json!({"swbf2Version":generation - 1,"complete":true}).to_string()).unwrap();
+        assert_eq!(battle(), library);
+        assert_eq!(read_mod_state(&mods).unwrap(), state);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_missing_promised_file_rejects_the_whole_layer_even_when_cached() {
+        let root = temp_dir("missing-overlay");
+        let mods = root.join("mods");
+        let library = root.join("library");
+        let base = family(library.clone());
+        invented_library(&base);
+        let actor = "sides/aaa/actors/trooper.bin";
+        let other = "sides/aaa/actors/scout.bin";
+        put(&base, &[(actor, "stock"), (other, "old")]);
+        let mut record = invented_record("missing", GameFamily::Swbf2, vec![ModKind::Side]);
+        record.installed_at = Some("2026-01-01".into());
+        record.prepared_generation = Some(swbf2_prepared_generation());
+        record.replaces.push(ModReplacement { kind: ModKind::Side, target: "side/aaa.lvl".into() });
+        let prepared = add_delta_mod(&mods, &record, &[
+            ("sides/aaa/units.json", r#"{"units":{"trooper":{"hp":123}}}"#),
+            (actor, "custom"),
+            (".prepare-mod.json", r#"{"complete":true,"family":"swbf2","overlayFiles":["sides/aaa/units.json","sides/aaa/actors/trooper.bin"]}"#),
+        ]);
+        enable(&mods, &["missing"], &[]);
+        let battle = || battle_content_root(&mods, &library, GameFamily::Swbf2, "qq1", None);
+        let cache = mods.join(crate::mods_overlay::OVERLAY_CACHE_DIR);
+        fs::write(&cache, "blocked").unwrap();
+        assert_eq!(battle(), library);
+        assert!(crate::mods_overlay::overlay_error(&prepared).unwrap().contains("Using the game library"));
+        fs::remove_file(&cache).unwrap();
+        let warm = battle();
+        assert_eq!(text_of(&family(warm), actor), "custom");
+        assert!(crate::mods_overlay::overlay_error(&prepared).is_none());
+        // Replacing a file between clock ticks can leave the directory stamp
+        // unchanged. Reproduce that reliably even on high-resolution disks.
+        #[cfg(unix)]
+        let directory = fs::File::open(base.join(other).parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        let original_stamp = directory.metadata().unwrap().modified().unwrap();
+        fs::write(base.join("new-body"), b"new").unwrap();
+        #[cfg(not(unix))]
+        fs::File::options().write(true).open(base.join("new-body")).unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+        fs::remove_file(base.join(other)).unwrap();
+        fs::rename(base.join("new-body"), base.join(other)).unwrap();
+        #[cfg(unix)]
+        directory.set_modified(original_stamp).unwrap();
+        assert_eq!(text_of(&family(battle()), other), "new");
+        let dir = family(prepared.clone());
+        fs::remove_file(dir.join(actor)).unwrap();
+        assert_eq!(battle(), library);
+        assert!(crate::mods_overlay::validate_prepared(&record, &prepared).unwrap_err().contains(actor));
+        prune_overlay_cache(&mods, std::time::SystemTime::now());
+        assert_eq!(battle(), library);
+        fs::write(dir.join(actor), "restored").unwrap();
+        assert_eq!(text_of(&family(battle()), actor), "restored");
+        for body in [
+            "{}", r#"{"complete":false}"#, r#"{"complete":true}"#, r#"{"complete":true,"family":"swbf2"}"#,
+            r#"{"complete":true,"family":"swbf1","overlayFiles":[]}"#,
+            r#"{"complete":true,"family":"swbf2","overlayFiles":["sides/aaa/actors/trooper.bin"],"overlaySizes":[1]}"#,
+            r#"{"complete":true,"family":"swbf2","overlayFiles":[],"optionFiles":[".options/absent/picture.png"]}"#, "{",
+        ] {
+            fs::write(dir.join(".prepare-mod.json"), body).unwrap();
+            assert_eq!(battle(), library);
+        }
+        fs::remove_file(dir.join(".prepare-mod.json")).unwrap();
+        assert_eq!(battle(), library);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(battle(), library);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2143,6 +2412,10 @@ mod tests {
             ("audio/index.json", r#"{"maps":{"qq1":"qq1cw"},"missions":{"qq1c_con":"qq1cw"}}"#),
             ("audio/qq1cw/sound.json", r#"{"source":"base"}"#),
             ("audio/streams/vo.bin", "BASE_VO"),
+            ("audio/voices/fr/ready.json", "{}"),
+            ("audio/voices/fr/vo.json", "{}"),
+            ("audio/voices/fr/vo.bin", "TRANSLATED"),
+            ("audio/voices/fr/other.bin", "OTHER"),
             ("audio/streams/music.bin", "BASE_MUSIC"),
             ("audio/enhanced/qq1cw/manifest.json", r#"{"source":"library","samples":{"a":{"file":"samples/a.flac"},"b":{"file":"samples/b.flac"}},"streams":{"vo":{},"music":{}}}"#),
             ("audio/enhanced/qq1cw/samples/a.flac", "LIB_A"),
@@ -2178,6 +2451,7 @@ mod tests {
         };
 
         let c = compose(&["own"]);
+        assert_eq!(fs::read(c.join("audio/voices/fr/vo.bin")).unwrap(), b"TRANSLATED");
         assert_eq!(manifest(&c)["source"], "own", "the mod's own Enhanced sound plays");
         assert_eq!(fs::read_to_string(c.join("audio/enhanced/qq1cw/samples/a.flac")).unwrap(), "LIB_A", "what it left as is comes from the library");
         assert_eq!(fs::read_to_string(c.join("audio/enhanced/qq1cw/samples/b.flac")).unwrap(), "OWN_B");
@@ -2200,6 +2474,10 @@ mod tests {
         assert!(manifest(&c)["streams"].get("vo").is_none(), "a stream an earlier mod replaced plays as that mod has it: the later bank's Enhanced version was made with the library's");
         assert_eq!(manifest(&c)["source"], "own");
         let c = compose(&["voice"]);
+        assert!(!c.join("audio/voices/fr/vo.bin").exists());
+        assert!(!c.join("audio/voices/fr/vo.json").exists());
+        assert!(c.join("audio/voices/fr/other.bin").exists());
+        assert!(c.join("audio/voices/fr/ready.json").exists());
         assert_eq!(manifest(&c)["source"], "library");
         assert!(manifest(&c)["streams"].get("vo").is_none() && manifest(&c)["streams"].get("music").is_some());
         assert!(!c.join(CHANGES_FILE).exists(), "a sound-only mod changes nothing the looks read");
@@ -2411,7 +2689,9 @@ mod tests {
         maps.replaces = vec![ModReplacement { kind: ModKind::Map, target: "qq1/qq1.lvl".into() }];
         maps.missions.push(ModMission {
             id: "swbf2/qq1:cw:con".into(), map: "qq1".into(), map_name: "QQ1".into(), era: "cw".into(),
-            era_name: String::new(), mode: "con".into(), mode_name: String::new(), script: "qq1c_con".into(), online: true,
+            map_color: None,
+            map_name_key: None, mode_description: None,
+            era_name: String::new(), mode: "con".into(), mode_name: String::new(), script: "qq1c_con".into(), singleplayer: true, online: true,
         });
         maps.options = vec![look_option()];
         let mut preset = invented_record("preset", GameFamily::Swbf2, Vec::new());
@@ -2679,6 +2959,8 @@ mod tests {
                 ("maps/qq1/classes.json".to_string(), r#"{"entc":{"aaa_trooper":{"hp":1}},"wpnc":{"aaa_rifle":{}}}"#.to_string()),
                 ("maps/qq1/vehicles/vehicles.json".to_string(), r#"{"family":"swbf2","version":1,"classes":{"aaa_tank":{"m":1}},"models":{}}"#.to_string()),
                 ("maps/qq1/hud/catalog.json".to_string(), r#"{"textures":{"aaa_icon":"a.png"},"meshes":{},"bounds":{}}"#.to_string()),
+                // Delta preparation keeps the identical sample payload with a changed index.
+                ("audio/qq1cw/bank.bin".to_string(), "LIB_BANK".to_string()),
                 ("audio/qq1cw/sound.json".to_string(), sound(&format!(r#""0x1":"stock","{name}":"{id}""#), r#"{"Name":"o1"}"#, id)),
                 ("audio/index.json".to_string(), format!(r#"{{"maps":{{"qq1":"qq1cw"}},"missions":{{"{script}":"qq1cw"}}}}"#)),
                 (format!("audio/qq1cw/{script}.json"), format!(r#"{{"music":"{id}"}}"#)),
@@ -2977,6 +3259,101 @@ mod tests {
         assert_eq!(text_of(&c, "audio/qq1cw/bank.bin"), "LIB_BANK");
         assert!(!c.join("audio/qq1cw/qq1c_con.json").exists(), "nothing of the mod's bank");
         assert_eq!(enhanced(&c), "LIB_S1", "with the library's Enhanced version");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effects_voices_and_their_enhancements_follow_independent_sources() {
+        let root = temp_dir("audio-choices");
+        let library = root.join("library");
+        let base = family(library.clone());
+        let mods = root.join("mods");
+        invented_library(&base);
+        let manifest = r#"{"samples":{"s":{"file":"samples/s.flac"}},"streams":{"unit_vo":{
+            "changed":{"files":{"mono":"streams/voice.opus"}},
+            "same":{"files":{"mono":"streams/same.opus"}},
+            "lost":{"files":{"mono":"streams/lost.opus"}}
+        }}}"#;
+        let bank = "audio/enhanced/qq1cw";
+        let opus = "audio/enhanced/qq1cw/streams/voice.opus";
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/audio-codecs");
+        let stock_vo = fs::read(fixtures.join("opus-hybrid.opus")).unwrap();
+        let mod_vo = fs::read(fixtures.join("opus-1ch.opus")).unwrap();
+        put(&base, &[
+            ("audio/qq1cw/bank.bin", "stock"),
+            ("audio/streams/unit_vo.bin", "stock"),
+            ("audio/streams/unit_vo.json", "{}"),
+            ("audio/voices/fr/ready.json", "{}"),
+            ("audio/voices/fr/unit_vo.bin", "translated"),
+            ("audio/voices/fr/unit_vo.json", r#"{"segments":{"changed":[],"same":[]}}"#),
+            ("audio/enhanced/qq1cw/manifest.json", manifest),
+            ("audio/enhanced/qq1cw/samples/s.flac", "stock"),
+            ("audio/enhanced/qq1cw/streams/same.opus", "same"),
+            ("audio/enhanced/qq1cw/streams/lost.opus", "other recording"),
+        ]);
+        fs::write(base.join(opus), &stock_vo).unwrap();
+        let mut record = invented_record("audio-pack", GameFamily::Swbf2, vec![ModKind::Sound]);
+        let mut effects = option_choice("original", &["audio/qq1cw/"], vec![]);
+        effects.restore_stock_banks.push("qq1cw".into());
+        let voice = option_choice("original", &["audio/streams/unit_vo.json", "audio/streams/unit_vo.bin"], vec![]);
+        let mut alternate = option_choice("alternate", &[], vec![]);
+        alternate.prepared_overlay = Some(".options/voice/alternate".into());
+        record.options = vec![
+            option_group("sound-effects", "mod", vec![option_choice("mod", &[], vec![]), effects]),
+            option_group("voice", "mod", vec![option_choice("mod", &[], vec![]), voice, alternate]),
+        ];
+        let pack = add_delta_mod(&mods, &record, &[
+            ("audio/qq1cw/sound.json", r#"{"samples":{"s":[0,1,22050]}}"#),
+            ("audio/qq1cw/bank.bin", "mod"),
+            ("audio/streams/unit_vo.bin", "mod"),
+            ("audio/streams/unit_vo.json", r#"{"librarySegments":["same"]}"#),
+            ("audio/streams/cw_music.bin", "music"),
+            ("audio/enhanced/qq1cw/manifest.json", manifest),
+            ("audio/enhanced/qq1cw/samples/s.flac", "mod"),
+            (".options/voice/alternate/audio/qq1cw/sound.json", r#"{"samples":{"s":[0,1,22050]},"objects":[]}"#),
+            (".options/voice/alternate/audio/qq1cw/bank.bin", "mod"),
+            (".options/voice/alternate/audio/streams/unit_vo.bin", "alternate"),
+            (".options/voice/alternate/audio/streams/unit_vo.json", "{}"),
+        ]);
+        let mod_file = family(pack).join(opus);
+        fs::create_dir_all(mod_file.parent().unwrap()).unwrap();
+        fs::write(mod_file, &mod_vo).unwrap();
+        let compose = |order: &[&str], effects: &str, voice: &str| {
+            enable(&mods, order, &[("audio-pack", "sound-effects", effects), ("audio-pack", "voice", voice)]);
+            family(battle_content_root(&mods, &library, GameFamily::Swbf2, "qq1", None))
+        };
+        for (effects, expected_effect) in [("original", "stock"), ("mod", "mod")] {
+            for (voice, expected_voice) in [("original", "stock"), ("mod", "mod")] {
+                let dir = compose(&["audio-pack"], effects, voice);
+                assert_eq!(text_of(&dir, "audio/qq1cw/bank.bin"), expected_effect);
+                assert_eq!(text_of(&dir.join(bank), "samples/s.flac"), expected_effect);
+                assert_eq!(text_of(&dir, "audio/streams/unit_vo.bin"), expected_voice);
+                let expected = if voice == "original" { &stock_vo } else { &mod_vo };
+                assert!(fs::read(dir.join(opus)).unwrap() == *expected, "effects={effects}, voice={voice}");
+                assert_eq!(text_of(&dir.join(bank), "streams/same.opus"), "same");
+                assert_eq!(dir.join(bank).join("streams/lost.opus").is_file(), voice == "original");
+                assert_eq!(text_of(&dir, "audio/streams/cw_music.bin"), "music");
+                let dub = json(&dir.join("audio/voices/fr/unit_vo.json"));
+                assert!(dub["segments"].get("same").is_some());
+                assert_eq!(dub["segments"].get("changed").is_some(), voice == "original");
+            }
+        }
+        let dir = compose(&["audio-pack"], "mod", "alternate");
+        assert_eq!(text_of(&dir, "audio/streams/unit_vo.bin"), "alternate");
+        assert_eq!(text_of(&dir.join(bank), "samples/s.flac"), "mod");
+        assert!(!dir.join(bank).join("streams/voice.opus").exists());
+        let mut first = invented_record("first", GameFamily::Swbf2, vec![ModKind::Sound]);
+        first.replaces.push(ModReplacement { kind: ModKind::Sound, target: "sound/global.lvl".into() });
+        add_delta_mod(&mods, &first, &[
+            ("audio/streams/unit_vo.bin", "first"),
+            ("audio/streams/unit_vo.json", "{}"),
+            ("audio/enhanced/qq1cw/manifest.json", manifest),
+            ("audio/enhanced/qq1cw/streams/voice.opus", "first"),
+        ]);
+        let dir = compose(&["first", "audio-pack"], "mod", "original");
+        assert_eq!(text_of(&dir, "audio/streams/unit_vo.bin"), "first");
+        assert_eq!(text_of(&dir.join(bank), "streams/voice.opus"), "first");
+        assert!(!dir.join("audio/voices/fr/unit_vo.bin").exists());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4204,6 +4581,24 @@ mod tests {
         drop((held, again));
         prune_overlay_cache(&mods_dir, std::time::SystemTime::now());
         assert!(!path.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_empty_cache_being_created_survives_a_concurrent_prune() {
+        let root = temp_dir("cache-start");
+        let cache = root.join(crate::mods_overlay::OVERLAY_CACHE_DIR);
+        // Pause between creating the cache and creating its first work folder.
+        fs::create_dir_all(&cache).unwrap();
+        prune_overlay_cache(&root, std::time::SystemTime::now());
+        let work = cache.join(".work-first");
+        fs::create_dir(&work).unwrap();
+        prune_overlay_cache(&root, std::time::SystemTime::now());
+        assert!(work.is_dir());
+        fs::remove_dir(&work).unwrap();
+        fs::write(cache.join("obsolete"), b"old").unwrap();
+        prune_overlay_cache(&root, std::time::SystemTime::now());
+        assert!(!cache.exists(), "the prune that emptied the cache removes it");
         let _ = fs::remove_dir_all(&root);
     }
 

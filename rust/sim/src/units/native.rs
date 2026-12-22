@@ -146,8 +146,24 @@ pub fn ordnance_cast_in(world_ctx: &mut crate::world::owner::World, world: usize
         world, origin, direction, far, ignore, static_only, moving)
 }
 
-/// Whether something fixed shields a point from an explosion: a building, a
-/// prop or a fixed body between `from` and `to` (both sides of their faces,
+/// The first crossing of a closed, outward-facing rock from within is an
+/// exit. A fuse on the surface also must not shield itself. Keep testing
+/// other rocks in either case, including when their bounds overlap.
+fn asteroid_blocks_blast(s: &collision::State, body: &collision::Body, from: [f64; 3], to: [f64; 3], span: f64) -> bool {
+    let [ox, oy, oz] = collision::apply_matrix4(&body.inverse, from);
+    let d = collision::sub(collision::apply_matrix4(&body.inverse, to), [ox, oy, oz]);
+    let length = collision::dot(d, d).sqrt();
+    if length <= 0.0 { return false; }
+    let [dx, dy, dz] = d.map(|x| x / length);
+    let ray = collision::Ray { ox, oy, oz, dx, dy, dz };
+    let Some(hit) = collision::tree_raycast_masked(s, body.tree, &ray, 0.0, length, bfe_content::collision::mask::ORDNANCE) else { return false };
+    let distance = hit.distance * span / length;
+    distance > 1e-6 && distance < span - 0.05
+        && !(body.prop_closed && collision::dot(d, [hit.nx, hit.ny, hit.nz]) > 0.0)
+}
+
+/// Whether cover shields a point from an explosion: a fixed body or scripted
+/// asteroid between `from` and `to` (both sides of their faces,
 /// the last 5 cm forgiven), or the terrain as the 2004 game tests it
 /// (collision::terrain_cuts_sight). Vehicles and soldiers never shield, nor
 /// `ignore`, the body of the thing being hit.
@@ -169,9 +185,25 @@ pub fn blast_sight_blocked_in(world_ctx: &mut crate::world::owner::World, world:
     let ray = collision::Ray { ox: from[0], oy: from[1], oz: from[2], dx: d[0] / span, dy: d[1] / span, dz: d[2] / span };
     let candidates = &mut collision_owner.candidates;
     let enabled = &mut collision_owner.enabled;
-    let count = broad::world_candidates_near_into(s, world, &ray, span, ignored, true, false, candidates);
+    let rocks = &collision_owner.blast_asteroids;
+    let count = broad::world_candidates_near_into(s, world, &ray, span, ignored, rocks.is_empty(), false, candidates);
     let flags = world_ctx.movement.flags_mut();
-    for (i, flag) in enabled.iter_mut().enumerate().take(count) { *flag = flags[candidates[i] as usize]; }
+    for (i, flag) in enabled.iter_mut().enumerate().take(count) {
+        let place = candidates[i] as usize;
+        *flag = flags[place];
+        if *flag == 0 || rocks.is_empty() { continue; }
+        let kernel = s.worlds[world].order[place];
+        let body = &s.bodies[kernel as usize];
+        if !body.moving { continue; }
+        // Keep moving ships and all other animated props out of the fixed cast.
+        *flag = 0;
+        if collision_owner.gathers.places[kernel as usize] != 0
+            && rocks.binary_search(&kernel).is_ok()
+            && asteroid_blocks_blast(s, body, from, to, span)
+        {
+            return true;
+        }
+    }
     let (_, hit) = collision::world_cast_fixed_ray_masked(s, world, &ray, span, &candidates[..count], &enabled[..count], bfe_content::collision::mask::ORDNANCE);
     if hit.is_some_and(|hit| hit.distance < span - 0.05) {
         return true;
@@ -204,6 +236,15 @@ pub(crate) fn ordnance_cast_parts_in(collision_owner: &mut collision::CollisionO
     movement: &mut crate::movement::MovementOwner, fleet: &crate::vehicles::module::Fleet,
     world: usize, origin: [f64; 3], direction: [f64; 3], far: f64,
     ignore: Option<crate::store::Ref<crate::gen::Body>>, static_only: bool, moving: bool) -> Option<crate::ordnance::world::Hit> {
+    cast_parts_masked_in(collision_owner, movement, fleet, world, origin, direction, far, ignore, static_only, moving,
+        bfe_content::collision::mask::ORDNANCE)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cast_parts_masked_in(collision_owner: &mut collision::CollisionOwner,
+    movement: &mut crate::movement::MovementOwner, fleet: &crate::vehicles::module::Fleet,
+    world: usize, origin: [f64; 3], direction: [f64; 3], far: f64,
+    ignore: Option<crate::store::Ref<crate::gen::Body>>, static_only: bool, moving: bool, mask: u8) -> Option<crate::ordnance::world::Hit> {
     let ignored = match ignore {
         Some(body)=>{
             let collision=fleet.collision.as_ref()?;
@@ -222,8 +263,8 @@ pub(crate) fn ordnance_cast_parts_in(collision_owner: &mut collision::CollisionO
     // CollisionWorld.castMoving excludes terrain and fixed meshes as well as
     // fixed body candidates. Bolts already retained their static impact at
     // launch; treating it as a moving hit would overwrite its terrain surface.
-    let (code, h) = if moving { collision::world_cast_moving_ray_masked(s, world, &ray, far, &candidates[..count], &enabled[..count], bfe_content::collision::mask::ORDNANCE) }
-        else { collision::world_cast_ray_masked(s, world, &ray, far, v8math::hypot(direction[0], direction[2]), &candidates[..count], &enabled[..count], bfe_content::collision::mask::ORDNANCE) };
+    let (code, h) = if moving { collision::world_cast_moving_ray_masked(s, world, &ray, far, &candidates[..count], &enabled[..count], mask) }
+        else { collision::world_cast_ray_masked(s, world, &ray, far, v8math::hypot(direction[0], direction[2]), &candidates[..count], &enabled[..count], mask) };
     if code == MISS {return None;}
     // A stale or unknown body identity is rejected rather than indexed.
     let body=if code >= 0 {Some(fleet.collision.as_ref()?.kernel_reference(code as usize)?)}else{None};

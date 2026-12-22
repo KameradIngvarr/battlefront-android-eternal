@@ -13,6 +13,9 @@ pub struct Screens {
     pub hero_keys: [String; 2],
     /// The control hints worded for the game pad in use, by hint slot; empty with keyboard and mouse.
     pub pad_hints: Vec<String>,
+    /// Translated keyboard hints, rebuilt when the player changes bindings.
+    pub keyboard_hints: Vec<String>,
+    pub change_unit_hint: String,
     /// The end of the battle as the end display shows it this frame (set before each draw).
     pub end: Option<super::EndShow>,
     /// The line the player is typing: the team channel and whether the cursor is lit, with
@@ -26,6 +29,7 @@ pub struct Screens {
     pub end_darkness: f32,
     /// Geometry and glyph layers omitted by the most recent draw budget.
     pub omitted_quads: usize,
+    pub map_touch_bounds: Option<[f32; 4]>,
     playing: super::playing::Memory,
     /// The aiming reticle's look (the reticleEffects setting) and its motion's state.
     pub reticle: super::playing::ReticleStyle,
@@ -41,22 +45,64 @@ impl Screens {
             takeoff_key: String::new(),
             hero_keys: Default::default(),
             pad_hints: Vec::new(),
+            keyboard_hints: Vec::new(),
+            change_unit_hint: String::new(),
             end: None,
             entry: None,
             draft: String::new(),
             messages_drawn: false,
             end_darkness: 0.,
             omitted_quads: 0,
+            map_touch_bounds: None,
             playing: Default::default(),
             reticle: Default::default(),
         }
     }
+    /// View action only. Leave movement, aim and the spawn screen alone.
+    pub fn toggle_map(&mut self) {
+        self.playing.large_map = !self.playing.large_map;
+    }
+
+    pub fn map_expanded(&self) -> bool {
+        self.playing.large_map
+    }
+
+    pub fn close_map(&mut self) {
+        self.playing.large_map = false;
+    }
+
     /// Opens, updates or closes the entry line the next draws show.
     pub fn set_chat_entry(&mut self, entry: Option<ChatEntry<'_>>) {
         self.entry = entry.map(|line| (line.team, line.cursor));
         self.draft.clear();
         if let Some(line) = entry {
             self.draft.push_str(line.draft);
+        }
+    }
+
+    /// A menu replaces the world HUD. Paint just the received chat and draft, using
+    /// the same font, wrapping, fade and cursor as the live message list.
+    pub fn draw_page_chat(
+        &self,
+        surface: &mut dyn BattleUiSurface,
+        viewport: [f64; 2],
+        events: &[super::Event<'_>],
+        tick: u32,
+        fraction: f32,
+        band: Option<f64>,
+    ) {
+        let mut p = Painter::new(surface, &self.catalog, viewport);
+        // Chat has already been addressed to this client. There are no combat notices here.
+        let list = super::playing::MessageList { tick, player: 0, team: 0, mode: super::Mode::Other, events };
+        super::playing::messages(&mut p, list, fraction, band);
+        self.draw_entry(&mut p);
+    }
+
+    fn draw_entry(&self, p: &mut Painter<'_>) {
+        if let Some((team, cursor)) = self.entry {
+            p.instrument(bfe_render::interface::Instrument::Chat, |p| {
+                super::playing::chat_entry(p, &ChatEntry { team, draft: &self.draft, cursor });
+            });
         }
     }
 
@@ -68,6 +114,7 @@ impl Screens {
         fraction: f32,
     ) {
         self.omitted_quads = 0;
+        self.map_touch_bounds = None;
         self.messages_drawn = false;
         self.end_darkness = 0.;
         if viewport.iter().any(|n| !n.is_finite() || *n <= 0.) {
@@ -88,13 +135,12 @@ impl Screens {
                     fraction,
                     &self.takeoff_key,
                     &self.hero_keys,
-                    &self.pad_hints,
+                    if self.pad_hints.is_empty() { &self.keyboard_hints } else { &self.pad_hints },
+                    if self.pad_hints.is_empty() { &self.change_unit_hint } else { "" },
                     &mut self.playing,
                     &mut self.reticle,
                 );
-                if let Some((team, cursor)) = self.entry {
-                    super::playing::chat_entry(&mut p, &ChatEntry { team, draft: &self.draft, cursor });
-                }
+                self.draw_entry(&mut p);
                 self.messages_drawn = true;
             }
         }
@@ -105,5 +151,6 @@ impl Screens {
             }
         }
         self.omitted_quads = p.omitted_quads;
+        self.map_touch_bounds = p.map_touch_bounds;
     }
 }

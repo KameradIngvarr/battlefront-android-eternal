@@ -447,6 +447,12 @@ pub struct ShellData {
     /// prepared mission counts as playable.
     #[serde(default)]
     pub later_playable: Option<std::collections::BTreeSet<String>>,
+    /// Only the prepared entries the game's multiplayer list offers.
+    #[serde(default)]
+    pub later_online: Option<std::collections::BTreeSet<String>>,
+    /// Where a sparse mod can inherit unchanged script chains from the library.
+    #[serde(skip)]
+    pub later_library: Option<std::path::PathBuf>,
     /// Each prepared map's picture as a file under the content folder, by
     /// `<family>/<map>` ([`map_pictures`]).
     #[serde(default)]
@@ -456,10 +462,18 @@ pub struct ShellData {
 /// The 2005 game's own descriptions of its maps and modes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Swbf2Texts {
+    #[serde(default)]
+    pub custom_map_color: bool,
+    /// Authored map name colours for the Instant Action and host lists.
+    #[serde(default)]
+    pub map_colors: BTreeMap<String, bfe_content::mods::MapListColors>,
     /// Map id -> (title, line): `mapname.description.<map>` split at its first line break.
     pub maps: BTreeMap<String, (String, String)>,
     /// Mode code -> (name, line): `modename.description.<mode>` split the same way.
     pub modes: BTreeMap<String, (String, String)>,
+    /// A mission's AddMe description takes precedence over general mode help.
+    #[serde(default)]
+    pub mission_help: BTreeMap<String, String>,
 }
 
 impl ShellData {
@@ -1191,6 +1205,8 @@ pub fn read_shell_data(
         pages,
         later_texts: Swbf2Texts::default(),
         later_playable: None,
+        later_online: None,
+        later_library: None,
         map_pictures: BTreeMap::new(),
         swbf2_pictures: BTreeMap::new(),
     }
@@ -1272,20 +1288,28 @@ pub fn swbf2_maps_from(maps_root: &Path, shared_root: &Path) -> Vec<ShellMap> {
         return Vec::new();
     }
     let maps_base = swbf2_dir(maps_root);
-    let Ok(folders) = std::fs::read_dir(maps_base.join("maps")) else { return Vec::new() };
+    let mut map_dirs: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
+    for root in std::iter::once(&maps_base).chain((shared != maps_base).then_some(&shared)) {
+        let Ok(folders) = std::fs::read_dir(root.join("maps")) else { continue };
+        for folder in folders.flatten() {
+            let Some(id) = folder.file_name().to_str().map(str::to_ascii_lowercase) else { continue };
+            if folder.path().join("map.json").is_file() {
+                map_dirs.entry(id).or_default().push(folder.path());
+            }
+        }
+    }
+    if map_dirs.is_empty() {
+        return Vec::new();
+    }
     let common: Option<Value> = std::fs::read(shared.join("common/common.json")).ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let strings = common.as_ref().and_then(|c| c.get("strings")).and_then(Value::as_object);
     let mut maps = Vec::new();
-    for folder in folders.flatten() {
-        let Some(id) = folder.file_name().to_str().map(str::to_ascii_lowercase) else { continue };
-        if !folder.path().join("map.json").is_file() {
-            continue;
-        }
-        let mut script_dirs = vec![folder.path().join("scripts")];
+    for (id, dirs) in map_dirs {
+        let mut script_dirs: Vec<std::path::PathBuf> = dirs.iter().map(|d| d.join("scripts")).collect();
         if shared != maps_base {
             let extra = shared.join("maps").join(&id).join("scripts");
-            if extra.is_dir() {
+            if extra.is_dir() && !script_dirs.contains(&extra) {
                 script_dirs.push(extra);
             }
         }
@@ -1295,19 +1319,21 @@ pub fn swbf2_maps_from(maps_root: &Path, shared_root: &Path) -> Vec<ShellMap> {
             for script in scripts.flatten() {
                 let name = script.file_name();
                 let Some((era, mode)) = name.to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.split_once('-')) else { continue };
-                if !matches!(era, "cw" | "gcw") || mode.is_empty() {
+                if era.is_empty() || !bfe_family::swbf2::valid_era(era) || mode.is_empty() {
                     continue;
                 }
                 let info = eras.entry(era.to_string()).or_insert_with(|| MapEraInfo {
                     extracted: Some(true),
-                    teams: if era == "cw" { vec!["rep".into(), "cis".into()] } else { vec!["all".into(), "imp".into()] },
+                    teams: if era == "gcw" { vec!["all".into(), "imp".into()] } else { vec!["rep".into(), "cis".into()] },
                     label: Some(swbf2_string(strings, &format!("common.era.{era}")).unwrap_or(era).to_ascii_uppercase()),
                     ..MapEraInfo::default()
                 });
                 if info.modes.iter().any(|m| m.code == mode) {
                     continue;
                 }
-                let label = swbf2_string(strings, &swbf2_mode_key(mode)).unwrap_or(mode).to_ascii_uppercase();
+                let label = swbf2_string(strings, &swbf2_mode_key(mode))
+                    .unwrap_or(mode)
+                    .to_ascii_uppercase();
                 info.modes.push(MapMode { code: mode.to_string(), label });
             }
         }
@@ -1354,7 +1380,11 @@ pub fn swbf2_texts(content_dir: &Path, maps: &[ShellMap]) -> Swbf2Texts {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let strings = common.as_ref().and_then(|c| c.get("strings")).and_then(Value::as_object);
-    let mut texts = Swbf2Texts::default();
+    let files = bfe_content::files::DirFiles::from_resolved_root(swbf2_dir(content_dir), GameFamily::Swbf2);
+    let mut texts = Swbf2Texts {
+        custom_map_color: bfe_content::mod_rules::battle::Presentation::read(&files).custom_map_color,
+        ..Default::default()
+    };
     for map in maps.iter().filter(|m| m.family == GameFamily::Swbf2) {
         if let Some(text) = swbf2_string(strings, &format!("mapname.description.{}", map.id)) {
             texts.maps.insert(map.id.clone(), split_description(text));
@@ -1408,13 +1438,211 @@ pub fn map_pictures_from(
     out
 }
 
-/// Adds the maps of the enabled, prepared mods under `mods_dir` (docs/mods-internals.md) to `data`:
-/// each read from its mod's own content root (a 2004 one's menu catalog, a 2005 one's
-/// maps), named and credited from the mod's record, with the missions the mod offers
-/// playable. A map already listed is kept as it is. Nothing changes with no mod installed
-/// or "Classic only" on.
-pub fn add_mod_maps(data: &mut ShellData, mods_dir: &Path) {
-    for record in bfe_content::mods::enabled_prepared(mods_dir, GameFamily::Swbf1, None) {
+/// Merges `incoming` 2004 map eras into `existing` so later mods in load order
+/// add new eras and win on an era-code clash.
+fn merge_swbf1_eras(
+    existing: &mut BTreeMap<String, MapEraInfo>,
+    incoming: BTreeMap<String, MapEraInfo>,
+) {
+    for (era_code, era_info) in incoming {
+        existing.insert(era_code, era_info);
+    }
+}
+
+/// Merges `incoming` 2005 map eras and modes into `existing` by `(era, mode)`.
+/// New eras and modes join the existing map; on a `(era, mode)` clash, the later
+/// mod in load order wins (matching `battle_content_root`).
+fn merge_swbf2_eras(
+    existing: &mut BTreeMap<String, MapEraInfo>,
+    incoming: BTreeMap<String, MapEraInfo>,
+) {
+    for (era_code, inc_era) in incoming {
+        match existing.get_mut(&era_code) {
+            None => {
+                existing.insert(era_code, inc_era);
+            }
+            Some(cur_era) => {
+                if let Some(label) = inc_era.label {
+                    if !label.eq_ignore_ascii_case(&era_code) {
+                        cur_era.label = Some(label);
+                    }
+                }
+                for mode in inc_era.modes {
+                    if let Some(cur_mode) = cur_era.modes.iter_mut().find(|m| m.code == mode.code) {
+                        *cur_mode = mode;
+                    } else {
+                        cur_era.modes.push(mode);
+                    }
+                }
+                cur_era
+                    .modes
+                    .sort_by(|a, b| a.label.cmp(&b.label).then(a.code.cmp(&b.code)));
+            }
+        }
+    }
+}
+
+/// Builds the 2005 [`ShellMap`] entries contributed by one prepared mod record,
+/// combining its prepared map folders (`swbf2_maps`) with any playable missions
+/// declared in `record.missions` (so add-ons that add eras or modes to stock maps
+/// work even without duplicating the stock map's `map.json` or `load2.json`).
+fn swbf2_mod_maps_for_record(
+    record: &bfe_content::mods::ModRecord,
+    root: &Path,
+    playable: Option<&std::collections::BTreeSet<String>>,
+    labels: &bfe_render::hud_model2::catalog::Catalog,
+) -> Vec<ShellMap> {
+    let own: std::collections::BTreeSet<&str> = record.missions.iter().map(|m| m.map.as_str()).collect();
+    let shared = swbf2_dir(root);
+    let common: Option<Value> = std::fs::read(shared.join("common/common.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let strings = common
+        .as_ref()
+        .and_then(|c| c.get("strings"))
+        .and_then(Value::as_object);
+
+    let mut by_id: BTreeMap<String, ShellMap> = BTreeMap::new();
+    for map in swbf2_maps(root)
+        .into_iter()
+        .filter(|m| own.contains(m.id.as_str()))
+    {
+        by_id.insert(map.id.clone(), map);
+    }
+
+    for mission in &record.missions {
+        if mission.map.is_empty()
+            || mission.era.is_empty()
+            || !bfe_family::swbf2::valid_era(&mission.era)
+            || mission.mode.is_empty()
+        {
+            continue;
+        }
+        let allowed = match playable {
+            Some(set) => set.contains(&mission.id),
+            None => shared
+                .join("maps")
+                .join(&mission.map)
+                .join("scripts")
+                .join(format!("{}-{}.json", mission.era, mission.mode))
+                .is_file(),
+        };
+        if !allowed {
+            continue;
+        }
+        let entry = by_id.entry(mission.map.clone()).or_insert_with(|| {
+            let title = if !mission.map_name.trim().is_empty() {
+                Some(mission.map_name.clone())
+            } else {
+                swbf2_string(strings, &format!("mapname.name.{}", mission.map))
+                    .map(|s| s.to_ascii_uppercase())
+            };
+            ShellMap {
+                family: GameFamily::Swbf2,
+                name: title.clone().unwrap_or_else(|| mission.map.to_ascii_uppercase()),
+                title_resolved: title.is_some(),
+                id: mission.map.clone(),
+                name_key: None,
+                extracted: Some(true),
+                eras: BTreeMap::new(),
+                fly: None,
+                load: None,
+                mod_id: None,
+                mod_name: None,
+                mod_authors: Vec::new(),
+            }
+        });
+        let era_label = if !mission.era_name.trim().is_empty() {
+            mission.era_name.to_ascii_uppercase()
+        } else {
+            swbf2_string(strings, &format!("common.era.{}", mission.era))
+                .unwrap_or(&mission.era)
+                .to_ascii_uppercase()
+        };
+        let era_info = entry.eras.entry(mission.era.clone()).or_insert_with(|| MapEraInfo {
+            extracted: Some(true),
+            teams: if mission.era == "gcw" {
+                vec!["all".into(), "imp".into()]
+            } else {
+                vec!["rep".into(), "cis".into()]
+            },
+            label: Some(era_label.clone()),
+            ..MapEraInfo::default()
+        });
+        if !era_info.modes.iter().any(|m| m.code == mission.mode) {
+            let mode_label = if !mission.mode_name.trim().is_empty() {
+                mission.mode_name.to_ascii_uppercase()
+            } else {
+                swbf2_string(strings, &swbf2_mode_key(&mission.mode))
+                    .unwrap_or(&mission.mode)
+                    .to_ascii_uppercase()
+            };
+            era_info.modes.push(MapMode {
+                code: mission.mode.clone(),
+                label: mode_label,
+            });
+        }
+    }
+
+    let mut out = Vec::with_capacity(by_id.len());
+    for mut map in by_id.into_values() {
+        if let Some(mission) = record
+            .missions
+            .iter()
+            .find(|m| m.map == map.id && !m.map_name.trim().is_empty())
+        {
+            map.name = mission.map_name_key.as_deref()
+                .and_then(|key| labels.localized(key))
+                .unwrap_or(&mission.map_name).to_owned();
+            map.title_resolved = true;
+        }
+        for (era_code, era_info) in &mut map.eras {
+            if let Some(m) = record
+                .missions
+                .iter()
+                .find(|m| m.map == map.id && &m.era == era_code && !m.era_name.trim().is_empty())
+            {
+                // An add-on can rename a standard era or mode for just this map.
+                // Keep the shared translation only when the receipt fell back to a code.
+                if !m.era_name.eq_ignore_ascii_case(era_code) {
+                    era_info.label = Some(m.era_name.to_ascii_uppercase());
+                }
+            }
+            for mode in &mut era_info.modes {
+                if let Some(m) = record.missions.iter().find(|m| {
+                    m.map == map.id
+                        && &m.era == era_code
+                        && m.mode == mode.code
+                        && !m.mode_name.trim().is_empty()
+                }) {
+                    if !m.mode_name.eq_ignore_ascii_case(&mode.code) {
+                        mode.label = m.mode_name.to_ascii_uppercase();
+                    }
+                }
+            }
+            era_info
+                .modes
+                .sort_by(|a, b| a.label.cmp(&b.label).then(a.code.cmp(&b.code)));
+        }
+        map.mod_id = Some(record.id.clone());
+        map.mod_name = Some(record.name.clone());
+        map.mod_authors = record.authors.clone();
+        out.push(map);
+    }
+    out
+}
+
+/// Adds the maps, eras, and modes of the enabled, prepared mods under `mods_dir`
+/// for `profile` (docs/mods-internals.md) to `data`: each read from its mod's own
+/// content root in load order, named and credited from the mod's record, with the
+/// missions the mod offers playable. Eras and modes targeting a map of the library
+/// are merged by `(game, map, era, mode)` so add-on packs extending stock maps appear
+/// in Instant Action. A new map two mods offer is the last one's in load order, eras
+/// and modes too: the battle plays that mod's files of it whole (matching
+/// `battle_content_root`), so the earlier mod's missions of it are not listed.
+/// Nothing changes with no mod installed or "Classic only" on.
+pub fn add_mod_maps(data: &mut ShellData, mods_dir: &Path, profile: Option<&str>) {
+    for record in bfe_content::mods::enabled_prepared(mods_dir, GameFamily::Swbf1, profile) {
         let Some(root) = record.active_prepared_dir(mods_dir) else { continue };
         let own: std::collections::BTreeSet<&str> = record.missions.iter().map(|m| m.map.as_str()).collect();
         let Ok(bytes) = bfe_content::files::read_file(&root.join("common/shell/shell.json"), 64 * 1024 * 1024) else {
@@ -1423,38 +1651,177 @@ pub fn add_mod_maps(data: &mut ShellData, mods_dir: &Path) {
         let Ok(shell) = serde_json::from_slice::<Value>(&bytes) else { continue };
         let maps = read_maps(shell.get("maps"), &data.strings);
         for mut map in maps.into_iter().filter(|m| m.family == GameFamily::Swbf1 && own.contains(m.id.as_str())) {
-            if data.maps.iter().any(|m| m.family == map.family && m.id == map.id) {
-                continue;
-            }
             map.mod_id = Some(record.id.clone());
             map.mod_name = Some(record.name.clone());
             map.mod_authors = record.authors.clone();
-            data.maps.push(map);
+            if let Some(existing) = data
+                .maps
+                .iter_mut()
+                .find(|m| m.family == map.family && m.id == map.id)
+            {
+                if existing.mod_id.is_none() {
+                    merge_swbf1_eras(&mut existing.eras, map.eras);
+                } else {
+                    existing.eras = map.eras;
+                    existing.name = map.name;
+                    existing.title_resolved = map.title_resolved;
+                    existing.name_key = map.name_key;
+                    existing.fly = map.fly;
+                    existing.load = map.load;
+                    existing.mod_id = map.mod_id;
+                    existing.mod_name = map.mod_name;
+                    existing.mod_authors = map.mod_authors;
+                }
+            } else {
+                data.maps.push(map);
+            }
         }
     }
-    for record in bfe_content::mods::enabled_prepared(mods_dir, GameFamily::Swbf2, None) {
+    // The missions each mod's new maps made playable, so a later mod offering the same map
+    // takes them out with the earlier mod's eras.
+    let mut playable_of_new_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for record in bfe_content::mods::enabled_prepared(mods_dir, GameFamily::Swbf2, profile) {
         let Some(root) = record.active_prepared_dir(mods_dir) else { continue };
-        let own: std::collections::BTreeSet<&str> = record.missions.iter().map(|m| m.map.as_str()).collect();
-        for mut map in swbf2_maps(&root).into_iter().filter(|m| own.contains(m.id.as_str())) {
-            if data.maps.iter().any(|m| m.family == map.family && m.id == map.id) {
-                continue;
+        let dir = swbf2_dir(&root);
+        let library = data.later_library.as_deref().unwrap_or(&dir);
+        let lists = bfe_content_native::missions::lists(&dir, library).unwrap_or_default();
+        let playable = lists.instant.iter().chain(&lists.hosted).cloned().collect();
+        let locale = bfe_render::hud_model2::catalog::message_locale().unwrap_or_default();
+        let labels = bfe_render::hud_model2::catalog::Catalog::open_languages(&dir, &locale).unwrap_or_default();
+        let incoming = swbf2_mod_maps_for_record(&record, &root, Some(&playable), &labels);
+        let mut mod_owned_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut touched_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for map in incoming {
+            touched_ids.insert(map.id.clone());
+            if let Some(existing) = data
+                .maps
+                .iter_mut()
+                .find(|m| m.family == map.family && m.id == map.id)
+            {
+                if existing.mod_id.is_none() {
+                    merge_swbf2_eras(&mut existing.eras, map.eras);
+                } else {
+                    if let Some(earlier) = playable_of_new_map.remove(&map.id) {
+                        for listed in [&mut data.later_playable, &mut data.later_online].into_iter().flatten() {
+                            for mission in &earlier {
+                                listed.remove(mission);
+                            }
+                        }
+                    }
+                    existing.eras = map.eras;
+                    mod_owned_ids.insert(map.id.clone());
+                    existing.name = map.name;
+                    existing.title_resolved = map.title_resolved;
+                    existing.mod_id = map.mod_id;
+                    existing.mod_name = map.mod_name;
+                    existing.mod_authors = map.mod_authors;
+                }
+            } else {
+                mod_owned_ids.insert(map.id.clone());
+                data.maps.push(map);
             }
-            if let Some(mission) = record.missions.iter().find(|m| m.map == map.id && !m.map_name.trim().is_empty()) {
-                map.name = mission.map_name.clone();
-                map.title_resolved = true;
-            }
-            map.mod_id = Some(record.id.clone());
-            map.mod_name = Some(record.name.clone());
-            map.mod_authors = record.authors.clone();
-            data.maps.push(map);
         }
-        let offered = record.missions.iter().map(|m| m.id.clone());
-        let playable = swbf2_playable(&root).unwrap_or_default();
-        data.later_playable.get_or_insert_with(Default::default).extend(offered.filter(|id| playable.contains(id)));
+        if !touched_ids.is_empty() {
+            let touched_maps: Vec<ShellMap> = data
+                .maps
+                .iter()
+                .filter(|m| m.family == GameFamily::Swbf2 && touched_ids.contains(&m.id))
+                .cloned()
+                .collect();
+            let texts = swbf2_texts(&root, &touched_maps);
+            for (k, v) in texts.maps {
+                if mod_owned_ids.contains(&k) {
+                    data.later_texts.maps.insert(k, v);
+                } else {
+                    data.later_texts.maps.entry(k).or_insert(v);
+                }
+            }
+            for (k, v) in texts.modes {
+                data.later_texts.modes.insert(k, v);
+            }
+            let pics = swbf2_pictures(&root);
+            let resolved = map_pictures_from(&root, &root, &touched_maps, &pics);
+            for id in &mod_owned_ids {
+                data.later_texts.map_colors.remove(id);
+                if !pics.contains_key(id) {
+                    data.swbf2_pictures.remove(id);
+                }
+                let pic_key = format!("swbf2/{id}");
+                if !resolved.contains_key(&pic_key) {
+                    data.map_pictures.remove(&pic_key);
+                }
+            }
+            for (k, v) in pics {
+                if mod_owned_ids.contains(&k) {
+                    data.swbf2_pictures.insert(k, v);
+                } else {
+                    data.swbf2_pictures.entry(k).or_insert(v);
+                }
+            }
+            for (k, v) in resolved {
+                if k.strip_prefix("swbf2/")
+                    .is_some_and(|id| mod_owned_ids.contains(id))
+                {
+                    data.map_pictures.insert(k, v);
+                } else {
+                    data.map_pictures.entry(k).or_insert(v);
+                }
+            }
+        }
+        let instant = data.later_playable.get_or_insert_with(Default::default);
+        let hosted = data.later_online.get_or_insert_with(Default::default);
+        for mission in &record.missions {
+            instant.remove(&mission.id);
+            hosted.remove(&mission.id);
+            data.later_texts.mission_help.remove(&mission.id);
+            if let Some(raw) = mission.mode_description.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                let text = labels.localized(raw).or_else(|| (!raw.starts_with("modename.")).then_some(raw));
+                if let Some(text) = text {
+                    data.later_texts.mission_help.insert(mission.id.clone(), split_description(text).1);
+                }
+            }
+            if lists.instant.contains(&mission.id) {
+                instant.insert(mission.id.clone());
+            }
+            if lists.hosted.contains(&mission.id) {
+                hosted.insert(mission.id.clone());
+            }
+            if mod_owned_ids.contains(&mission.map) {
+                if let Some(colors) = mission.map_color {
+                    let names = data.later_texts.map_colors.entry(mission.map.clone()).or_default();
+                    names.instant = names.instant.or(colors.instant);
+                    names.hosted = names.hosted.or(colors.hosted);
+                }
+                playable_of_new_map.entry(mission.map.clone()).or_default().push(mission.id.clone());
+            }
+        }
     }
 }
 
-/// Prepared Battlefront II missions available in the Instant Action and host menus.
+fn set_missions(data: &mut ShellData, root: &Path, library: &Path) {
+    let root = swbf2_dir(root);
+    let library = swbf2_dir(library);
+    let lists = bfe_content_native::missions::lists(&root, &library).or_else(|| {
+        if root != library {
+            if let Some(lists) = bfe_content_native::missions::lists(&library, &library) {
+                return Some(lists);
+            }
+        }
+        let maps = data.maps.iter().filter(|map| map.family == GameFamily::Swbf2);
+        let mut ids = maps.flat_map(|map| map.eras.iter().flat_map(move |(era, info)| {
+            info.modes.iter().map(move |mode| format!("swbf2/{}:{era}:{}", map.id, mode.code))
+        })).peekable();
+        ids.peek()?;
+        Some(bfe_content_native::missions::legacy_lists(&root, &library, ids))
+    });
+    if let Some(lists) = lists {
+        data.later_library = Some(library);
+        data.later_playable = Some(lists.instant.into_iter().collect());
+        data.later_online = Some(lists.hosted.into_iter().collect());
+    }
+}
+
+/// Prepared Battlefront II missions available in Instant Action.
 pub fn swbf2_playable(content_dir: &Path) -> Option<std::collections::BTreeSet<String>> {
     Some(bfe_content_native::missions::playable(&swbf2_dir(content_dir))?.into_iter().collect())
 }
@@ -1473,7 +1840,7 @@ pub fn try_load_shell_data_from_dir(content_dir: &Path) -> Result<ShellData, Str
     let mut data = read_shell_data(Some(&shell), Some(&common), Some(&raster));
     data.maps.extend(swbf2_maps(content_dir));
     data.later_texts = swbf2_texts(content_dir, &data.maps);
-    data.later_playable = swbf2_playable(content_dir);
+    set_missions(&mut data, content_dir, content_dir);
     data.swbf2_pictures = swbf2_pictures(content_dir);
     data.map_pictures = map_pictures(content_dir, &data.maps, &data.swbf2_pictures);
     Ok(data)
@@ -1508,11 +1875,15 @@ pub fn load_shell_data_from_roots(
     let mut data = read_shell_data(shell.as_ref(), common.as_ref(), raster.as_ref());
     data.maps.extend(swbf2_maps_from(base_content_dir, swbf2_root));
     data.later_texts = swbf2_texts(swbf2_root, &data.maps);
-    data.later_playable = swbf2_playable(swbf2_root);
+    set_missions(&mut data, swbf2_root, base_content_dir);
     data.swbf2_pictures = swbf2_pictures(swbf2_root);
     data.map_pictures = map_pictures_from(swbf1_dir, swbf2_root, &data.maps, &data.swbf2_pictures);
     data
 }
+
+#[cfg(test)]
+#[path = "../../bfe-content-native/tests/common/mission.rs"]
+mod fixture;
 
 #[cfg(test)]
 mod tests {
@@ -1536,7 +1907,7 @@ mod tests {
         std::fs::write(mods.join("quarry/bfe-mod.json"), record.to_string()).unwrap();
         std::fs::write(mods.join("state.json"), r#"{"enabled":["quarry"]}"#).unwrap();
         let mut data = ShellData::default();
-        add_mod_maps(&mut data, &mods);
+        add_mod_maps(&mut data, &mods, None);
         assert_eq!(data.maps.len(), 1, "only the mod's own maps");
         let map = &data.maps[0];
         assert_eq!((map.family, map.id.as_str(), map.name.as_str()), (GameFamily::Swbf1, "qq1", "QUARRY: CITY"));
@@ -1558,27 +1929,301 @@ mod tests {
         };
         write("common/shell/load2.json", "{}");
         write("maps/qq1/map.json", "{}");
-        write("maps/qq1/scripts/cw-con.json", "{}");
-        write("missions.json", r#"{"version":2,"missions":[{"id":"swbf2/qq1:cw:con","map":"qq1","era":"cw","mode":"con","script":"qq1c_con","prepared":true}]}"#);
+        fixture::write(&game, "qq1", "cw", "con", "qq1c_con");
+        write("missions.json", r#"{"version":2,"missions":[{"id":"swbf2/qq1:cw:con","map":"qq1","era":"cw","mode":"con","script":"qq1c_con","prepared":true,"online":true}]}"#);
         let record = json!({"id": "glade", "name": "Glade Pack", "authors": ["Invented Author"], "game": "swbf2",
             "preparedGeneration": 14, "missions": [{"id": "swbf2/qq1:cw:con", "map": "qq1", "mapName": "Glade Ridge",
+            "mapColor": {"instant": {"modLevel": true, "rgb": [255, 0, null]},
+                         "hosted": {"modLevel": false, "rgb": [null, 30, 70]}},
             "era": "cw", "mode": "con", "script": "qq1c_con"}]});
         std::fs::write(mods.join("glade/bfe-mod.json"), record.to_string()).unwrap();
         let mut data = ShellData::default();
-        add_mod_maps(&mut data, &mods);
+        add_mod_maps(&mut data, &mods, None);
         assert!(data.maps.is_empty(), "installed but not enabled: nothing listed");
         std::fs::write(mods.join("state.json"), r#"{"enabled":["glade"]}"#).unwrap();
-        add_mod_maps(&mut data, &mods);
+        add_mod_maps(&mut data, &mods, None);
         assert_eq!(data.maps.len(), 1);
         let map = &data.maps[0];
         assert_eq!((map.id.as_str(), map.name.as_str()), ("qq1", "Glade Ridge"));
         assert_eq!((map.mod_id.as_deref(), map.mod_name.as_deref()), (Some("glade"), Some("Glade Pack")));
         assert_eq!(map.mod_authors, vec!["Invented Author".to_string()]);
         assert!(data.later_playable.as_ref().unwrap().contains("swbf2/qq1:cw:con"));
+        assert!(data.later_online.as_ref().unwrap().contains("swbf2/qq1:cw:con"));
+        use crate::screens::picker::{host_maps_of, maps_of};
+        for (choice, instant, hosted) in [("off", [255, 128, 0], [255; 3]), ("on", [255, 0, 0], [255, 30, 70])] {
+            write("mod-options.json", &json!({"mods":{"interface":{"choices":{"custom-map-color":choice}}}}).to_string());
+            let mut menu = ShellData {
+                later_texts: swbf2_texts(&mods.join("glade/prepared/14"), &[]),
+                ..Default::default()
+            };
+            add_mod_maps(&mut menu, &mods, None);
+            assert_eq!(maps_of(&menu, GameFamily::Swbf2)[0].label_color, Some(instant));
+            assert_eq!(host_maps_of(&menu, GameFamily::Swbf2)[0].label_color, Some(hosted));
+        }
         std::fs::write(mods.join("state.json"), r#"{"enabled":["glade"],"classicOnly":true}"#).unwrap();
         let mut classic = ShellData::default();
-        add_mod_maps(&mut classic, &mods);
+        add_mod_maps(&mut classic, &mods, None);
         assert!(classic.maps.is_empty() && classic.later_playable.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_mods_offering_one_new_map_list_the_later_mods_eras_and_modes_only() {
+        let root = std::env::temp_dir().join(format!("bfe-shell-new-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        // A 2005 mod offering new map zz1 with `missions` as (era, mode, playable in its own folder).
+        let add_2005 = |id: &str, name: &str, missions: &[(&str, &str, bool)]| {
+            let game = mods.join(id).join("prepared/14/swbf2/.content");
+            let write = |rel: &str, body: &str| {
+                let path = game.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, body).unwrap();
+            };
+            write("common/shell/load2.json", "{}");
+            write("maps/zz1/map.json", "{}");
+            let mut listed = Vec::new();
+            let mut offered = Vec::new();
+            for (era, mode, playable) in missions {
+                let mission = format!("swbf2/zz1:{era}:{mode}");
+                if *playable {
+                    fixture::write(&game, "zz1", era, mode, &format!("zz1{era}_{mode}"));
+                }
+                listed.push(json!({"id": mission, "map": "zz1", "era": era, "mode": mode,
+                    "script": format!("zz1{era}_{mode}"), "prepared": playable}));
+                offered.push(json!({"id": mission, "map": "zz1", "mapName": name, "era": era, "mode": mode,
+                    "script": format!("zz1{era}_{mode}")}));
+            }
+            write("missions.json", &json!({"version": 2, "missions": listed}).to_string());
+            let record = json!({"id": id, "name": name, "authors": ["Invented Author"], "game": "swbf2",
+                "preparedGeneration": 14, "missions": offered});
+            std::fs::write(mods.join(id).join("bfe-mod.json"), record.to_string()).unwrap();
+        };
+        add_2005("glade", "Glade Ridge", &[("cw", "con", true), ("cw", "ctf", true), ("gcw", "con", true)]);
+        add_2005("grove", "Grove Ridge", &[("gcw", "con", true), ("gcw", "ctf", false)]);
+        std::fs::write(mods.join("state.json"), r#"{"enabled":["glade","grove"]}"#).unwrap();
+        let mut data = ShellData::default();
+        add_mod_maps(&mut data, &mods, None);
+        assert_eq!(data.maps.len(), 1);
+        let map = &data.maps[0];
+        assert_eq!((map.name.as_str(), map.mod_id.as_deref()), ("Grove Ridge", Some("grove")));
+        // The battle plays the later mod's files of zz1 whole: the earlier mod's eras and modes
+        // are not listed under its name.
+        let listed: Vec<(String, Vec<String>)> = map
+            .eras
+            .iter()
+            .map(|(era, info)| (era.clone(), info.modes.iter().map(|m| m.code.clone()).collect()))
+            .collect();
+        assert_eq!(listed, vec![("gcw".to_string(), vec!["con".to_string()])]);
+        let playable = data.later_playable.as_ref().unwrap();
+        assert!(playable.contains("swbf2/zz1:gcw:con"));
+        assert!(
+            !playable.contains("swbf2/zz1:cw:con") && !playable.contains("swbf2/zz1:cw:ctf"),
+            "the earlier mod's missions of the map are not playable: {playable:?}"
+        );
+
+        // The same in the 2004 list.
+        let catalog = |eras: Value| json!({"maps": [{"id": "zz2", "name": "ZZ2", "extracted": true, "eras": eras}]});
+        let add_2004 = |id: &str, name: &str, eras: Value, missions: Value| {
+            let shell = mods.join(id).join("prepared/16/common/shell/shell.json");
+            std::fs::create_dir_all(shell.parent().unwrap()).unwrap();
+            std::fs::write(&shell, catalog(eras).to_string()).unwrap();
+            let record = json!({"id": id, "name": name, "authors": ["Invented Author"], "game": "swbf1",
+                "preparedGeneration": 16, "missions": missions});
+            std::fs::write(mods.join(id).join("bfe-mod.json"), record.to_string()).unwrap();
+        };
+        add_2004(
+            "dune",
+            "Dune One",
+            json!({"cw": {"teams": ["rep", "cis"], "attacker": 1, "mission": "zz2c", "extracted": true},
+                "gcw": {"teams": ["all", "imp"], "attacker": 1, "mission": "zz2g", "extracted": true}}),
+            json!([{"id": "swbf1/zz2:cw:conquest", "map": "zz2", "mapName": "ZZ2", "era": "cw", "mode": "conquest", "script": "zz2c"},
+                {"id": "swbf1/zz2:gcw:conquest", "map": "zz2", "mapName": "ZZ2", "era": "gcw", "mode": "conquest", "script": "zz2g"}]),
+        );
+        add_2004(
+            "dusk",
+            "Dusk Two",
+            json!({"gcw": {"teams": ["all", "imp"], "attacker": 2, "mission": "zz2g", "extracted": true}}),
+            json!([{"id": "swbf1/zz2:gcw:conquest", "map": "zz2", "mapName": "ZZ2", "era": "gcw", "mode": "conquest", "script": "zz2g"}]),
+        );
+        std::fs::write(mods.join("state.json"), r#"{"enabled":["dune","dusk"]}"#).unwrap();
+        let mut data = ShellData::default();
+        add_mod_maps(&mut data, &mods, None);
+        let map = data.maps.iter().find(|m| m.id == "zz2").unwrap();
+        assert_eq!(map.mod_id.as_deref(), Some("dusk"));
+        assert_eq!(map.eras.keys().collect::<Vec<_>>(), vec!["gcw"], "only the later mod's eras");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_invented_addon_adds_a_new_era_and_mode_to_stock_cor1() {
+        let root = std::env::temp_dir().join(format!("bfe-shell-stock-cor1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+
+        // Seed stock cor1 with Clone Wars and Galactic Civil War Conquest.
+        let mut stock_eras = BTreeMap::new();
+        stock_eras.insert("cw".to_string(), MapEraInfo {
+            extracted: Some(true),
+            teams: vec!["rep".into(), "cis".into()],
+            label: Some("CLONE WARS".into()),
+            modes: vec![MapMode { code: "con".into(), label: "CONQUEST".into() }],
+            ..MapEraInfo::default()
+        });
+        stock_eras.insert("gcw".to_string(), MapEraInfo {
+            extracted: Some(true),
+            teams: vec!["all".into(), "imp".into()],
+            label: Some("GALACTIC CIVIL WAR".into()),
+            modes: vec![MapMode { code: "con".into(), label: "CONQUEST".into() }],
+            ..MapEraInfo::default()
+        });
+        let mut data = ShellData::default();
+        data.maps.push(ShellMap {
+            family: GameFamily::Swbf2,
+            id: "cor1".into(),
+            name: "CORUSCANT: JEDI TEMPLE".into(),
+            title_resolved: true,
+            name_key: None,
+            extracted: Some(true),
+            eras: stock_eras,
+            fly: None,
+            load: None,
+            mod_id: None,
+            mod_name: None,
+            mod_authors: Vec::new(),
+        });
+
+        // Invented add-on adds era "k" (Old Republic) and mode "eli" (Hero Assault) on stock cor1,
+        // without duplicating stock map.json or load2.json.
+        let game = mods.join("ancient-eras/prepared/14/swbf2/.content");
+        std::fs::create_dir_all(game.join("maps/cor1/scripts")).unwrap();
+        fixture::write(&game, "cor1", "k", "con", "cor1k_con");
+        fixture::write(&game, "cor1", "gcw", "eli", "cor1g_eli");
+        std::fs::remove_file(game.join("maps/cor1/map.json")).unwrap();
+        std::fs::write(
+            game.join("missions.json"),
+            r#"{"version":2,"missions":[
+                {"id":"swbf2/cor1:k:con","map":"cor1","era":"k","mode":"con","script":"cor1k_con","plays":true},
+                {"id":"swbf2/cor1:gcw:eli","map":"cor1","era":"gcw","mode":"eli","script":"cor1g_eli","plays":true}
+            ]}"#,
+        ).unwrap();
+        let record = json!({
+            "id": "ancient-eras",
+            "name": "Ancient Eras Pack",
+            "authors": ["Invented Author"],
+            "game": "swbf2",
+            "preparedGeneration": 14,
+            "missions": [
+                {"id": "swbf2/cor1:k:con", "map": "cor1", "mapName": "Coruscant", "era": "k", "eraName": "Old Republic", "mode": "con", "modeName": "Conquest", "script": "cor1k_con"},
+                {"id": "swbf2/cor1:gcw:eli", "map": "cor1", "mapName": "Coruscant", "era": "gcw", "eraName": "Galactic Civil War", "mode": "eli", "modeName": "Hero Assault", "script": "cor1g_eli"}
+            ]
+        });
+        std::fs::write(mods.join("ancient-eras/bfe-mod.json"), record.to_string()).unwrap();
+        std::fs::write(mods.join("state.json"), r#"{"enabled":["ancient-eras"]}"#).unwrap();
+
+        add_mod_maps(&mut data, &mods, None);
+        assert_eq!(data.maps.len(), 1, "merged into stock cor1 rather than duplicating");
+        let cor1 = &data.maps[0];
+        assert_eq!(cor1.name, "CORUSCANT: JEDI TEMPLE");
+        assert!(cor1.mod_id.is_none(), "stock map stays stock while gaining mod eras/modes");
+        assert!(cor1.eras.contains_key("cw"));
+        let k = cor1.eras.get("k").expect("new era k added to stock cor1");
+        assert_eq!(k.label.as_deref(), Some("OLD REPUBLIC"));
+        assert_eq!(k.modes, vec![MapMode { code: "con".into(), label: "CONQUEST".into() }]);
+        let gcw_modes: Vec<&str> = cor1.eras["gcw"].modes.iter().map(|m| m.code.as_str()).collect();
+        assert_eq!(gcw_modes, vec!["con", "eli"]);
+        let playable = data.later_playable.as_ref().unwrap();
+        assert!(playable.contains("swbf2/cor1:k:con"));
+        assert!(playable.contains("swbf2/cor1:gcw:eli"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn later_mod_in_load_order_wins_id_clashes_and_profile_is_honoured() {
+        let root = std::env::temp_dir().join(format!("bfe-shell-clash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        let make_mod = |id: &str, name: &str, author: &str, map_name: &str, pic: &str, mode_name: &str, extra_mode: &str| {
+            let game = mods.join(format!("{id}/prepared/14/swbf2/.content"));
+            std::fs::create_dir_all(game.join("maps/qq1/scripts")).unwrap();
+            std::fs::create_dir_all(game.join("common/shell/load")).unwrap();
+            std::fs::write(game.join("maps/qq1/map.json"), "{}").unwrap();
+            std::fs::write(game.join("maps/qq1/scripts/cw-con.json"), "{}").unwrap();
+            std::fs::write(game.join(format!("maps/qq1/scripts/cw-{extra_mode}.json")), "{}").unwrap();
+            std::fs::write(game.join(format!("common/shell/{pic}")), b"img").unwrap();
+            // Shared strings are present on prepared add-on roots. A map-specific
+            // name still wins, while a bare mode code keeps its translation.
+            let strings = json!({
+                (bfe_content::zero_hash::fnv1a_hex("modename.name.con")): "Conquest",
+                (bfe_content::zero_hash::fnv1a_hex("modename.name.hunt")): "Hunting",
+                (bfe_content::zero_hash::fnv1a_hex("common.era.cw")): "Standard Era",
+            });
+            std::fs::write(game.join("common/common.json"), json!({"strings": strings}).to_string()).unwrap();
+            std::fs::write(
+                game.join("common/shell/load2.json"),
+                json!({"maps": {"qq1": {"pictures": [pic]}}}).to_string(),
+            ).unwrap();
+            std::fs::write(
+                game.join("missions.json"),
+                json!({"version": 2, "missions": [
+                    {"id": "swbf2/qq1:cw:con", "map": "qq1", "era": "cw", "mode": "con", "script": "qq1c_con", "plays": true},
+                    {"id": format!("swbf2/qq1:cw:{extra_mode}"), "map": "qq1", "era": "cw", "mode": extra_mode, "script": format!("qq1c_{extra_mode}"), "plays": true}
+                ]}).to_string(),
+            ).unwrap();
+            let record = json!({
+                "id": id,
+                "name": name,
+                "authors": [author],
+                "game": "swbf2",
+                "preparedGeneration": 14,
+                "missions": [
+                    {"id": "swbf2/qq1:cw:con", "map": "qq1", "mapName": map_name, "era": "cw", "eraName": "Clone Wars", "mode": "con", "modeName": mode_name, "script": "qq1c_con"},
+                    {"id": format!("swbf2/qq1:cw:{extra_mode}"), "map": "qq1", "mapName": map_name, "era": "cw", "eraName": "Clone Wars", "mode": extra_mode, "modeName": extra_mode, "script": format!("qq1c_{extra_mode}")}
+                ]
+            });
+            std::fs::write(mods.join(format!("{id}/bfe-mod.json")), record.to_string()).unwrap();
+        };
+        make_mod("pack-first", "First Pack", "Author A", "Alpha Valley", "load/a.png", "First Con", "ctf");
+        make_mod("pack-second", "Second Pack", "Author B", "Beta Canyon", "load/b.png", "Second Con", "hunt");
+        std::fs::write(
+            mods.join("state.json"),
+            json!({
+                "enabled": ["pack-first", "pack-second"],
+                "profiles": {
+                    "amber": { "enabled": ["pack-second", "pack-first"], "classicOnly": false },
+                    "classic": { "enabled": ["pack-first"], "classicOnly": true }
+                }
+            }).to_string(),
+        ).unwrap();
+
+        // Default profile: pack-second is last in load order, so pack-second wins title, credit, picture and modes (its map plays whole).
+        let mut data = ShellData::default();
+        add_mod_maps(&mut data, &mods, None);
+        assert_eq!(data.maps.len(), 1);
+        let qq1 = &data.maps[0];
+        assert_eq!((qq1.name.as_str(), qq1.mod_id.as_deref()), ("Beta Canyon", Some("pack-second")));
+        assert_eq!(qq1.mod_authors, vec!["Author B".to_string()]);
+        assert_eq!(data.swbf2_pictures.get("qq1").map(String::as_str), Some("common/shell/load/b.png"));
+        assert!(data.map_pictures.get("swbf2/qq1").is_some_and(|p| p.ends_with("common/shell/load/b.png")));
+        let con = qq1.eras["cw"].modes.iter().find(|m| m.code == "con").unwrap();
+        assert_eq!(con.label, "SECOND CON");
+        assert_eq!(qq1.eras["cw"].label.as_deref(), Some("CLONE WARS"));
+        assert_eq!(qq1.eras["cw"].modes.iter().find(|m| m.code == "hunt").unwrap().label, "HUNTING");
+        let codes: Vec<&str> = qq1.eras["cw"].modes.iter().map(|m| m.code.as_str()).collect();
+        assert!(codes.contains(&"hunt") && !codes.contains(&"ctf"), "only the later mod's modes: {codes:?}");
+
+        // Profile "amber" reverses load order: pack-first is last and wins.
+        let mut amber = ShellData::default();
+        add_mod_maps(&mut amber, &mods, Some("amber"));
+        assert_eq!((amber.maps[0].name.as_str(), amber.maps[0].mod_id.as_deref()), ("Alpha Valley", Some("pack-first")));
+        assert_eq!(amber.swbf2_pictures.get("qq1").map(String::as_str), Some("common/shell/load/a.png"));
+        assert!(amber.map_pictures.get("swbf2/qq1").is_some_and(|p| p.ends_with("common/shell/load/a.png")));
+
+        // Profile "classic" has classicOnly=true: nothing added.
+        let mut classic = ShellData::default();
+        add_mod_maps(&mut classic, &mods, Some("classic"));
+        assert!(classic.maps.is_empty());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1598,6 +2243,9 @@ mod tests {
             { "id": "swbf2/kas2:cw:con", "plays": false, "drawn": true },
             { "id": "swbf2/myg1:cw:con", "plays": true, "drawn": "no" },
         ]}).to_string()).unwrap();
+        for (map, era, mode) in [("dag1", "cw", "con"), ("myg1", "cw", "con"), ("tat2", "gcw", "eli")] {
+            fixture::write(file.parent().unwrap(), map, era, mode, "legacy");
+        }
         let offered: Vec<String> = swbf2_playable(&root).unwrap().into_iter().collect();
         assert_eq!(offered, ["swbf2/dag1:cw:con", "swbf2/myg1:cw:con", "swbf2/tat2:gcw:eli"]);
         let _ = std::fs::remove_dir_all(&root);
@@ -1878,6 +2526,50 @@ mod tests {
         assert_eq!(data.later_texts.maps.get("zz1"), Some(&("Mod Peak".to_string(), "Mod line".to_string())));
         assert!(data.map_pictures.get("swbf2/zz1").is_some_and(|p| p.ends_with("load/mod.png")));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swbf2_maps_from_discovers_overlay_added_maps_and_custom_eras_and_modes() {
+        let root = std::env::temp_dir().join(format!("bfe-shell-v13-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join("base");
+        let ov = root.join("ov");
+        let write = |p: std::path::PathBuf, text: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write(base.join("swbf2/.content/maps/zz1/map.json"), "{}");
+        write(base.join("swbf2/.content/maps/zz1/scripts/cw-con.json"), "{}");
+        write(ov.join("swbf2/.content/common/shell/load2.json"), "{}");
+        // Overlay adds a new mode on zz1, a custom era on zz1, and a brand new map zz2.
+        write(ov.join("swbf2/.content/maps/zz1/scripts/cw-c.json"), "{}");
+        write(ov.join("swbf2/.content/maps/zz1/scripts/k-siege.json"), "{}");
+        write(ov.join("swbf2/.content/maps/zz2/map.json"), "{}");
+        write(ov.join("swbf2/.content/maps/zz2/scripts/gcw-c.json"), "{}");
+        let era_k = bfe_content::zero_hash::fnv1a_hex("common.era.k");
+        let mode_c = bfe_content::zero_hash::fnv1a_hex("modename.name.c");
+        let mode_siege = bfe_content::zero_hash::fnv1a_hex("modename.name.siege");
+        let map2 = bfe_content::zero_hash::fnv1a_hex("mapname.name.zz2");
+        write(
+            ov.join("swbf2/.content/common/common.json"),
+            &json!({"strings": {
+                &era_k: "Old Era",
+                &mode_c: "Campaign",
+                &mode_siege: "Siege",
+                &map2: "New Orbital",
+            }})
+            .to_string(),
+        );
+        let maps = swbf2_maps_from(&base, &ov);
+        let m1 = maps.iter().find(|m| m.id == "zz1").expect("base map");
+        assert!(m1.eras["cw"].modes.iter().any(|m| m.code == "c" && m.label == "CAMPAIGN"));
+        let k = m1.eras.get("k").expect("custom era k");
+        assert_eq!(k.label.as_deref(), Some("OLD ERA"));
+        assert!(k.modes.iter().any(|m| m.code == "siege" && m.label == "SIEGE"));
+        let m2 = maps.iter().find(|m| m.id == "zz2").expect("overlay-added map");
+        assert_eq!(m2.name, "NEW ORBITAL");
+        assert!(m2.eras["gcw"].modes.iter().any(|m| m.code == "c" && m.label == "CAMPAIGN"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

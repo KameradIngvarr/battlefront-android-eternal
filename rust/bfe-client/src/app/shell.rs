@@ -44,7 +44,7 @@ use bfe_shell::{
         draw_loading, draw_loading_screen, ShellFonts, ShellTextures, StageTexture,
     },
     screens::{
-        HostConfig, MultiplayerKind, MultiplayerLaunch, OptionsPageId, PopupState,
+        HostConfig, MultiplayerLaunch, OptionsPageId, PopupState,
         ScreenId, ShellAction, ShellApp,
     },
     version::{AboutInfo, DEFAULT_SIMULATION},
@@ -160,6 +160,9 @@ pub fn host_options_from_shell(cfg: &HostConfig) -> HostOptions {
             conquest_ai_units: s.get("conAiUnits").map(|_| value(s, "conAiUnits").max(0) as u32),
             conquest_timer: Some(value(s, "conTimer").max(0) as u32),
             conquest_reinforcements: Some(value(s, "conReinforcements").max(1) as u32),
+            ctf_ai_units: s.get("ctfAiUnits").map(|_| value(s, "ctfAiUnits").max(0) as u32),
+            ctf_score: s.get("ctfScore").map(|_| value(s, "ctfScore").max(1) as u32),
+            ctf_timer: s.get("ctfTimer").map(|_| value(s, "ctfTimer").max(0) as u32),
             assault_ai_units: s.get("assAiUnits").map(|_| value(s, "assAiUnits").max(0) as u32),
             assault_score: Some(value(s, "assScore").max(1) as u32),
             hunt_timer: Some(value(s, "huntTimer").max(0) as u32),
@@ -233,6 +236,7 @@ type BrowserRefreshMessage = (u64, Result<Vec<ServerEntry>, String>);
 pub struct LiveServerBrowser {
     /// Underlying stateful server list model (`bfe-online`).
     pub inner: ServerBrowser,
+    relay_pings: bfe_online::relay_ping::BrowserPings,
     /// Receiver for the currently in-flight background discovery/list task.
     rx: Option<mpsc::Receiver<BrowserRefreshMessage>>,
     /// Optional explicit `HOST:PORT` target injected from `--server` or `BFE_SERVER_TARGET`.
@@ -252,6 +256,7 @@ impl LiveServerBrowser {
         }
         Self {
             inner,
+            relay_pings: Default::default(),
             rx: None,
             server_target,
             privacy_accepted,
@@ -661,6 +666,57 @@ fn planet_overlay(kind: LoadingScreenKind, planet: &str, word: &str) -> Option<(
     (kind == LoadingScreenKind::PlanetZoom).then(|| (planet.to_owned(), word.to_owned()))
 }
 
+/// Active player profile name for mod state lookup (`None` when blank).
+fn active_mod_profile(settings: &AppSettingsStore) -> Option<&str> {
+    let name = settings.player.profile_name.trim();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The roots the shell reads each game's menus from (`bfe_content::mods::shell_content_root`),
+/// the 2004 game's first, with the holds on those composed for them.
+fn shell_roots(mods_dir: &Path, content_dir: &Path, profile: Option<&str>) -> (PathBuf, PathBuf, Vec<bfe_content::mods::OverlayHold>) {
+    let swbf1 = bfe_content::mods::shell_content_root_held(mods_dir, content_dir, bfe_family::GameFamily::Swbf1, profile);
+    let swbf2 = bfe_content::mods::shell_content_root_held(mods_dir, content_dir, bfe_family::GameFamily::Swbf2, profile);
+    (swbf1.root, swbf2.root, swbf1.hold.into_iter().chain(swbf2.hold).collect())
+}
+
+fn prepared_voice_languages<const N: usize>(family_dir: &Path, codes: [&str; N]) -> [bool; N] {
+    let voices = family_dir.join("audio/voices");
+    codes.map(|code| voices.join(code).join("ready.json").is_file())
+}
+
+
+/// Queue the warning behind the updater or any other open dialog. Returning
+/// from Mods without changing anything should not prompt the player again.
+#[derive(Default)]
+struct ModRefreshNotice {
+    affected: Vec<String>,
+    pending: Option<String>,
+}
+
+impl ModRefreshNotice {
+    fn update(&mut self, affected: Vec<String>) {
+        if affected == self.affected {
+            return;
+        }
+        self.affected = affected;
+        self.pending = self.affected.first().map(|first| {
+            // Mod names are supplied by the package. Keep the notice short enough for a small window.
+            let mut name = first.split_whitespace().collect::<Vec<_>>().join(" ");
+            if let Some((end, _)) = name.char_indices().nth(44) {
+                name.truncate(end);
+                name.push_str("...");
+            }
+            let what = match self.affected.len() {
+                1 => name,
+                2 => format!("{name} and one other mod"),
+                n => format!("{name} and {} other mods", n - 1),
+            };
+            format!("Battlefront II will play in Classic mode until you prepare or turn off {what}. In MODS > INSTALLED, choose PREPARE AGAIN for each mod marked OUT OF DATE. Your settings are saved.")
+        });
+    }
+}
+
 pub struct ShellHost {
     pub(super) replay_browser: Option<super::replay_browser::Browser>,
     /// The mod manager while MODS is open (made when the screen opens, dropped when it closes).
@@ -668,6 +724,7 @@ pub struct ShellHost {
     /// Installed mods at a glance (how many, Classic only), read when content loads and when
     /// the manager closes, so no screen reads the disk per frame.
     pub(super) mod_status: (usize, bool),
+    mod_refresh: ModRefreshNotice,
     /// The map a battle is loading, for its mod's credit on the loading screen.
     pub(super) loading_map: Option<String>,
     /// Said once per server on its loading screen: the player's mods turned off for the session.
@@ -889,6 +946,7 @@ impl ShellHost {
             replay_browser: None,
             mods: None,
             mod_status: (0, false),
+            mod_refresh: ModRefreshNotice::default(),
             loading_map: None,
             session_note: None,
             told_mods_off: std::collections::BTreeSet::new(),
@@ -1067,7 +1125,7 @@ impl ShellHost {
         );
         let mut data = load_shell_data_from_roots(content_dir, &family_dir, &swbf2_root);
         // Enabled mods' maps join the 2005 list under their mods' names (docs/mods-internals.md).
-        bfe_shell::data::add_mod_maps(&mut data, &mods_dir);
+        bfe_shell::data::add_mod_maps(&mut data, &mods_dir, active_mod_profile(settings));
         let mut lib = Library::new(&family_dir, false, 4096, 0)?;
 
         // Deduplicate texture uploads by relative asset URL.
@@ -1212,8 +1270,15 @@ impl ShellHost {
         opt_ctx.has_integrations = true;
         opt_ctx.has_content = true;
         opt_ctx.gpu_renderer = self.gpu_renderer.clone();
+        if data.maps.iter().any(|map| map.family == bfe_family::GameFamily::Swbf1) {
+            opt_ctx.swbf1_voice_languages = Some(prepared_voice_languages(&family_dir, ["en", "de", "fr", "it", "es"]));
+        }
         if bfe_family::GameFamily::Swbf2.is_available() {
             opt_ctx.swbf2_control_strings = super::control_strings::load(&swbf2_root);
+            if data.maps.iter().any(|map| map.family == bfe_family::GameFamily::Swbf2) {
+                let dir = bfe_content::layout::family_dir(&swbf2_root, bfe_family::GameFamily::Swbf2);
+                opt_ctx.swbf2_voice_languages = Some(prepared_voice_languages(&dir, ["de", "fr"]));
+            }
         }
         opt_ctx.strings = data
             .strings
@@ -1268,7 +1333,7 @@ impl ShellHost {
         );
         self.movie_clock = std::time::Instant::now();
         self.app = app;
-        self.read_mod_status(&settings.paths.user_data.join("mods"));
+        self.read_mod_status(&settings.paths.user_data.join("mods"), active_mod_profile(settings));
         self.content_dir = Some(content_dir.to_path_buf());
         self.frames = 0;
         self.content_textures = made.into_inner();
@@ -1402,11 +1467,6 @@ impl ShellHost {
                 self.open_steam_offer(None, false, false);
             } else if let Some(kind) = action.strip_prefix("speaker:") {
                 self.speaker_request = Some(kind.to_string());
-            } else if action == "online" {
-                self.app
-                    .refresh_multiplayer_list(MultiplayerKind::Online, &mut self.browser);
-                self.app
-                    .push_screen(ScreenId::MultiplayerList(MultiplayerKind::Online));
             }
         }
 
@@ -1926,7 +1986,11 @@ impl ShellHost {
     pub fn prepare_frame(&mut self, dt: f64, settings: &AppSettingsStore) {
         self.release_map_load();
         self.loading_overlay = None;
-        if self.browser.poll() || (self.browser_page() && self.page.browser.source.is_none()) {
+        let refreshed = self.browser.poll();
+        let ping_changed = self.browser_page() && self.browser.privacy_accepted
+            && !self.browser.is_refresh_in_flight()
+            && self.browser.relay_pings.poll(&mut self.browser.inner);
+        if refreshed || ping_changed || (self.browser_page() && self.page.browser.source.is_none()) {
             self.sync_page_browser();
         }
         // The menus' clocks and their music's: the silence after a track counts down to the next
@@ -2415,17 +2479,21 @@ impl ShellHost {
     pub(super) fn refresh_mod_maps(&mut self, settings: &AppSettingsStore) {
         let mods_dir = settings.paths.user_data.join("mods");
         self.app.data.maps.retain(|m| m.mod_id.is_none());
-        bfe_shell::data::add_mod_maps(&mut self.app.data, &mods_dir);
+        bfe_shell::data::add_mod_maps(&mut self.app.data, &mods_dir, active_mod_profile(settings));
         self.app.ia_setup_settle();
-        self.read_mod_status(&mods_dir);
+        self.read_mod_status(&mods_dir, active_mod_profile(settings));
     }
 
     /// How many mods are installed, whether Classic only is on, and the credits line of each.
-    pub(super) fn read_mod_status(&mut self, mods_dir: &Path) {
+    pub(super) fn read_mod_status(&mut self, mods_dir: &Path, profile: Option<&str>) {
         let records = bfe_desktop::mods::scan_installed_records(mods_dir).unwrap_or_default();
-        let classic = !records.is_empty()
-            && bfe_desktop::mods::read_mod_state(mods_dir).is_ok_and(|s| s.for_profile(None).classic_only);
-        self.mod_status = (records.len(), classic);
+        let state = bfe_desktop::mods::read_mod_state(mods_dir).unwrap_or_default();
+        let active = state.for_profile(profile);
+        self.mod_status = (records.len(), !records.is_empty() && active.classic_only);
+        self.mod_refresh.update(records.iter()
+            .filter(|record| !active.classic_only && record.needs_swbf2_refresh() && active.enabled.contains(&record.id))
+            .map(|record| if record.name.trim().is_empty() { record.id.clone() } else { record.name.clone() })
+            .collect());
         self.app.mod_credits = records
             .iter()
             .map(|r| {
@@ -2433,6 +2501,16 @@ impl ShellHost {
                 if by.is_empty() { r.name.clone() } else { format!("{}, {by}", r.name) }
             })
             .collect();
+    }
+
+    pub(super) fn show_mod_refresh_notice(&mut self) {
+        if self.app.popup.is_none() && !self.app.profile.editing && !self.is_interface_options_active()
+            && matches!(self.app.current_screen(), ScreenId::Main | ScreenId::InstantAction)
+        {
+            if let Some(message) = self.mod_refresh.pending.take() {
+                self.app.popup = Some(PopupState::Notice { message });
+            }
+        }
     }
 
     /// "<mod> by <authors>" while a mod's map loads; nothing for the game's own maps.
@@ -2448,6 +2526,13 @@ impl ShellHost {
 
     /// A file or folder dropped onto the window in the menus: the mod manager looks at it.
     pub(super) fn drop_mod(&mut self, path: PathBuf, settings: &AppSettingsStore) {
+        // GET AND JOIN waits over the server browser and offers a drop just like Featured.
+        if let Some(mods) = self.mods.as_mut().filter(|m| m.join.is_some()) {
+            if matches!(mods.sheet, Some(super::mods_manager::Sheet::JoinWait)) && mods.waiting.is_some() {
+                mods.inspect_path(path);
+            }
+            return;
+        }
         if !matches!(self.app.current_screen(), ScreenId::Main | ScreenId::Mods) || self.app.popup.is_some() {
             return;
         }
@@ -3328,8 +3413,22 @@ impl ShellHost {
         height: i32,
         rgba: &[u8],
     ) -> Result<glow::Texture, String> {
+        Self::write_rgba(gl, None, width, height, rgba)
+    }
+
+    /// Replace a live HUD atlas in place, or create a new clamped image.
+    pub(super) fn write_rgba(
+        gl: &glow::Context,
+        existing: Option<glow::Texture>,
+        width: i32,
+        height: i32,
+        rgba: &[u8],
+    ) -> Result<glow::Texture, String> {
         unsafe {
-            let tex = gl.create_texture().map_err(|e| e.to_string())?;
+            let tex = match existing {
+                Some(texture) => texture,
+                None => gl.create_texture().map_err(|e| e.to_string())?,
+            };
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.tex_parameter_i32(
@@ -3425,6 +3524,23 @@ impl Drop for ShellHost {
 #[cfg(test)]
 mod multiplayer_form_tests {
     use super::*;
+
+    #[test]
+    fn voice_languages_require_a_marker_for_the_selected_game() {
+        let root = tempfile::tempdir().unwrap();
+        let later = root.path().join("swbf2/.content");
+        let voices = later.join("audio/voices");
+        std::fs::create_dir_all(voices.join("de/ready.json")).unwrap();
+        std::fs::create_dir_all(voices.join("fr")).unwrap();
+        assert_eq!(prepared_voice_languages(&later, ["de", "fr"]), [false, false]);
+        std::fs::write(voices.join("fr/ready.json"), "{}").unwrap();
+        let first = root.path().join("audio/voices/es");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("ready.json"), "{}").unwrap();
+        assert_eq!(prepared_voice_languages(&later, ["de", "fr"]), [false, true]);
+        assert_eq!(prepared_voice_languages(root.path(), ["en", "de", "fr", "it", "es"]), [false, false, false, false, true]);
+    }
+
     #[test]
     fn leaving_a_battle_closes_capture_and_restores_the_shell_options() {
         use bfe_interface::{widgets::WidgetAction, MenuInputEvent, Settings};
@@ -3539,6 +3655,11 @@ mod multiplayer_form_tests {
         assert_eq!((options.mode_rules.conquest_ai_units, options.mode_rules.assault_ai_units), (None, None));
         set(&mut cfg.settings, "assAiUnits", 4);
         assert_eq!(host_options_from_shell(&cfg).mode_rules.assault_ai_units, Some(4));
+        set(&mut cfg.settings, "ctfAiUnits", 9);
+        set(&mut cfg.settings, "ctfScore", 7);
+        set(&mut cfg.settings, "ctfTimer", 3);
+        let flags = host_options_from_shell(&cfg).mode_rules;
+        assert_eq!((flags.ctf_ai_units, flags.ctf_score, flags.ctf_timer), (Some(9), Some(7), Some(3)));
         assert_eq!(options.team_assignment, Some(bfe_desktop::host::TeamAssignment::PlayerSelect));
         assert_eq!(options.ai_difficulty, Some(AiDifficulty::Hard));
         set(&mut cfg.settings, "aiUnits", 0);
@@ -3657,6 +3778,22 @@ fn loading_planet_name(map: &ShellMap, strings: &BTreeMap<String, String>) -> St
 mod loading_overlay_tests {
     use super::*;
     use bfe_shell::data::MapLoad;
+
+    #[test]
+    fn mod_refresh_notice_names_the_mod_once_and_clears_when_the_player_fixes_it() {
+        let mut notice = ModRefreshNotice::default();
+        let mods = vec!["Example\nPatch".to_owned(), "Example Map".to_owned()];
+        notice.update(mods.clone());
+        let message = notice.pending.take().unwrap();
+        assert!(message.contains("Example Patch and one other mod"));
+        assert!(message.contains("Classic mode") && message.contains("PREPARE AGAIN"));
+        notice.update(mods);
+        assert!(notice.pending.is_none());
+        notice.update(vec!["雪".repeat(500)]);
+        assert!(notice.pending.as_ref().unwrap().chars().count() < 250);
+        notice.update(vec![]);
+        assert!(notice.pending.is_none());
+    }
 
     fn shell_map(id: &str, name: &str, mod_id: Option<&str>, planet: Option<&str>) -> ShellMap {
         ShellMap {

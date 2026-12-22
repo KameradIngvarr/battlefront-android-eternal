@@ -13,13 +13,14 @@ use bfe_presentation::{
         cast_ray as ray, vehicle_entry as e, vehicle_entry_output as o, vehicle_frame as f, vehicle_header as h, vehicle_mode as mode,
         vehicle_node as n, vehicle_seat_input as seat, VERSION,
     },
-    network_layout::{net_kind as k, net_record as r},
+    network_layout::{net_kind as k, net_mount_output as mo, net_record as r},
     vehicles::Vehicles,
 };
 use bfe_render::instances as draw;
 use serde_json::{json, Value};
 use three::Matrix4;
 mod tethers;
+mod aircraft_reticle;
 const POOL: usize = 64;
 
 fn touches_triangles(positions: &[f32], indices: &[u32], point: [f64; 3], reach: f64) -> bool {
@@ -49,9 +50,22 @@ pub(super) fn hull_heading(row: &[f64]) -> f64 {
     angles.set_from_quaternion(&three::Quaternion::new(q[0], q[1], q[2], q[3]), Some(three::EulerOrder::YXZ));
     angles.y
 }
-/// A hull record's tilt or roll in radians, from the wire's signed angle code (32767 is a half turn).
+/// Decode a signed mount angle in radians (32767 is a half turn).
 pub(super) fn lean_angle(code: f64) -> f64 {
     code * std::f64::consts::PI / 32767.
+}
+fn seat_aim(row: &[f64], mount: &[f64], seat_no: usize) -> [f64; 2] {
+    // Sampled mount history uses radians. Before the first sample for a
+    // seat, the vehicle row still carries the signed snapshot codes.
+    if mount[mo::VALID] != 0. && seat_no < (mount[mo::SEAT_COUNT] as usize).min(16) {
+        let at = mo::SEAT_ANGLES + seat_no * 2;
+        [mount[at], mount[at + 1]]
+    } else if seat_no < (row[r::SEAT_COUNT] as usize).min(16) {
+        let at = r::SEAT_ANGLES + seat_no * 2;
+        [lean_angle(row[at]), lean_angle(row[at + 1])]
+    } else {
+        [0.; 2]
+    }
 }
 fn array<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, String> {
     serde_json::from_value(v.clone()).map_err(|e| e.to_string())
@@ -78,85 +92,6 @@ pub(super) fn swbf2_unit_pairs(content: &BattleContent, class: &str) -> Option<V
     bfe_content::vehicle_swbf2::unit_property_pairs(&content.content.battle, class)
 }
 
-#[cfg(test)]
-mod heading_tests {
-    use super::*;
-
-    #[test]
-    fn an_empty_corner_of_the_collision_box_cannot_support_an_item() {
-        let xyz = [0., 0., 0., 7., 0., 0., 0., 0., 7.];
-        let faces = [0, 1, 2];
-        assert!(touches_triangles(&xyz, &faces, [1., 0.19, 2.], 0.2));
-        assert!(!touches_triangles(&xyz, &faces, [1., 0.21, 2.], 0.2));
-        assert!(!touches_triangles(&xyz, &faces, [6., 0., 6.], 0.2));
-    }
-
-    #[test]
-    fn passenger_arc_uses_the_published_hull_orientation() {
-        let mut row = [0.; r::STRIDE];
-        let yaw = 3.02_f64;
-        row[r::QUATERNION + 1] = (yaw * 0.5).sin();
-        row[r::QUATERNION + 3] = (yaw * 0.5).cos();
-        assert!((hull_heading(&row) - yaw).abs() < 1e-12);
-        assert_eq!(row[r::YAW], 0.);
-    }
-
-    #[test]
-    fn a_hull_without_a_mount_sample_leans_by_its_decoded_codes() {
-        // A parked Kashyyyk tank's record: tilt code -1617 is about 9 degrees nose down, not -1617 radians
-        // (about 93 degrees once wrapped, which stood it on its tail).
-        assert!((lean_angle(-1617.) - (-0.15503)).abs() < 1e-5);
-        assert!((lean_angle(204.) - 0.019559).abs() < 1e-5);
-        assert_eq!(lean_angle(32767.), std::f64::consts::PI);
-        assert_eq!(lean_angle(0.), 0.);
-    }
-
-    #[test]
-    fn passenger_camera_retains_the_aircraft_root_order() {
-        let yaw = 3.02_f64;
-        let q = three::Quaternion::new(0., (yaw * 0.5).sin(), 0., (yaw * 0.5).cos());
-        assert!((camera_angles(&q, false).y - yaw).abs() < 1e-12);
-        assert!((camera_angles(&q, true).y - (std::f64::consts::PI - yaw)).abs() < 1e-12);
-    }
-
-    #[test]
-    fn swbf2_walker_turret_camera_keys_overlay_without_changing_seat_records() {
-        let force_hash = bfe_content::odf::fnv("ForceMode");
-        let pairs: Vec<(String, String)> = [
-            ("WALKERSECTION", "BODY"),
-            ("ThirdPersonFOV", "60"),
-            ("FirstPersonFOV", "43"),
-            ("WALKERSECTION", "TURRET1"),
-            ("ThirdPersonFOV", "55"),
-            (&force_hash, "1"),
-            ("WALKERSECTION", "TURRET2"),
-            ("ThirdPersonFOV", "55"),
-            ("FirstPersonFOV", "52"),
-            (&force_hash, "1"),
-            ("ChunkSection", "tail"),
-            ("ThirdPersonFOV", "99"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-        let mut class_json = json!({
-            "seats": [
-                {"name": "BODY", "settings": {"ThirdPersonFOV": "60", "FirstPersonFOV": "43", "MaxHealth": "7500"}},
-                {"name": "SEAT2", "settings": {"ThirdPersonFOV": "55", "9d1f5707": "1"}},
-                {"name": "SEAT3", "settings": {"9d1f5707": "1"}}
-            ]
-        });
-        overlay_swbf2_walker_cameras(&pairs, &mut class_json);
-        assert_eq!(class_json["seats"][0]["settings"]["ThirdPersonFOV"], json!("60"));
-        assert_eq!(class_json["seats"][0]["settings"]["FirstPersonFOV"], json!("43"));
-        assert_eq!(class_json["seats"][0]["settings"]["MaxHealth"], json!("7500"));
-        assert_eq!(class_json["seats"][1]["settings"]["ThirdPersonFOV"], json!("55"));
-        assert_eq!(class_json["seats"][1]["settings"]["ForceMode"], json!("1"));
-        assert_eq!(class_json["seats"][2]["settings"]["ThirdPersonFOV"], json!("55"));
-        assert_eq!(class_json["seats"][2]["settings"]["FirstPersonFOV"], json!("52"));
-        assert_eq!(class_json["seats"][2]["settings"]["ForceMode"], json!("1"));
-    }
-}
 // Authored JSON uses floating numbers, whereas rig indices are integral. The
 // numerical builder's resource boundary accepts their exact integer spelling.
 pub(super) fn integers(v: Value) -> Value {
@@ -169,11 +104,47 @@ pub(super) fn integers(v: Value) -> Value {
         v => v,
     }
 }
+struct Rider {
+    clip: Option<String>,
+    anim: Option<String>,
+    nine: bool,
+    protected: bool,
+}
+
+impl Rider {
+    fn new(row: &Value) -> Self {
+        Self {
+            clip: row["clip"].as_str().map(str::to_string),
+            anim: row["anim"].as_str().map(str::to_string),
+            nine: row["ninePose"].as_bool().unwrap_or(false),
+            // Both games' IsPilotExposed reaches the hull rig as shootable.
+            protected: row["shootable"].as_bool() == Some(false),
+        }
+    }
+}
+
+/// Crew behind the canopy disappear with their own exterior hull. An open
+/// gunner on the same vehicle still belongs in the world the pilot sees.
+#[derive(Default)]
+pub(crate) struct Cockpit<'a> {
+    hull: (u32, u32),
+    riders: &'a [Rider],
+}
+
+impl Cockpit<'_> {
+    pub(crate) fn hides(&self, mount: Option<(u32, u32, usize)>) -> bool {
+        mount.is_some_and(|(id, generation, seat)| {
+            self.hull == (id, generation) && self.riders.get(seat).is_some_and(|r| r.protected)
+        })
+    }
+}
+
 // Vehicle constructor output is immutable and shared by its live slots.
 // Rest nodes, inverse binds and seat views belong to this resource, while
 // identity, pose clocks and skin output belong to an admitted replica.
 // Separating them avoids both object construction and class lookup on draw.
 struct Model {
+    class_hash: u32,
     // Each seat's turret node (its sounds' place) and top turn rate, rad/s.
     turret_seats: Vec<(Option<usize>, f64)>,
     rows: Vec<[f64; draw::REC_STRIDE]>,
@@ -185,6 +156,8 @@ struct Model {
     contact: Option<(std::rc::Rc<[f32]>, Box<[u32]>)>,
     flying: bool,
     swbf2_pilot_reticle_y: Option<f64>,
+    classic_gunship: bool,
+    classic_aircraft_weapons: Vec<Option<aircraft_reticle::Weapon>>,
     walking: bool,
     bike: bool,
     max_speed: f64,
@@ -193,7 +166,7 @@ struct Model {
     seats: usize,
     tow_node: Option<usize>,
     has_tow: bool,
-    rider: Vec<(Option<String>, Option<String>, bool)>,
+    rider: Vec<Rider>,
     hover: f64,
     death_span: f64,
     // Its thrust, damage and death effects (VehicleEffects).
@@ -290,7 +263,8 @@ impl Hulls {
             let bones:Vec<_>=nodes[1..1+bone_count].iter().map(|node|{let p=node["pose"].as_array().unwrap();json!({"parent":node["parent"].as_i64().unwrap_or(-1)-1,"position":&p[..3],"quaternion":&p[3..7],"scale":&p[7..10],"bind":[p[3],p[4],p[5],p[6],p[0],p[1],p[2]]})}).collect();
             // A 2005 pack holds no drawn parts (its vehicles' rigs are the
             // presentation's own): their parts are drawn on the template's rig.
-            let (drawn_model, drawn_parts) = bfe_content::content::CraftRig::drawn_parts(&t.name, &t.parts, &content.craft_rigs);
+            let source = t.rig.get("drawModel").and_then(bfe_content::Value::as_str).unwrap_or(&t.name);
+            let (drawn_model, drawn_parts) = bfe_content::content::CraftRig::drawn_parts(source, &t.parts, &content.craft_rigs);
             let parts: Vec<_> = drawn_parts
                 .iter()
                 .map(|p| {
@@ -381,11 +355,7 @@ impl Hulls {
                         }
                     }
                 }
-                rider.push((
-                    v["rider"]["clip"].as_str().map(str::to_string),
-                    v["rider"]["anim"].as_str().map(str::to_string),
-                    v["rider"]["ninePose"].as_bool().unwrap_or(false),
-                ));
+                rider.push(Rider::new(&v["rider"]));
                 seats.push(json!({"turret":v["turret"].as_i64().unwrap_or(0)-1,"up":v["up"],"yawFactor":v["yawFactor"],"pitchFactor":v["pitchFactor"],"weapons":weapons,"muzzles":muzzles,"rider":{"node":v["rider"]["node"].as_i64().unwrap_or(-1),"turnRate":v["turnRate"],"pitchLimits":v["pitchLimits"],"yawLimits":v["yawLimits"],"wrap":v["wrapYaw"]}}));
             }
             let mut rest: Vec<_> = nodes[1 + bone_count..]
@@ -494,15 +464,26 @@ impl Hulls {
             }
             descriptors.push(descriptor);
             let swbf2 = content.content.battle.family == bfe_family::GameFamily::Swbf2;
+            let classic_flight = flying && !swbf2;
+            let classic_gunship = classic_flight
+                && bfe_sim::flight::config::flight_class(defs.names.text(class.name))
+                    == bfe_sim::gen::FlightClass::Transport;
             models.push(Model {
+                classic_gunship,
+                classic_aircraft_weapons: if classic_flight && !classic_gunship {
+                    aircraft_reticle::weapons(defs.names.text(class.name), class, &records, nodes)
+                } else {
+                    Vec::new()
+                },
                 swbf2_pilot_reticle_y: (flying && swbf2)
                     .then(|| super::hud::swbf2_pilot_reticle_y(defs.names.text(class.name))),
                 posed_bounds_joints,
+                class_hash: audio_control::swbf2::zero_hash(defs.names.text(class.name)),
                 turret_seats: records["seats"].as_array().unwrap().iter()
                     .map(|s| (s["view"]["turret"].as_u64().map(|n| n as usize), s["view"]["turnRate"].as_f64().unwrap_or(2.)))
                     .collect(),
                 views: records["seats"].as_array().unwrap().iter().enumerate()
-                    .map(|(seat, s)| super::seat_view::View::new(&s["view"], flying && !swbf2 && seat == 0))
+                    .map(|(seat, s)| super::seat_view::View::new(&s["view"], classic_flight && seat == 0))
                     .collect(),
                 tow_node: records["seats"][1]["view"]["turret"].as_u64()
                     .or_else(|| records["seats"].as_array().unwrap().iter().find_map(|s| s["view"]["turret"].as_u64()))
@@ -612,6 +593,17 @@ impl Hulls {
     // by Vehicles. Camera obstruction, easing, enclosure and field of view
     // remain in that owner. A seat lookup must match both id and generation;
     // resource slot reuse cannot keep another occupant's eye frame.
+    pub(crate) fn cockpit_class(&self, id: u32, generation: u32) -> Option<u32> {
+        let slot = &self.slots[*self.bound.get(&(id, generation))?];
+        Some(self.models[slot.model].class_hash)
+    }
+
+    pub(crate) fn uses_classic_gunship_reticle(&self, receiver: &super::receiver::Receiver) -> bool {
+        receiver.own.mount_kind == k::VEHICLE
+            && receiver.own.mount.and_then(|(id, generation, _)| self.bound.get(&(id, generation)))
+                .is_some_and(|&slot| self.models[self.slots[slot].model].classic_gunship)
+    }
+
     pub fn camera(&self, id: f64, generation: f64, seat: usize, x: &mut [f64]) -> Option<(usize, bfe_presentation::cameras::vehicle::PilotChase, f64, Option<f64>)> {
         use bfe_presentation::layout::camera_frame as f;
         let slot = *self.bound.get(&(id as u32, generation as u32))?;
@@ -672,7 +664,13 @@ impl Hulls {
     pub fn rider(&self, rig: usize, seat: usize) -> Option<(&str, &str, bool)> {
         let slot = self.slots.iter().find(|s| s.rig == rig)?;
         let rider = self.models[slot.model].rider.get(seat)?;
-        Some((rider.0.as_deref().unwrap_or(""), rider.1.as_deref().unwrap_or(""), rider.2))
+        Some((rider.clip.as_deref().unwrap_or(""), rider.anim.as_deref().unwrap_or(""), rider.nine))
+    }
+    pub(crate) fn cockpit(&self) -> Cockpit<'_> {
+        let Some(rig) = self.hidden else { return Cockpit::default() };
+        let Some(slot) = self.slots.iter().find(|s| s.active && s.rig == rig) else { return Cockpit::default() };
+        let Some(hull) = slot.identity else { return Cockpit::default() };
+        Cockpit { hull, riders: &self.models[slot.model].rider }
     }
     /// Whether a hull in the records is drawn this frame, and flies.
     pub fn flies(&self, key: (u32, u32)) -> Option<bool> {
@@ -734,7 +732,7 @@ impl Hulls {
         history: &super::replay::History,
         fx: &mut super::hull_effects::HullEffects,
     ) {
-        use bfe_presentation::network_layout::{net_mount_frame as mf, net_mount_input as mi, net_mount_output as mo};
+        use bfe_presentation::network_layout::{net_mount_frame as mf, net_mount_input as mi};
         if self.epoch != receiver.epoch {
             self.mounts.reset();
             self.bodies.clear();
@@ -935,14 +933,7 @@ impl Hulls {
                 x.fill(0.);
                 x[seat::HELD] = ((held >> seat_no) & 1) as f64;
                 x[seat::POSE] = x[seat::HELD];
-                if seat_no < (row[r::SEAT_COUNT] as usize).min(16) {
-                    x[seat::AIM_YAW] = row[r::SEAT_ANGLES + seat_no * 2];
-                    x[seat::PITCH] = row[r::SEAT_ANGLES + seat_no * 2 + 1];
-                }
-                if mount[mo::VALID] != 0. && seat_no < (mount[mo::SEAT_COUNT] as usize).min(16) {
-                    x[seat::AIM_YAW] = mount[mo::SEAT_ANGLES + seat_no * 2];
-                    x[seat::PITCH] = mount[mo::SEAT_ANGLES + seat_no * 2 + 1];
-                }
+                [x[seat::AIM_YAW], x[seat::PITCH]] = seat_aim(row, mount, seat_no);
             }
             if prediction.identity == Some((row[r::ID], row[r::GENERATION])) && m.seats > 0 {
                 let mut aim = prediction.aim;
@@ -1202,12 +1193,16 @@ impl Hulls {
     pub fn record_budget(&self) -> usize {
         self.slots.iter().filter(|s| s.active && self.hidden != Some(s.rig)).map(|s| self.models[s.model].rows.len()).sum()
     }
-    pub fn hidden_shadow_budget(&self) -> usize {
+    /// Instance records and bone matrices used by the hidden hull.
+    pub fn hidden_shadow_budget(&self) -> (usize, usize) {
         self.slots
             .iter()
             .filter(|s| s.active && self.hidden == Some(s.rig))
-            .map(|s| self.models[s.model].rows.len())
-            .sum()
+            .fold((0, 0), |(records, bones), slot| {
+                let model = &self.models[slot.model];
+                let parts = model.rows.len();
+                (records + parts, bones + parts * model.inverses.len())
+            })
     }
     pub fn append(&self, bridge: &mut Bridge, records: usize, bones: usize) -> (usize, usize) {
         self.append_visibility(bridge, records, bones, false)
@@ -1325,4 +1320,224 @@ fn walker_feet(
         "rate": if rate > 0. { rate } else { 1. },
     }));
     (length > 0.).then_some((content, group, foot_bones))
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::*;
+
+    #[test]
+    fn seat_aim_is_in_radians_even_before_mount_history_arrives() {
+        let mut row = [0.; r::STRIDE];
+        row[r::SEAT_COUNT] = 2.;
+        row[r::SEAT_ANGLES] = -32767.;
+        row[r::SEAT_ANGLES + 1] = 204.;
+        row[r::SEAT_ANGLES + 2] = 32767.;
+        let mut mount = [0.; mo::STRIDE];
+        assert_eq!(seat_aim(&row, &mount, 0), [-std::f64::consts::PI, lean_angle(204.)]);
+        mount[mo::VALID] = 1.;
+        mount[mo::SEAT_COUNT] = 1.;
+        mount[mo::SEAT_ANGLES] = -3.1;
+        mount[mo::SEAT_ANGLES + 1] = 0.05;
+        assert_eq!(seat_aim(&row, &mount, 0), [-3.1, 0.05]);
+        assert_eq!(seat_aim(&row, &mount, 1), [std::f64::consts::PI, 0.]);
+        assert_eq!(seat_aim(&row, &mount, 2), [0.; 2]);
+    }
+
+    #[test]
+    fn an_empty_corner_of_the_collision_box_cannot_support_an_item() {
+        let xyz = [0., 0., 0., 7., 0., 0., 0., 0., 7.];
+        let faces = [0, 1, 2];
+        assert!(touches_triangles(&xyz, &faces, [1., 0.19, 2.], 0.2));
+        assert!(!touches_triangles(&xyz, &faces, [1., 0.21, 2.], 0.2));
+        assert!(!touches_triangles(&xyz, &faces, [6., 0., 6.], 0.2));
+    }
+
+    #[test]
+    fn passenger_arc_uses_the_published_hull_orientation() {
+        let mut row = [0.; r::STRIDE];
+        let yaw = 3.02_f64;
+        row[r::QUATERNION + 1] = (yaw * 0.5).sin();
+        row[r::QUATERNION + 3] = (yaw * 0.5).cos();
+        assert!((hull_heading(&row) - yaw).abs() < 1e-12);
+        assert_eq!(row[r::YAW], 0.);
+    }
+
+    #[test]
+    fn a_hull_without_a_mount_sample_leans_by_its_decoded_codes() {
+        // A parked Kashyyyk tank's record: tilt code -1617 is about 9 degrees nose down, not -1617 radians
+        // (about 93 degrees once wrapped, which stood it on its tail).
+        assert!((lean_angle(-1617.) - (-0.15503)).abs() < 1e-5);
+        assert!((lean_angle(204.) - 0.019559).abs() < 1e-5);
+        assert_eq!(lean_angle(32767.), std::f64::consts::PI);
+        assert_eq!(lean_angle(0.), 0.);
+    }
+
+    #[test]
+    fn passenger_camera_retains_the_aircraft_root_order() {
+        let yaw = 3.02_f64;
+        let q = three::Quaternion::new(0., (yaw * 0.5).sin(), 0., (yaw * 0.5).cos());
+        assert!((camera_angles(&q, false).y - yaw).abs() < 1e-12);
+        assert!((camera_angles(&q, true).y - (std::f64::consts::PI - yaw)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn swbf2_walker_turret_camera_keys_overlay_without_changing_seat_records() {
+        let force_hash = bfe_content::odf::fnv("ForceMode");
+        let pairs: Vec<(String, String)> = [
+            ("WALKERSECTION", "BODY"),
+            ("ThirdPersonFOV", "60"),
+            ("FirstPersonFOV", "43"),
+            ("WALKERSECTION", "TURRET1"),
+            ("ThirdPersonFOV", "55"),
+            (&force_hash, "1"),
+            ("WALKERSECTION", "TURRET2"),
+            ("ThirdPersonFOV", "55"),
+            ("FirstPersonFOV", "52"),
+            (&force_hash, "1"),
+            ("ChunkSection", "tail"),
+            ("ThirdPersonFOV", "99"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let mut class_json = json!({
+            "seats": [
+                {"name": "BODY", "settings": {"ThirdPersonFOV": "60", "FirstPersonFOV": "43", "MaxHealth": "7500"}},
+                {"name": "SEAT2", "settings": {"ThirdPersonFOV": "55", "9d1f5707": "1"}},
+                {"name": "SEAT3", "settings": {"9d1f5707": "1"}}
+            ]
+        });
+        overlay_swbf2_walker_cameras(&pairs, &mut class_json);
+        assert_eq!(class_json["seats"][0]["settings"]["ThirdPersonFOV"], json!("60"));
+        assert_eq!(class_json["seats"][0]["settings"]["FirstPersonFOV"], json!("43"));
+        assert_eq!(class_json["seats"][0]["settings"]["MaxHealth"], json!("7500"));
+        assert_eq!(class_json["seats"][1]["settings"]["ThirdPersonFOV"], json!("55"));
+        assert_eq!(class_json["seats"][1]["settings"]["ForceMode"], json!("1"));
+        assert_eq!(class_json["seats"][2]["settings"]["ThirdPersonFOV"], json!("55"));
+        assert_eq!(class_json["seats"][2]["settings"]["FirstPersonFOV"], json!("52"));
+        assert_eq!(class_json["seats"][2]["settings"]["ForceMode"], json!("1"));
+    }
+}
+
+#[cfg(test)]
+mod cockpit_tests {
+    use super::*;
+    use crate::local::publication::Publication;
+    use crate::online::receiver::seat_lease;
+    use bfe_family::GameFamily::{Swbf1, Swbf2};
+    use bfe_sim::{
+        gen::{
+            WireOwn, WirePublicationOutput, WirePublishedGroup, WirePublishedOwn,
+            WireRecord, WireRecordKind, WireRecordState, WireSpan,
+        },
+        store::{block::Block, Strings},
+        wire::{codec, records, PositionBounds},
+    };
+
+    #[test]
+    fn a_cockpit_hides_its_own_protected_seats_only() {
+        // Two riders behind glass and one in the open. All have a pose and a
+        // real seat node, so all three are visible from outside the craft.
+        let bones = ["front", "rear", "roof"].map(|name| json!({
+            "name": name, "parent": -1, "local": Matrix4::default().elements
+        }));
+        let craft = json!({
+            "class": {"base": "flyer", "seats": [
+                {"settings":{"PilotPosition":"front","PilotAnimation":"steer","2b60e217":"0"}},
+                {"settings":{"PilotPosition":"rear","PilotAnimation":"aim","2b60e217":"0"}},
+                {"settings":{"PilotPosition":"roof","Pilot9Pose":"aim","2b60e217":"1"}}
+            ]},
+            "rig": {"bones": bones},
+            "muzzleTips": [], "animated": [], "hasClips": false, "turnRate": 1.
+        });
+        let bytes = bfe_pose::rig::construction::vehicle(&serde_json::to_vec(&craft).unwrap()).unwrap();
+        let records: Value = serde_json::from_slice(&bytes).unwrap();
+        let riders: Vec<_> = records["seats"].as_array().unwrap().iter().map(|s| {
+            let rider = &s["view"]["rider"];
+            assert!(rider["node"].is_number());
+            Rider::new(rider)
+        }).collect();
+        let cockpit = Cockpit { hull: (19, 3), riders: &riders };
+        assert!(cockpit.hides(Some((19, 3, 0))));
+        assert!(cockpit.hides(Some((19, 3, 1))));
+        assert!(!cockpit.hides(Some((19, 3, 2))));
+        assert!(!cockpit.hides(Some((19, 3, 3))));
+        assert!(!cockpit.hides(Some((19, 2, 1))));
+        assert!(!cockpit.hides(Some((20, 3, 1))));
+        assert!(!cockpit.hides(None));
+        assert!(!Cockpit::default().hides(Some((19, 3, 1))));
+    }
+
+    #[test]
+    fn local_and_online_gunners_follow_the_cockpit_view_in_both_games() {
+        let rows = [
+            WireRecord {
+                kind: WireRecordKind::Soldier, id: 12., generation: 2., health: Some(1.),
+                yaw: Some(0.), pitch: Some(0.),
+                state: WireRecordState::F64(0.), position: Some([0.; 3]), ..Default::default()
+            },
+            WireRecord {
+                kind: WireRecordKind::Seat, id: 12., vehicle_id: Some(19.), seat_index: Some(1.), ..Default::default()
+            },
+            WireRecord {
+                kind: WireRecordKind::Vehicle, id: 19., generation: 3., health: Some(1.),
+                state: WireRecordState::F64(0.), position: Some([0.; 3]), quaternion: Some([0., 0., 0., 1.]), ..Default::default()
+            },
+        ];
+        let bounds = PositionBounds::LEGACY;
+        let snapshot = records::snapshot_from_records(
+            6., 1., &rows, vec![], &mut Default::default(), &bounds, None, &Strings::new(),
+        ).unwrap();
+        let packets = codec::encode_entities(&snapshot, None, 1., bounds.width()).unwrap();
+        let own = codec::own_datagram(&WireOwn {
+            tick: snapshot.tick, epoch: snapshot.epoch, interval: 1., own_parts: 1., ..Default::default()
+        }).unwrap();
+        let mut bytes = Vec::new();
+        let mut append = |part: &[u8]| {
+            let span = WireSpan { offset: bytes.len() as u32, length: part.len() as u32 };
+            bytes.extend_from_slice(part);
+            span
+        };
+        let shared = WirePublishedGroup {
+            clients: vec![1],
+            parts: packets.iter().map(|part| append(part)).collect(),
+            ..Default::default()
+        };
+        let output = WirePublicationOutput {
+            epoch: snapshot.epoch,
+            tick: snapshot.tick,
+            shared: vec![shared],
+            own: vec![WirePublishedOwn { client: 1, span: append(&own) }],
+            byte_length: bytes.len() as u32,
+            ..Default::default()
+        };
+        let mut block = Block::new();
+        let publication = Publication::from_welcome(&output, &bytes, &mut block).unwrap();
+        let riders = [Rider::new(&Value::Null), Rider::new(&json!({"anim":"aim","shootable":false}))];
+        let cockpit = Cockpit { hull: (19, 3), riders: &riders };
+        for family in [Swbf1, Swbf2] {
+            for local in [true, false] {
+                let mut receiver = Receiver::new(Value::Null);
+                receiver.control_family = family;
+                receiver.registry = true;
+                receiver.welcomed = true;
+                receiver.deployed_local = local;
+                if local {
+                    publication.deliver(1, &mut receiver, 100.).unwrap();
+                } else {
+                    for packet in &packets {
+                        receiver.message(false, packet, 100.);
+                    }
+                    receiver.message(false, &own, 100.);
+                }
+                assert_eq!(receiver.error(), None);
+                assert_eq!(Publication::acknowledgement(&receiver), [1., 6.]);
+                let gunner = seat_lease(receiver.record(k::SOLDIER, 12., 2.).unwrap());
+                assert_eq!(gunner, Some((19, 3, 1)));
+                assert!(cockpit.hides(gunner));
+                assert!(!Cockpit::default().hides(gunner), "chase view on the same snapshot");
+            }
+        }
+    }
 }

@@ -62,6 +62,38 @@ pub struct Playback {
     pub(super) seek: Option<super::replay_seek::Seek>,
     pub(super) error: Option<String>,
 }
+/// Elapsed recording time and interpolation time. They move together until
+/// the final record, when the display still has a few buffered ticks to show.
+pub(super) fn playback_deltas(dt: f64, quarters: u32, stopped: bool, at_end: bool) -> (f64, f64) {
+    let elapsed = if stopped { 0. } else { dt * f64::from(quarters) / 4. };
+    (if at_end { 0. } else { elapsed }, elapsed)
+}
+
+#[test]
+fn playback_pause_freezes_the_display_and_eof_drains_the_last_snapshot() {
+    use crate::online::clock::Clock;
+    let mut clock = Clock::online();
+    clock.arrive(90., 0., 3.).unwrap();
+    let shown = clock.advance(0.).unwrap();
+    assert!(shown < 90.);
+    for quarters in [1, 4, 8, 32] {
+        let dt = 1. / 60.;
+        let scaled = dt * f64::from(quarters) / 4.;
+        assert_eq!(playback_deltas(dt, quarters, false, false), (scaled, scaled));
+        for at_end in [false, true] {
+            let (read, draw) = playback_deltas(dt, quarters, true, at_end);
+            assert_eq!(read, 0.);
+            assert_eq!(clock.advance(draw).unwrap(), shown);
+        }
+    }
+    for _ in 0..10 {
+        let (read, draw) = playback_deltas(1. / 60., 4, false, true);
+        assert_eq!(read, 0.);
+        clock.advance(draw).unwrap();
+    }
+    assert_eq!(clock.shown, 90.);
+}
+
 impl Playback {
     fn new(tape: &Tape, target: &Target) -> Self {
         Self {
@@ -208,11 +240,12 @@ pub fn open(
     root: &Path,
     target: Target,
     textures: TextureOptions,
+    audio_language: &str,
     scene_ready: impl FnOnce(Result<Prepared, String>),
 ) -> Result<InstantAdmission, String> {
     let tape = Tape::open(&target.path).map_err(|e| e.to_string())?;
     if tape.header.source != Source::InstantAction {
-        return open_stream(root, target, tape, textures, scene_ready);
+        return open_stream(root, target, tape, textures, audio_language, scene_ready);
     }
     if tape.header.simulation != network_contract::SIMULATION {
         return Err(format!(
@@ -248,9 +281,9 @@ pub fn open(
     }
     let graphics = match admitted.mission_json.as_deref() {
         Some(mission) => {
-            Scene::prepare_scripted(&root, &map_id, &admitted.query, mission, textures, true)
+            Scene::prepare_scripted(&root, &map_id, &admitted.query, mission, textures, true, audio_language)
         }
-        None => Scene::prepare_selected(&root, family, &map_id, &admitted.query, textures, true),
+        None => Scene::prepare_selected(&root, family, &map_id, &admitted.query, textures, true, audio_language),
     };
     scene_ready(graphics);
     let mut playback = Playback::new(&tape, &target);
@@ -278,6 +311,7 @@ fn open_stream(
     target: Target,
     tape: Tape,
     textures: TextureOptions,
+    audio_language: &str,
     scene_ready: impl FnOnce(Result<Prepared, String>),
 ) -> Result<InstantAdmission, String> {
     if tape.header.protocol != network_contract::PROTOCOL as u32 {
@@ -307,9 +341,9 @@ fn open_stream(
         return Err("Prepared game content differs from this recording.".into());
     }
     let scene = match family {
-        GameFamily::Swbf1 => Scene::prepare_online(&root, &query, textures),
+        GameFamily::Swbf1 => Scene::prepare_online(&root, &query, textures, audio_language),
         GameFamily::Swbf2 => Scene::online_content_swbf2(&root, &map, &query, textures, None)
-            .and_then(|c| Scene::prepare_online_content(c, &map)),
+            .and_then(|c| Scene::prepare_online_content(c, &map, audio_language)),
     };
     scene_ready(scene);
     let playback = Playback::new(&tape, &target);

@@ -17,6 +17,32 @@ use super::skeleton::{lower, BoneDesc, Skeleton};
 use three::{NodeId, TransformNode, TransformTree};
 use three::{Quaternion, Vector3};
 
+/// Default vertical travel of the camera on a seat without a pitch arc.
+pub const DEFAULT_TURRET_PITCH: [f64; 2] = [-1.5, 1.5];
+
+/// The AT-TE in both games splits the seat's turn across two pivots.
+/// A yaw-only turret drives its direct, fixed gun in elevation. The zero
+/// limits disable *independent* aim, so use the seat's already limited
+/// pitch. Leave the gunner and other children on the yaw pivot level.
+pub fn follows_seat_pitch(
+    turret: Option<NodeId>,
+    parent: NodeId,
+    turn_factors: [f64; 2],
+    seat_pitch: [f64; 2],
+    owner: i32,
+    yaw_limits: [f64; 2],
+    pitch_limits: [f64; 2],
+) -> bool {
+    turret == Some(parent)
+        && turn_factors == [1.0, 0.0]
+        // A free camera is not evidence of a movable gun.
+        && seat_pitch != DEFAULT_TURRET_PITCH
+        && seat_pitch[0] < seat_pitch[1]
+        && owner < 0
+        && yaw_limits == [0.0; 2]
+        && pitch_limits == [0.0; 2]
+}
+
 /// A barrel of an aimer (BarrelNodeName, its FirePointName, BarrelLength
 /// and BarrelRecoil, as `num()` reads them).
 #[derive(Clone, Debug, Default)]
@@ -270,6 +296,30 @@ fn missile_side_name(name: &str) -> bool {
 }
 
 impl HullRig {
+    /// Evaluate a 2005 craft at its lift fraction. Its world placement already
+    /// includes the parked height, so the root keeps its bind translation.
+    pub fn pose_flight(&mut self, pose: &mut crate::Pose, clip: &crate::Clip, lift: f64, root: usize) {
+        let duration = clip.frames.saturating_sub(1) as f64 / clip.fps;
+        pose.clear();
+        pose.add(clip, lift.clamp(0.0, 1.0) * duration, 1.0, false);
+        pose.apply_out();
+        for (i, &id) in self.bones.iter().enumerate() {
+            let node = self.tree.node_mut(id);
+            if pose.w[i] > 1e-6 {
+                let q = &pose.out[7 * i..];
+                node.set_quaternion(q[0], q[1], q[2], q[3]);
+                node.position.set(q[4], q[5], q[6]);
+            } else {
+                node.copy_quaternion(&self.bind_q[i]);
+                node.position = self.bind_p[i];
+            }
+            if i == root {
+                node.position = self.bind_p[i];
+            }
+        }
+        self.tree.update_matrix_world(self.root, true);
+    }
+
     pub fn try_new(desc: &HullDesc) -> Result<HullRig, String> {
         bfe_content::derived::validate_bone_parents(desc.bones.len(), |i| f64::from(desc.bones[i].parent))?;
         Ok(Self::new(desc))

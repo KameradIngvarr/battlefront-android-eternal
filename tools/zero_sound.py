@@ -53,7 +53,7 @@ import sys
 from pathlib import Path
 
 from ucfb import chunks, cstr_at, iter_archives
-from zero_addon import data_file
+from zero_addon import data_file, is_sound_request, normalize_addon_path
 from zero_hash import fnv1a
 from zero_lua import data_path
 
@@ -482,7 +482,7 @@ def read_mission_audio(calls, *, low_voice=True):
     if low_voice:
         mission["lowReinforcementsVo"] = []
     for name, args in calls:
-        if name == "ReadDataFile" and args and isinstance(args[0], str) and data_path(args[0]).lower().startswith("sound\\"):
+        if name == "ReadDataFile" and args and isinstance(args[0], str) and is_sound_request(args[0]):
             mission["banks"].append(args[0])
         elif name == "OpenAudioStream" and len(args) >= 2:
             mission["streams"].append([args[0], args[1]])
@@ -697,6 +697,60 @@ WRITTEN_STREAMS = {}
 STREAM_FILES = {}
 
 
+def _resolve_aliases(items, label):
+    """Resolve a data-bearing container only. External lists request their
+    original IDs from common.bnk, even when they carry placeholder aliases."""
+    by_id = {}
+    for item in items:
+        if item.get("alias") != item["id"] or item["id"] not in by_id:
+            by_id[item["id"]] = item
+    resolved = {}
+    for sid, request in by_id.items():
+        seen = set()
+        key = sid
+        while key not in resolved and key in by_id and "alias" in by_id[key] and key not in seen:
+            seen.add(key)
+            key = by_id[key]["alias"]
+        target = resolved.get(key, by_id.get(key))
+        if not target or "offset" not in target:
+            if key not in resolved:
+                reason = "cycle" if key in seen else "missing target"
+                print(f"  audio {label}: alias {hexname(sid)} {reason} at {hexname(key)}", flush=True)
+            target = None
+        for alias in seen:
+            resolved[alias] = target
+        resolved[sid] = target
+        if target is not None:
+            yield request, target
+
+
+def _stream_segments(stream, name):
+    return {hexname(item["id"]): [target["offset"], target["size"], target["frames"], item["rate"]]
+            for item, target in _resolve_aliases(stream["items"], name)}
+
+
+def write_stream(data, stream, out_dir, name):
+    """Publish a stream's original encoded bytes and its own segment offsets."""
+    head = stream["head"]
+    start, end = stream["data"]
+    temporary = out_dir / f"{name}.bin.{os.getpid()}.part"
+    with memoryview(data)[start:end] as payload:
+        temporary.write_bytes(payload)
+    replace_durably(temporary, out_dir / f"{name}.bin")
+    index = {
+        "name": name,
+        "format": head.get("Format"),
+        "channels": head.get("NumChannels", 1),
+        "substreams": head.get("NumSubstreams", 1),
+        "substreamInterleave": head.get("SubstreamInterleave", 0),
+        "segments": _stream_segments(stream, name),
+    }
+    temporary = out_dir / f"{name}.json.{os.getpid()}.part"
+    write_text_lf(temporary, json.dumps(index))
+    replace_durably(temporary, out_dir / f"{name}.json")
+    return len(index["segments"])
+
+
 def write_streams(stream_calls, out_dir, root=None):
     """Each opened stream's data as stored, and its segment index. root is
     the add-on folder a mission's "dc:" streams are in. A stream this run wrote
@@ -734,24 +788,76 @@ def write_streams(stream_calls, out_dir, root=None):
             head = stream["head"]
             if head.get("Name") != want or not stream["data"]:
                 continue
-            start, end = stream["data"]
-            temporary = out_dir / f"{name}.bin.{os.getpid()}.part"
-            temporary.write_bytes(memoryview(data)[start:end])
-            replace_durably(temporary, out_dir / f"{name}.bin")
-            index = {
-                "name": name,
-                "format": head.get("Format"),
-                "channels": head.get("NumChannels", 1),
-                "substreams": head.get("NumSubstreams", 1),
-                "substreamInterleave": head.get("SubstreamInterleave", 0),
-                "segments": {hexname(s["id"]): [s["offset"], s["size"], s["frames"], s["rate"]] for s in stream["items"] if "offset" in s},
-            }
-            temporary = out_dir / f"{name}.json.{os.getpid()}.part"
-            write_text_lf(temporary, json.dumps(index))
-            replace_durably(temporary, out_dir / f"{name}.json")
-            written[name] = len(index["segments"])
+            written[name] = write_stream(data, stream, out_dir, name)
             WRITTEN_STREAMS[(Path(out_dir), name)] = (Path(path), written[name])
     return written
+
+
+def _companion_tat_music_fix(config_reader):
+    """When a mod's interface add-on (`BFE_INTERFACE_ADDON_DIR`) ships
+    `_LVL_PREMUNGE/TatMusicFix.lvl`, parse its `tat_music_fix` sublevel configs
+    so Tatooine CW ambient music streams resolve cleanly."""
+    from zero_paths import child
+    env = os.environ.get("BFE_INTERFACE_ADDON_DIR", "").strip()
+    if not env:
+        return []
+    addon = Path(env)
+    if not addon.is_dir():
+        return []
+    fix = child(addon, "_LVL_PREMUNGE", "TatMusicFix.lvl")
+    if fix is None or not fix.is_file():
+        return []
+    try:
+        fix_data = read_archive(fix)
+        contents = archive_contents(fix_data)
+        span = contents["sublevels"].get(fnv1a("tat_music_fix"))
+        if span is None:
+            return []
+        level = sublevel_contents(fix_data, span)
+        return config_reader(fix_data, level["configs"])
+    except (OSError, ValueError, struct.error):
+        return []
+
+
+def _merge_config_objects(base_objects, extra_objects):
+    """Append `extra_objects`, replacing earlier entries with the same `Name` hash."""
+    if not extra_objects:
+        return base_objects
+    replaced = {o.get("Name") for o in extra_objects if isinstance(o.get("Name"), str)}
+    return [o for o in base_objects if not isinstance(o.get("Name"), str) or o["Name"] not in replaced] + list(extra_objects)
+
+
+def _sample_sources(bank, data):
+    """A repeated sample can alias its own ID. Only the original record
+    points at bytes, so a self-alias must not replace it in the index."""
+    label = hexname(bank.get("head", {}).get("Name", 0))
+    return {item["id"]: (bank, {**item, "offset": target["offset"], "size": target.get("size", 0)}, data)
+            for item, target in _resolve_aliases(bank["items"], label)}
+
+
+def _pack_samples(wanted, by_id):
+    pcm = bytearray()
+    samples = {}
+    offsets = {}
+    missing = 0
+    for sid in dict.fromkeys(wanted):
+        found = by_id.get(sid)
+        if not found:
+            missing += 1
+            continue
+        bank, item, source = found
+        start = bank["data"][0] + item["offset"]
+        end = start + item["size"]
+        if end > bank["data"][1]:
+            missing += 1
+            continue
+        span = (id(source), start, end)
+        if span not in offsets:
+            offsets[span] = len(pcm)
+            pcm += source[start:end]
+            pcm += bytes(-len(pcm) % 4)
+        samples[hexname(sid)] = [offsets[span], item["size"] // 2, item["rate"]]
+    return pcm, samples, missing
 
 
 def write_audio(map_name, mission_name, mission_calls, sides, map_data, side_archives, common_data, out_root=PUBLIC, root=None,
@@ -797,43 +903,20 @@ def write_audio(map_name, mission_name, mission_calls, sides, map_data, side_arc
     common_bank = archive_contents(bnk_data)
     by_id = {}
     for bank in common_bank["banks"]:
-        for item in bank["items"]:
-            by_id[item["id"]] = (bank, item, bnk_data)
+        by_id.update(_sample_sources(bank, bnk_data))
     # A sub-level bank with data of its own: an add-on's sounds, which
     # common.bnk can't hold (Jabba's Palace's 18 in each era).
-    for bank in level["banks"]:
-        for item in bank["items"] if bank["data"] else []:
-            by_id[item["id"]] = (bank, item, data)
+    for _, bdata, blevel, _ in resolved_levels:
+        for bank in blevel["banks"]:
+            if bank["data"]:
+                by_id.update(_sample_sources(bank, bdata))
     for bank in core_banks:
-        for item in bank["items"]:
-            by_id.setdefault(item["id"], (bank, item, core_data))
-    wanted = [item["id"] for bank in level["banks"] for item in bank["items"]]
+        if bank["data"]:
+            for sid, source in _sample_sources(bank, core_data).items():
+                by_id.setdefault(sid, source)
+    wanted = [item["id"] for _, _, blevel, _ in resolved_levels for bank in blevel["banks"] for item in bank["items"]]
     wanted += [item["id"] for bank in core_banks for item in bank["items"]]
-    pcm = bytearray()
-    samples = {}
-    missing = 0
-    for sid in wanted:
-        if hexname(sid) in samples:
-            continue
-        found = by_id.get(sid)
-        if not found:
-            missing += 1
-            continue
-        bank, item, source = found
-        if "alias" in item:
-            target = by_id.get(item["alias"])
-            if not target:
-                missing += 1
-                continue
-            bank, item_data, source = target
-        else:
-            item_data = item
-        start = bank["data"][0] + item_data["offset"]
-        raw = source[start:start + item_data["size"]]
-        samples[hexname(sid)] = [len(pcm), len(raw) // 2, item["rate"]]
-        pcm += raw
-        if len(pcm) % 4:
-            pcm += b"\x00" * (4 - len(pcm) % 4)
+    pcm, samples, missing = _pack_samples(wanted, by_id)
 
     # Names for the hashes, where any text the battle holds spells them.
     known = {int(o["Name"], 16) for o in objects if isinstance(o.get("Name"), str)}

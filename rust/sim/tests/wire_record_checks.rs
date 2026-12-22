@@ -85,8 +85,9 @@ fn record(revision: u16, body: &[u8]) -> Vec<u8> { [&revision.to_le_bytes()[..],
 fn a_2005_match_refuses_invalid_and_unnamed_records_a_2004_battle_reads_them_as_released() {
     let display = revisions::field_schema(revisions::SOLDIER_DISPLAY);
     for (schema, payload) in [
-        (display, record(1, &[0xff])),
-        (display, record(2, &[0, 128, 8])),
+        (display, record(2, &[0xff])),
+        (display, record(1, &[0, 128, 8])),
+        (display, record(2, &[0, 128, 16, 0, 0])),
         (display, vec![1]),
         (revisions::field_schema(revisions::COMBAT_DISPLAY), record(1, &[1, 2])),
         // A kind this build knows, missing from the ground table, is refused.
@@ -108,9 +109,49 @@ fn a_2005_match_refuses_invalid_and_unnamed_records_a_2004_battle_reads_them_as_
     assert!(result.is_ok() && complete && records == 1.);
     let (result, complete, records) = deliver(vec![field(2., 0x0277, record(1, &[]))], Some(checks(plan_of(WRITES))), None);
     assert!(result.is_ok() && complete && records == 0., "{result:?} {records}");
-    // A valid display field is read and acknowledged.
-    let (result, complete, records) = deliver(vec![field(100_002., display, record(1, &[0, 128, 8]))], Some(checks(plan_of(WRITES))), None);
-    assert!(result.is_ok() && complete && records >= 1.);
+    // Both advertised display revisions are readable. The optional
+    // maximum is accepted only for the new one and must be positive.
+    for (revision, bytes, valid) in [
+        (1, &[0, 128, 8][..], true),
+        (1, &[0, 128, 16, 160, 15], false),
+        (2, &[0, 128, 8], true),
+        (2, &[0, 128, 16, 160, 15], true),
+        (2, &[0, 128, 16, 0, 0], false),
+        (2, &[0, 128, 16, 160], false),
+    ] {
+        let mut table = WRITES.to_vec();
+        table.iter_mut().find(|e| e.kind == revisions::SOLDIER_DISPLAY).unwrap().revision = revision;
+        let (result, complete, records) = deliver(vec![field(100_002., display, record(revision, bytes))],
+            Some(checks(plan_of(&table))), None);
+        assert_eq!(result.is_ok(), valid);
+        assert_eq!(complete, valid);
+        if valid { assert!(records >= 1.); }
+    }
+}
+
+#[test]
+fn soldier_buffs_are_optional_on_both_sides_and_checked_before_publication() {
+    use bfe_sim::wire::{revisions::{Use, BUFFS, WRITES_SPACE}, store_world::buffs::{REVISION, SCHEMA}};
+    let older: Vec<_> = SUPPORTS.iter().copied().filter(|s| s.kind != BUFFS).collect();
+    let surrounding = |body: &[u8]| vec![
+        field(1., 7, vec![9; 12]), field(0., SCHEMA, record(REVISION, body)), field(3., 7, vec![8; 12]),
+    ];
+    let buffs = [7, 3, 0, 0, 0, 5, 81, 2, 0, 0, 0, 2];
+    for table in [WRITES, WRITES_SPACE] {
+        let old_client = revisions::plan(&Table::of(table), &Supports::of(&older)).unwrap();
+        assert_eq!(old_client.of(BUFFS), Use::Skip(REVISION));
+        assert_eq!(deliver(surrounding(&buffs), Some(checks(old_client.clone())), None), (Ok(()), true, 2.));
+        assert_eq!(deliver_pair(surrounding(&buffs), surrounding(&buffs), surrounding(&[]), checks(old_client)), (true, Ok(()), true));
+        assert_eq!(deliver(surrounding(&buffs), Some(checks(plan_of(table))), None), (Ok(()), true, 3.));
+        let old_server: Vec<_> = table.iter().copied().filter(|e| e.kind != BUFFS).collect();
+        assert_eq!(plan_of(&old_server).of(BUFFS), Use::Unnamed);
+        assert_eq!(deliver(vec![field(1., 7, vec![9; 12])], Some(checks(plan_of(&old_server))), None), (Ok(()), true, 1.));
+    }
+    for bad in [&buffs[..5], &[128, 1, 0, 0, 0, 1], &[0, 1, 0, 0, 0, 0], &[0, 1, 0, 0, 0, 8],
+                &[7, 1, 0, 0, 0, 2, 7, 1, 0, 0, 0, 1]] {
+        let (result, complete, _) = deliver(surrounding(bad), Some(checks(plan_of(WRITES))), None);
+        assert!(result.is_err() && !complete, "{bad:?}");
+    }
 }
 
 // A mission's fields are read whole before anything of their snapshot is
@@ -149,8 +190,8 @@ fn a_field_whose_id_does_not_match_its_body_is_refused() {
     write_state(&State::Match(Match { points: [40, 10], ..Default::default() }), &mut state);
     write_system(&System { index: 2, name: "generator", ..Default::default() }, &mut system);
     for (id, schema, payload) in [
-        (2., display, record(1, &[0, 128, 8])),
-        (100_512., display, record(1, &[0, 128, 8])),
+        (2., display, record(2, &[0, 128, 8])),
+        (100_512., display, record(2, &[0, 128, 8])),
         (2., STATE_SCHEMA, record(1, &state)),
         (3., SYSTEM_SCHEMA, record(1, &system)),
     ] {
@@ -174,8 +215,8 @@ fn optional_records_this_build_does_not_implement_are_skipped_whole() {
     assert_eq!((records, all), (2., 4.));
     // A display field of a revision this build does not read, in a match
     // whose optional display is that revision, is skipped too.
-    let newer = [WRITES[0], WRITES[1], Entry { kind: revisions::SOLDIER_DISPLAY, revision: 2, required: false }];
-    let (result, complete, records) = deliver(vec![field(2., revisions::field_schema(revisions::SOLDIER_DISPLAY), record(2, &[0xff; 7]))],
+    let newer = [WRITES[0], WRITES[1], Entry { kind: revisions::SOLDIER_DISPLAY, revision: 3, required: false }];
+    let (result, complete, records) = deliver(vec![field(2., revisions::field_schema(revisions::SOLDIER_DISPLAY), record(3, &[0xff; 7]))],
         Some(checks(plan_of(&newer))), None);
     assert!(result.is_ok() && complete && records == 0.);
 }

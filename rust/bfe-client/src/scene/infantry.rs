@@ -69,6 +69,10 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
+    pub(super) fn cockpit_active(&self) -> bool {
+        self.second.as_ref().is_some_and(|second| second.arms.cockpit_active())
+    }
+
     pub(super) fn classic() -> Self {
         Self {
             poll: |_, world, receiver, now| world.poll_publications(receiver, now),

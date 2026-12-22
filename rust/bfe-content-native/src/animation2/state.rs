@@ -1,7 +1,7 @@
 //! Numeric movement, weapon and combo choices, resolved at character admission.
 use super::{array, field, Character};
 use bfe_content::{zero_hash, Value};
-use bfe_pose::character::stance::{layers, legs_inherited, stance_chain, RollSlot};
+use bfe_pose::character::stance::{layers, layers_from, legs_inherited, stance_chain, RollSlot};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -132,10 +132,15 @@ pub struct State {
     pub pitch: f64,
     /// Direction towards the source of a hit in body space, when published.
     pub impact: Option<Direction>,
+    /// A hit can coincide with a weapon action. It has its own clock.
+    pub hit_elapsed: Option<f64>,
     pub hard_landing: bool,
     pub seat: Option<(u32, u32, usize)>,
     pub seat_clip: Option<usize>,
     pub seat_time: f64,
+    /// Signed blend from the middle row of a nine-pose sheet to the row above or below.
+    #[serde(skip)]
+    pub seat_pitch: f64,
     pub choke_clip: Option<usize>,
     pub choke_time: f64,
     pub velocity: [f64; 3],
@@ -162,6 +167,9 @@ pub struct State {
     /// The soldier holds its weapon ready: idle, turn, walk and run play
     /// their alert rows where the stance has them.
     pub alert: bool,
+    /// This life was awarded as a hero, as opposed to a regular spawn of
+    /// the same class in Hero Assault.
+    pub awarded_hero: bool,
     #[serde(skip)]
     pub tumble: Option<TumblePose>,
 }
@@ -186,8 +194,9 @@ enum Motion {
     Reload,
     Hit,
     Death,
+    HeroDefeat,
 }
-const MOTIONS: [Motion; 19] = [
+const MOTIONS: [Motion; 20] = [
     Motion::Idle,
     Motion::Walk,
     Motion::Run,
@@ -207,6 +216,7 @@ const MOTIONS: [Motion; 19] = [
     Motion::Reload,
     Motion::Hit,
     Motion::Death,
+    Motion::HeroDefeat,
 ];
 const PROVISIONAL_BLEND: f64 = 0.1;
 const PROVISIONAL_RUN_FRACTION: f64 = 0.6;
@@ -295,19 +305,21 @@ fn names(m: Motion, d: Direction, crouch: bool, alert: bool) -> Vec<String> {
             "hit".into(),
             "stand_hitfront".into(),
         ],
+        Motion::HeroDefeat => vec!["stand_deadhero".into()],
         Motion::NeutralDeath => vec![
             "die".into(),
             format!("{stance}_death"),
             "stand_death_backward".into(),
-            "stand_deadhero".into(),
             "thrown_landbacksoft".into(),
             "thrown_landfrontsoft".into(),
         ],
+        Motion::Fire if crouch => vec!["crouch_shoot".into(), "stand_shoot".into()],
         Motion::Fire => vec![format!("{stance}_shoot")],
-        // A thrown or dropped offhand weapon (a grenade, a mine, a dispenser: FireAnim unset) plays the bank's
+        // On the shared rig a thrown or dropped offhand weapon (a grenade, a mine, a dispenser) plays the bank's
         // shoot_secondary2, the overhand throw: the free hand goes back and down, then over the head and forward,
         // letting go about half a second in. A weapon with FireAnim 1 (a buff, a wrist rocket) plays
-        // shoot_secondary, the free arm brought forward at chest height.
+        // shoot_secondary, the free arm brought forward at chest height. A character's own
+        // offhand override takes its numbered slot instead (see bind_offhand_slots).
         Motion::FireSecondary => {
             let mut forms = vec![format!("{stance}_shoot_secondary2")];
             if crouch {
@@ -338,7 +350,6 @@ fn names(m: Motion, d: Direction, crouch: bool, alert: bool) -> Vec<String> {
         }
         Motion::Death => vec![
             format!("{stance}_death_{dir}"),
-            "stand_deadhero".into(),
             "stand_death_backward".into(),
             "die".into(),
             // Skeletons without a dedicated death use their own grounded fall.
@@ -383,8 +394,7 @@ pub struct Row {
     pub attack: bool,
     pub full_body: bool,
     pub aims: bool,
-    /// The lower clip is a parent stance's legs under this stance's upper body (a gait without its own stride, or
-    /// an idle, alert or action clip without leg channels): the upper clip owns the upper body only.
+    /// The paired upper must leave the legs to the inherited lower or the gait's own base.
     pub inherited_gait: bool,
     /// An action of the standing stance resolved for a crouched soldier:
     /// it is played over the upper body only.
@@ -412,11 +422,71 @@ impl Default for Row {
     }
 }
 impl Row {
+    /// Use the same joint ownership for validation and playback.
+    pub(super) fn upper_mask(self, c: &Character) -> super::Mask<'_> {
+        if self.lower == self.upper {
+            // The shared clip is applied only once, in the upper pass.
+            super::Mask::All
+        } else if self.inherited_gait && c.rig.torso.is_some() {
+            super::Mask::Upper(&c.rig.upper)
+        } else if let Some(lower) = self.lower {
+            super::Mask::Over(&c.clips[lower])
+        } else {
+            super::Mask::All
+        }
+    }
     fn exists_stride(self) -> bool {
         self.lower.or(self.base).is_some()
     }
     fn exists(self) -> bool {
         self.base.is_some() || self.lower.is_some() || self.upper.is_some()
+    }
+}
+
+/// A character bank can override just one offhand action. The wrist
+/// launcher is shoot_secondary on one rig (FireAnim 0), shoot_secondary2
+/// on another (FireAnim 1). Keep that authored slot ahead of the shared
+/// throw/cast pair. Numbered partitions of a single bank are one family.
+fn bind_offhand_slots(c: &Character, chain: &[String], motions: &mut [Row], mut record_name: impl FnMut(Option<usize>, &str)) {
+    use bfe_content::clips::bank_stem;
+    let bank = |row: Row| {
+        let id = row.upper.or(row.base)?;
+        let index = c.clips[id].bank;
+        Some((index, bank_stem(&c.banks[index])))
+    };
+    for (block, rows) in motions.as_chunks_mut::<{ MOTIONS.len() * DIRECTIONS.len() }>().0.iter_mut().enumerate() {
+        let first = Motion::FireSecondary as usize * DIRECTIONS.len();
+        let second = Motion::FireSecondary2 as usize * DIRECTIONS.len();
+        let (overhand, cast) = (rows[first], rows[second]);
+        match (bank(overhand), bank(cast)) {
+            (Some((i, a)), Some((j, b))) if a != b => {
+                // A custom secondary2 launcher must not take away a shared
+                // secondary2 throw from the same soldier's grenades.
+                let (custom, other, motion, shared, mut fallback) = if i < j {
+                    (second, first, Motion::FireSecondary, b, overhand)
+                } else {
+                    (first, second, Motion::FireSecondary2, a, cast)
+                };
+                let other_slot = rows[custom];
+                rows[custom..custom + DIRECTIONS.len()].fill(fallback);
+                rows[other..other + DIRECTIONS.len()].fill(other_slot);
+                let start = c.banks.iter().position(|name| bank_stem(name) == shared).unwrap_or(i.max(j));
+                let crouch = block % 2 == 1;
+                for form in names(motion, Direction::Forward, crouch, false) {
+                    let layers = layers_from(c, chain, &form, false, false, start);
+                    if layers == [None; 3] { continue; }
+                    [fallback.base, fallback.lower, fallback.upper] = layers;
+                    fallback.inherited_gait = legs_inherited(c, layers);
+                    fallback.stood = crouch && form.starts_with("stand_");
+                    for id in layers { record_name(id, &form); }
+                    rows[other..other + DIRECTIONS.len()].fill(fallback);
+                    break;
+                }
+            }
+            (None, Some(_)) => rows[first..first + DIRECTIONS.len()].fill(cast),
+            (Some(_), None) => rows[second..second + DIRECTIONS.len()].fill(overhand),
+            _ => {}
+        }
     }
 }
 /// The body part a combo action's clip moves: its own `_upper` or `_lower` suffix, else the part
@@ -498,14 +568,12 @@ pub struct Sample {
     pub(super) gait_clock: bool,
     pub(super) combo_action: bool,
     pub(super) tumble_turn: Option<f64>,
-    /// A hit taken by a melee hero: the hit row, its time and its weight, blended over the combo
-    /// pose or his stance and never in place of it.
+    /// The hit row, its time and its weight over the current pose.
     pub overlay: Option<(Row, f64, f64)>,
 }
-/// A hit reaction on a melee hero starts at half weight and fades out at 8 per
-/// second, so it is gone after 0.125 s.
+/// A hit starts at half weight and fades out over an eighth of a second.
 const HIT_OVERLAY_WEIGHT: f64 = 0.5;
-const HIT_OVERLAY_FADE: f64 = 8.;
+pub const HIT_OVERLAY_SECONDS: f64 = 0.125;
 fn wrapped(angle: f64) -> f64 {
     angle.sin().atan2(angle.cos())
 }
@@ -593,9 +661,11 @@ impl Tables {
         }
         let empty = Value::Null;
         let mut preview_blades_off = 0;
-        let options = array(def, "weapons");
+        // Character mounts and the battle's registry include the medal replacements
+        // after the starting arsenal. Keep the same indices when a slot is upgraded.
+        let options = array(def, "weapons").iter().chain(array(def, "awardWeapons"));
         // An ability with no stance leaves a saber wielder in the bound saber stance.
-        let saber_weapon = options.iter().find(|w| {
+        let saber_weapon = options.clone().find(|w| {
             !array(w, "saberHilts").is_empty()
                 || weapon_stance(w).is_some_and(|s| s.to_ascii_lowercase().contains("sabr"))
         });
@@ -613,11 +683,8 @@ impl Tables {
                 }
             }
         };
-        for w in if options.is_empty() {
-            std::slice::from_ref(&empty)
-        } else {
-            options
-        } {
+        let fallback = options.clone().next().is_none().then_some(&empty);
+        for w in options.chain(fallback) {
             let equipped = if weapon_stance(w).is_some() {
                 w
             } else {
@@ -652,10 +719,11 @@ impl Tables {
                             motions.push(motions[plain]);
                             continue;
                         }
-                        let mut forms = names(m, d, posture, alert);
-                        if hero && !posture && matches!(m, Motion::Death | Motion::NeutralDeath) {
-                            forms.insert(0, "stand_deadhero".into());
+                        if m == Motion::HeroDefeat && (!hero || posture) {
+                            motions.push(Row::default());
+                            continue;
                         }
+                        let forms = names(m, d, posture, alert);
                         let mut row = Row {
                             repeats: matches!(
                                 m,
@@ -722,7 +790,15 @@ impl Tables {
                             if gait && !row.exists_stride() {
                                 continue;
                             }
-                            row.inherited_gait = if gait {
+                            // Even an _upper with moving thigh keys must leave a complete
+                            // idle or stride alone. Resolve the leg tracks once at admission.
+                            row.inherited_gait = if (gait || m == Motion::Idle)
+                                && row.lower.is_none()
+                                && row.upper.is_some()
+                                && c.rig.thighs != [None; 2]
+                            {
+                                row.base.is_some_and(|i| c.clips[i].binds_legs(&c.rig))
+                            } else if gait {
                                 row.lower.is_some()
                                     && row.upper.is_some_and(|i| {
                                         c.clips[i].speed <= 1e-4 || !c.clips[i].moves_legs(&c.rig)
@@ -734,12 +810,11 @@ impl Tables {
                                 for id in [row.base, row.lower, row.upper] {
                                     record_name(id, form);
                                 }
-                                // A crouched throw borrows the standing clip (the human
-                                // banks have no crouch_shoot_secondary2): it owns the
-                                // upper body only and the legs stay crouched.
+                                // A crouched shot or throw borrowing a standing clip
+                                // owns only the upper body. The legs stay crouched.
                                 row.stood = posture
                                     && form.starts_with("stand_")
-                                    && matches!(m, Motion::FireSecondary | Motion::FireSecondary2);
+                                    && matches!(m, Motion::Fire | Motion::FireSecondary | Motion::FireSecondary2);
                                 if let Some(block) = config.get(form.as_str()) {
                                     tuning(&mut row, block);
                                 } else {
@@ -768,6 +843,7 @@ impl Tables {
                     }
                 }
             }
+            bind_offhand_slots(c, &chain, &mut motions, &mut record_name);
             let mut combo = Vec::new();
             let mut offhand = [Row::default(); 4];
             let mut throw_anim = Row::default();
@@ -1075,14 +1151,7 @@ impl Tables {
                 let Some(upper) = row.upper else {
                     continue;
                 };
-                let lower = row.lower.filter(|&id| id != upper);
-                let mask = match lower {
-                    Some(_) if row.inherited_gait && c.rig.torso.is_some() => {
-                        super::Mask::Upper(&c.rig.upper)
-                    }
-                    Some(id) => super::Mask::Over(&c.clips[id]),
-                    None => super::Mask::All,
-                };
+                let mask = row.upper_mask(c);
                 let clip = &c.clips[upper];
                 if clip.applied_tracks(mask) == 0 {
                     return Err(format!(
@@ -1383,21 +1452,34 @@ impl Tables {
         // wider sector for the gait already playing.
         let limit = if was_backward { 72_f64 } else { 108_f64 }.to_radians();
         let backward = steering && angle.abs() > limit;
-        let axis = if directed(m, Direction::Left).exists()
-            && directed(m, Direction::Right).exists()
-            && m != Motion::Sprint
-        {
+        // A stance can supply just the arms for a side step. That does not
+        // make it a stride. Use the other side in reverse if it has legs,
+        // otherwise steer a forward/backward cycle under the arms.
+        let lateral = matches!(m, Motion::Walk | Motion::Run)
+            && matches!(dir, Direction::Left | Direction::Right);
+        let mut reverse = false;
+        let mut axis = if lateral && get(m).exists_stride() {
             dir
+        } else if lateral && directed(m, dir.opposite()).exists_stride() {
+            reverse = true;
+            dir.opposite()
         } else if backward {
             Direction::Backward
         } else {
             Direction::Forward
         };
         let mut motion = special.unwrap_or_else(|| directed(m, axis));
-        let mut reverse = false;
-        if steering && !motion.exists() {
-            motion = directed(m, Direction::Forward);
+        if steering && !motion.exists_stride() {
+            axis = Direction::Forward;
+            motion = directed(m, axis);
             reverse = backward;
+        }
+        if lateral && axis != dir && motion.exists_stride() {
+            if let Some(upper) = get(m).upper {
+                motion.lower = motion.lower.or(motion.base.take());
+                motion.upper = Some(upper);
+                motion.inherited_gait = true;
+            }
         }
         if !motion.exists() {
             motion = get(Motion::Idle);
@@ -1449,20 +1531,14 @@ impl Tables {
             }
         };
         let mut combo_action = false;
-        // A soldier who fights with a melee combo (a saber hero) never plays a hit with his whole body: the game
-        // blends it at half weight over what he plays, a swing or, between swings, his stance.
-        let melee = s.combo.is_some();
-        let hit = || {
-            s.impact
-                .map_or_else(|| get(Motion::NeutralHit), |d| directed(Motion::Hit, d))
-        };
         let action = match s.action {
+            Action::Death if s.awarded_hero && get(Motion::HeroDefeat).exists() => {
+                Some(get(Motion::HeroDefeat))
+            }
             Action::Death => Some(s.impact.map_or_else(
                 || get(Motion::NeutralDeath),
                 |d| directed(Motion::Death, d.opposite()),
             )),
-            // A combo row outranks a hit: the game blends the hit over the swing.
-            Action::Hit if combo.is_none() && !melee => Some(hit()),
             _ if m == Motion::Roll => None,
             Action::Fire | Action::FireSecondary | Action::FireSecondary2 | Action::Throw
                 if m == Motion::Sprint && combo.is_none() => None,
@@ -1481,9 +1557,15 @@ impl Tables {
         }
         .filter(|r| r.exists());
         combo_action &= action.is_some();
-        let overlay = ((combo_action || melee) && s.action == Action::Hit)
-            .then(|| (hit(), s.elapsed, HIT_OVERLAY_WEIGHT * (1. - HIT_OVERLAY_FADE * s.elapsed)))
-            .filter(|(row, _, weight)| row.exists() && *weight > 0.);
+        // An explicit hit sample uses its action clock. Live hits run independently
+        // of the weapon, so a shot or reload can continue through the reaction.
+        let overlay = s.hit_elapsed
+            .or((s.action == Action::Hit).then_some(s.elapsed))
+            .filter(|&time| s.action != Action::Death && (0.0..HIT_OVERLAY_SECONDS).contains(&time))
+            .and_then(|time| {
+                let row = s.impact.map_or_else(|| get(Motion::NeutralHit), |d| directed(Motion::Hit, d));
+                row.exists().then_some((row, time, HIT_OVERLAY_WEIGHT * (1. - time / HIT_OVERLAY_SECONDS)))
+            });
         let stride = motion.lower.or(motion.base).map(|i| &c.clips[i]);
         let rate = stride
             .map(|clip| clip.speed * clip.stride_scale)
@@ -1493,7 +1575,7 @@ impl Tables {
         let travel_yaw = if steering {
             let authored = stride.filter(|k| k.speed > 1e-4).map_or_else(
                 || match axis {
-                    Direction::Backward if !reverse => std::f64::consts::PI,
+                    Direction::Backward => std::f64::consts::PI,
                     Direction::Left => std::f64::consts::FRAC_PI_2,
                     Direction::Right => -std::f64::consts::FRAC_PI_2,
                     _ => 0.,
@@ -1989,10 +2071,10 @@ pub(super) mod blend_tests {
         let (row, time, weight) = between.overlay.expect("hit overlay over the stance");
         assert_eq!((row.base, time), (hit, 0.05));
         assert!((weight - 0.3).abs() < 1e-12);
-        // A soldier with no melee combo plays the hit as before.
+        // The same reaction rides over a soldier's stance without taking the action slot.
         let rifleman = tables.sample(&character, &State { combo: None, ..idle }, 0.);
-        assert_eq!(rifleman.action.unwrap().base, hit);
-        assert!(!rifleman.combo_action && rifleman.overlay.is_none());
+        assert!(rifleman.action.is_none() && !rifleman.combo_action);
+        assert_eq!(rifleman.overlay, between.overlay);
         // In a swing the swing keeps playing and the hit rides over it.
         let struck = State { combo: Some(1), anim_time: 0.1, ..idle };
         let over = tables.sample(&character, &struck, 0.);
@@ -2132,6 +2214,87 @@ pub(super) mod blend_tests {
             tables.sample(&character, &sprinting, 0.).motion.base,
             character.named_clip("alder_sabre_stand_runforward")
         );
+    }
+
+    #[test]
+    fn a_character_specific_offhand_override_stays_on_its_authored_fire_slot() {
+        use super::super::Archive;
+        use bfe_content::{actor::build_actor, json};
+        use serde_json::json as j;
+        let actor = build_actor(&json::parse(r#"{"bones":[],"parts":[]}"#).unwrap(), &[]).unwrap();
+        let clip = |name: &str| j!({
+            "crc": zero_hash::crc_hex(name), "frames": 30, "flags": 0, "offset": 0, "tracks": []
+        });
+        let meta = json::parse(&j!({"fps":30,"banks":{
+            "elm_0":{"clips":[clip("elm_rifle_stand_shoot_secondary_full")]},
+            "elm_1":{"clips":[clip("elm_rifle_stand_shoot_secondary2_full")]},
+            "birch":{"clips":[clip("birch_rifle_stand_shoot_secondary_full")]},
+            "cedar":{"clips":[clip("cedar_rifle_stand_shoot_secondary2_full")]}
+        }}).to_string()).unwrap();
+        let archive = Archive::new(&meta, &[]).unwrap();
+        for (bank, action, expected) in [
+            (None, Action::FireSecondary, "elm_rifle_stand_shoot_secondary2_full"),
+            (None, Action::FireSecondary2, "elm_rifle_stand_shoot_secondary_full"),
+            (Some("birch"), Action::FireSecondary, "birch_rifle_stand_shoot_secondary_full"),
+            (Some("birch"), Action::FireSecondary2, "elm_rifle_stand_shoot_secondary_full"),
+            (Some("cedar"), Action::FireSecondary2, "cedar_rifle_stand_shoot_secondary2_full"),
+            (Some("cedar"), Action::FireSecondary, "elm_rifle_stand_shoot_secondary2_full"),
+        ] {
+            let mut banks = vec!["elm_0".into(), "elm_1".into()];
+            banks.extend(bank.map(str::to_owned));
+            let c = Character::bind("guard", &Value::Null, &banks, &actor, &archive, &archive).unwrap();
+            let tables = Tables::new(&c, &Value::Null, &Value::Null, &Value::Null).unwrap();
+            for crouch in [false, true] {
+                let state = State { action, crouch, alert: true, ..Default::default() };
+                let row = tables.sample(&c, &state, 0.).action.unwrap();
+                assert_eq!(row.base, c.named_clip(expected));
+                assert_eq!(row.stood, crouch);
+            }
+        }
+    }
+
+    #[test]
+    fn award_and_starting_guns_keep_their_own_fire_rows_and_crouch_fallback() {
+        use super::super::Archive;
+        use bfe_content::{actor::build_actor, json};
+        use serde_json::json as j;
+        let actor = build_actor(&json::parse(r#"{"bones":[],"parts":[]}"#).unwrap(), &[]).unwrap();
+        let names = [
+            "elm_rifle_stand_shoot_full",
+            "elm_rifle_crouch_shoot_full",
+            "elm_pistol_stand_shoot",
+            "elm_pistol_crouch_shoot",
+            "elm_bazooka_stand_shoot_full",
+            "elm_tool_stand_shoot_upper",
+        ];
+        let clips = names.map(|name| j!({
+            "crc": zero_hash::crc_hex(name), "frames": 16, "flags": 0, "offset": 0, "tracks": []
+        }));
+        let meta = json::parse(&j!({"fps": 30, "banks": {"elm": {"clips": clips}}}).to_string()).unwrap();
+        let archive = Archive::new(&meta, &[]).unwrap();
+        let def = json::parse(r#"{
+            "weapons":[{"AnimationBank":"rifle","MaxPressedTime":3}, {"OffhandWeapon":1}],
+            "awardWeapons":[{"AnimationBank":"pistol","ShotDelay":0.1}, {"AnimationBank":"bazooka"}]
+        }"#).unwrap();
+        let c = Character::bind("figure", &def, &["elm".into()], &actor, &archive, &archive).unwrap();
+        let tables = Tables::new(&c, &def, &Value::Null, &Value::Null).unwrap();
+        for (weapon, crouch, index) in [(0, false, 0), (0, true, 1), (2, false, 2), (2, true, 3), (3, false, 4)] {
+            let state = State { weapon, crouch, action: Action::Fire, alert: true, ..Default::default() };
+            let row = tables.sample(&c, &state, 0.).action.unwrap();
+            assert_eq!(row.base, c.named_clip(names[index]));
+            assert!(!row.stood);
+        }
+        assert_eq!(tables.shot_delay(2), 0.1);
+        // A smaller bank with only a standing upper-body shot and no rifle parent.
+        let def = json::parse(r#"{"weapons":[{"AnimationBank":"tool"}]}"#).unwrap();
+        let meta = json::parse(&j!({"fps": 30, "banks": {"elm": {"clips": [clips[5]]}}}).to_string()).unwrap();
+        let archive = Archive::new(&meta, &[]).unwrap();
+        let c = Character::bind("figure", &def, &["elm".into()], &actor, &archive, &archive).unwrap();
+        let tables = Tables::new(&c, &def, &Value::Null, &Value::Null).unwrap();
+        let state = State { crouch: true, action: Action::Fire, ..Default::default() };
+        let row = tables.sample(&c, &state, 0.).action.unwrap();
+        assert!(row.stood);
+        assert_eq!(row.upper, c.named_clip(names[5]));
     }
 
     #[test]

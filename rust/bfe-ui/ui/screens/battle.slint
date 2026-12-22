@@ -57,8 +57,14 @@ export global BattleModel {
     in-out property <bool> spectate-available;
     in-out property <string> spectator-mode;
     in-out property <string> replay-status;
+    in-out property <bool> touch-spectator: false;
     callback spectate();
+    callback spectator-key(string);
     in-out property <[BattleChatLine]> chat-lines: [];
+    // Battlefront II reuses its own HUD lettering above the filtered menu backdrop.
+    in-out property <image> chat-ink;
+    in-out property <length> chat-ink-width;
+    in-out property <length> chat-ink-height;
     in-out property <bool> chat-open: false;
     in-out property <string> chat-prompt;
     in-out property <string> chat-draft;
@@ -1170,6 +1176,10 @@ export component BattleScreen inherits Rectangle {
     // The spawn screen's foot: its columns end 2.8vh above the bottom (bfe-shell SpawnLayout).
     property <length> foot: 2.8 * Theme.vh;
     public pure function controls-at(px: length, py: length) -> bool {
+        if (spectator-bar.visible && px >= spectator-bar.x && px <= spectator-bar.x + spectator-bar.width
+            && py >= spectator-bar.y && py <= spectator-bar.y + spectator-bar.height) {
+            return true;
+        }
         // The Spectate tag's corner (the tag is narrower than this box at every look and size).
         if (BattleModel.spectate-available && px >= self.width - Theme.bfe-edge - 320px
             && py >= self.height - root.foot - Theme.button-small-height) {
@@ -1189,7 +1199,17 @@ export component BattleScreen inherits Rectangle {
 
     background: transparent;
 
-    if (BattleModel.chat-open || BattleModel.chat-lines.length > 0) && !BattleModel.chat-in-band: BattleChat {
+    if BattleModel.chat-ink-width > 0px && !BattleModel.chat-in-band: Image {
+        x: parent.width * 0.03;
+        y: parent.height * 0.2;
+        width: BattleModel.chat-ink-width;
+        height: BattleModel.chat-ink-height;
+        source: BattleModel.chat-ink;
+        image-fit: fill;
+        opacity: BattleModel.chat-opacity;
+    }
+
+    if (BattleModel.chat-open || BattleModel.chat-lines.length > 0) && !BattleModel.chat-in-band && BattleModel.chat-ink-width == 0px: BattleChat {
         x: parent.width * 0.03;
         y: parent.height * 0.2;
         opacity: BattleModel.chat-opacity;
@@ -1262,14 +1282,22 @@ export component BattleScreen inherits Rectangle {
     // Over a 2005 board, drawn after it: the strip above the page tabs, left of the title, the
     // newest line and the entry at its foot, older lines cut off at its top, so the box covers
     // none of the board.
-    if (BattleModel.chat-open || BattleModel.chat-lines.length > 0) && BattleModel.chat-in-band: Rectangle {
+    if (BattleModel.chat-open || BattleModel.chat-lines.length > 0 || BattleModel.chat-ink-width > 0px) && BattleModel.chat-in-band: Rectangle {
         x: BattleModel.chat-band-x;
         y: BattleModel.chat-band-y;
         width: BattleModel.chat-band-width;
         height: BattleModel.chat-band-height;
         clip: true;
         opacity: BattleModel.chat-opacity;
-        BattleChat {
+        if BattleModel.chat-ink-width > 0px: Image {
+            x: 0px;
+            y: BattleModel.chat-open ? 0px : parent.height - self.height;
+            width: BattleModel.chat-ink-width;
+            height: BattleModel.chat-ink-height;
+            source: BattleModel.chat-ink;
+            image-fit: fill;
+        }
+        if BattleModel.chat-ink-width == 0px: BattleChat {
             x: 0px;
             y: parent.height - self.height;
             width: parent.width;
@@ -1282,7 +1310,7 @@ export component BattleScreen inherits Rectangle {
         x: parent.width - Theme.bfe-edge - self.width;
         y: parent.height - root.foot - self.height;
         variant: ButtonVariant.small;
-        label: "Spectate [F6]";
+        label: BattleModel.touch-spectator ? "Spectate" : "Spectate [F6]";
         opacity: BattleModel.spawn-page-opacity;
         activated => {
             if (!BattleModel.spawn-waiting) {
@@ -1291,7 +1319,30 @@ export component BattleScreen inherits Rectangle {
         }
     }
 
-    if BattleModel.spectator-mode != "" : Rectangle {
+    spectator-bar := Rectangle {
+        visible: BattleModel.spectator-mode != "" && BattleModel.touch-spectator;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - root.foot - self.height;
+        width: min(760px, parent.width - 24px);
+        height: 48px;
+        property <length> gap: 6px;
+        property <length> button-width: (self.width - 3 * self.gap) / 4;
+        for control[index] in [
+            { title: "Previous", key: "ArrowLeft" },
+            { title: "Next", key: "ArrowRight" },
+            { title: BattleModel.spectator-mode == "Battlefield map" ? "Camera" : "Map", key: "KeyM" },
+            { title: BattleModel.replay-status == "" ? "Exit spectator" : "Exit replay", key: "F6" }
+        ] : PageButton {
+            x: index * (spectator-bar.button-width + spectator-bar.gap);
+            width: spectator-bar.button-width;
+            height: spectator-bar.height;
+            label: control.title;
+            variant: ButtonVariant.small;
+            activated => { BattleModel.spectator-key(control.key); }
+        }
+    }
+
+    if BattleModel.spectator-mode != "" && !BattleModel.touch-spectator : Rectangle {
         x: (parent.width - self.width) / 2;
         y: parent.height - self.height - 10px;
         width: min(parent.width, 760px);

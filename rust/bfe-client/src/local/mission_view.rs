@@ -1,6 +1,6 @@
 //! Owned observations crossing from the mission thread to the battle window.
 use arrayvec::ArrayString;
-use bfe_battle_ui::battle2::{MESSAGE_LEAVING_TICKS, MESSAGE_TICKS};
+use bfe_battle_ui::battle2::{AimRelation, HitMarker, MESSAGE_LEAVING_TICKS, MESSAGE_TICKS};
 use bfe_sim::{
     battle::script::{state::ScriptNotification, MissionScore},
     units::infantry::contact::LifeId,
@@ -324,7 +324,9 @@ pub struct Observation {
     /// What the local player controls is outside the battlefield (his leaving countdown runs).
     pub(crate) leaving: bool,
     pub(crate) locked: Option<Locked>,
-    pub(crate) hit_marker: Option<(u32, bool)>,
+    pub(crate) hit_marker: Option<HitMarker>,
+    /// Most recent damage to the player's current soldier, even if healed before the next draw.
+    pub(crate) hurt_at: Option<u32>,
     pub(crate) slots: [Option<Slot>; 2],
     pub(crate) personal: Vec<(usize, i32)>,
     /// Flags captured, hero points and medals by roster slot, for the boards.
@@ -394,6 +396,7 @@ impl Observation {
             leaving: false,
             locked: None,
             hit_marker: None,
+            hurt_at: None,
             slots: [None; 2],
             personal: Vec::with_capacity(capacity),
             tallies: Vec::with_capacity(capacity),
@@ -439,6 +442,7 @@ impl Observation {
         out.leaving = self.leaving;
         out.locked = self.locked;
         out.hit_marker = self.hit_marker;
+        out.hurt_at = self.hurt_at;
         out.personal.clone_from(&self.personal);
         out.tallies.clone_from(&self.tallies);
         out.objectives.clone_from(&self.objectives);
@@ -486,6 +490,25 @@ pub(crate) fn medal_notices(
         }
     }
     *seen = now;
+}
+
+/// The 2005 HUD combines damage within a step. Friendly fire takes priority over
+/// enemy damage, then neutral damage. Any critical impact selects the critical shape.
+pub(crate) fn record_hit(last: &mut Option<HitMarker>, tick: u32, critical: bool, relation: f64) {
+    let relation = if relation > 0. { AimRelation::Friendly } else if relation < 0. { AimRelation::Enemy } else { AimRelation::Neutral };
+    if let Some(previous) = last {
+        if tick < previous.tick {
+            return;
+        }
+        if tick == previous.tick {
+            previous.critical |= critical;
+            if relation == AimRelation::Friendly || previous.relation == AimRelation::Neutral {
+                previous.relation = relation;
+            }
+            return;
+        }
+    }
+    *last = Some(HitMarker { tick, critical, relation });
 }
 
 /// The last complete tick is retained even when the window skips publications.
@@ -649,6 +672,7 @@ impl History {
                 });
                 if !same_life {
                     out.hit_marker = None;
+                    out.hurt_at = None;
                 }
                 self.local_life = Some(b.life);
             }
@@ -656,12 +680,12 @@ impl History {
         if let (Some(contacts), Some(local)) = (world.infantry_contacts(), self.local_life) {
             use bfe_sim::units::infantry::contact::Outcome;
             for event in contacts.since(self.hit_cursor) {
-                if event.outcome == Outcome::Hit
-                    && event.source == Some(local)
-                    && event.target != local
-                    && event.after < event.before
-                {
-                    out.hit_marker = Some((event.tick, event.critical));
+                if event.outcome == Outcome::Hit && event.after < event.before {
+                    if event.target == local {
+                        out.hurt_at = Some(event.tick);
+                    } else if event.source == Some(local) {
+                        record_hit(&mut out.hit_marker, event.tick, event.critical, world.screen_hit_relation(local, event.target));
+                    }
                 }
             }
             self.hit_cursor = contacts.latest;
@@ -671,12 +695,12 @@ impl History {
         if let (Some(strikes), Some(local)) = (world.hull_strikes(), self.local_life) {
             for strike in strikes.since(self.strike_cursor) {
                 if strike.source == Some(local) {
-                    out.hit_marker = Some((strike.tick, strike.critical));
+                    record_hit(&mut out.hit_marker, strike.tick, strike.critical, world.screen_hull_relation(local, strike.hull));
                 }
             }
             self.strike_cursor = strikes.latest;
         }
-        if let Some((hit_tick, critical)) = out.hit_marker {
+        if let Some(HitMarker { tick: hit_tick, critical, .. }) = out.hit_marker {
             let max_ticks = if critical { 90 } else { 30 };
             if tick.saturating_sub(hit_tick) > max_ticks {
                 out.hit_marker = None;
@@ -803,6 +827,22 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::{next_lock_before, unmanned_turret_keys, LockedPose};
+
+    #[test]
+    fn simultaneous_contacts_prioritize_friendly_damage_and_keep_critical_hits() {
+        use super::{record_hit, AimRelation, HitMarker};
+        for order in [[1., 0., -1.], [-1., 1., 0.], [0., -1., 1.]] {
+            let mut mark = None;
+            for relation in order {
+                record_hit(&mut mark, 41, relation < 0., relation);
+            }
+            assert_eq!(mark, Some(HitMarker { tick: 41, critical: true, relation: AimRelation::Friendly }));
+            record_hit(&mut mark, 42, false, -1.);
+            record_hit(&mut mark, 41, true, 1.);
+            assert_eq!(mark, Some(HitMarker { tick: 42, critical: false, relation: AimRelation::Enemy }));
+        }
+    }
+
     use crate::local::{
         launch::Prepared, mission_input::Frame, runtime::Runtime, thread::PublicationSlot,
     };

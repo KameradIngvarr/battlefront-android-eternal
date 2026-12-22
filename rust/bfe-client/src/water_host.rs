@@ -1029,6 +1029,8 @@ impl WaterHost {
     /// The one step of an underwater screen pass, written into the screen
     /// input as the client's ScreenPass wrote it (post.rs): the Low tint's
     /// blended colour, or the Enhanced fog's reads of the scene copy.
+    pub(crate) fn underwater_tint(&self) -> [f64; 4] { self.underwater }
+
     pub fn screen(&self, bridge: &mut Bridge, fog: bool, time: f64) {
         use bfe_render::post as post;
         let step = &mut bridge.r.post.input[..post::STEP];

@@ -12,6 +12,8 @@ use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+pub mod battle;
+
 /// The composed options file (`mods_overlay::COMPOSED_OPTIONS_FILE`).
 pub const OPTIONS_FILE: &str = "/mod-options.json";
 
@@ -58,6 +60,8 @@ pub struct Rule {
     /// The property, in lower case (`geometryname`, `overridetexture`, ...).
     pub property: String,
     pub value: String,
+    /// Optional ID of the exact body or sheet selected by this replay.
+    pub asset: Option<String>,
     pub status: Status,
     /// `skins/<mod>`: where the bodies and pictures the rule names are.
     pub dir: String,
@@ -68,7 +72,7 @@ pub struct Rule {
 pub struct ModRules {
     pub dir: String,
     /// (class, property), both lower case: the value and what it does. Never a play rule.
-    pub rules: BTreeMap<(String, String), (String, Status)>,
+    pub rules: Composed,
     /// A body's file by model name (lower case), under `dir`.
     pub actors: BTreeMap<String, String>,
     /// A picture's file by name (lower case), under `dir`.
@@ -121,6 +125,13 @@ fn rules_file(files: &dyn Files, id: &str) -> Option<Value> {
 /// Every enabled mod's look rules for `mission`, in the order the overlay composed them, with
 /// the choices made of every group.
 pub fn read(files: &dyn Files, mission: &str) -> Vec<ModRules> {
+    read_for_setup(files, mission, None)
+}
+
+/// A scripted scene can only use a skin helper replay for the requests the mission
+/// actually made, in order. Static previews and older rules use the recorded setup.
+/// This selects presentation alone, independently of server-owned play properties.
+pub fn read_for_setup(files: &dyn Files, mission: &str, skin_requests: Option<&[String]>) -> Vec<ModRules> {
     let Some(options) = options(files) else {
         return Vec::new();
     };
@@ -129,7 +140,7 @@ pub fn read(files: &dyn Files, mission: &str) -> Vec<ModRules> {
         let Some(file) = rules_file(files, id) else { continue };
         let choices = entry.get("choices");
         let choice = |group: &str| choices.and_then(|c| c.get(group)).and_then(Value::as_str);
-        if let Some(rules) = compose(&file, mission, &choice, false) {
+        if let Some(rules) = compose(&file, mission, &choice, false, skin_requests) {
             out.push(ModRules {
                 dir: format!("{SKINS_DIR}/{id}"),
                 rules,
@@ -152,13 +163,16 @@ fn names(table: Option<&Value>) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-type Composed = BTreeMap<(String, String), (String, Status)>;
+type Composed = BTreeMap<(String, String), (String, Status, Option<String>)>;
 
 /// The rules a mission's choices make: the defaults' set, then each chosen group's, a set of
 /// groups that change the same classes as their replayed combination where there is one. A
 /// look composition (`play` false) keeps every rule but the play ones, a play composition the
 /// play ones alone; a value of none takes the rule away.
-fn compose<'a>(file: &Value, mission: &str, choice: &dyn Fn(&str) -> Option<&'a str>, play: bool) -> Option<Composed> {
+fn compose<'a>(
+    file: &Value, mission: &str, choice: &dyn Fn(&str) -> Option<&'a str>,
+    play: bool, skin_requests: Option<&[String]>,
+) -> Option<Composed> {
     if file.get("schema").and_then(Value::as_f64) != Some(SCHEMA) {
         return None;
     }
@@ -170,6 +184,12 @@ fn compose<'a>(file: &Value, mission: &str, choice: &dyn Fn(&str) -> Option<&'a 
         }
     }
     let record = file.get("missions")?.get(&mission.to_ascii_lowercase())?;
+    if let (Some(actual), Some(requests)) = (skin_requests, record.get("skinRequests")) {
+        let names = requests.as_array()?;
+        if !names.iter().map(Value::as_str).eq(actual.iter().map(|name| Some(name.as_str()))) {
+            return None;
+        }
+    }
     let entries = file.get("rules").and_then(Value::as_array).unwrap_or(&[]);
     let sets = file.get("sets").and_then(Value::as_array).unwrap_or(&[]);
     let groups = file.get("groups").and_then(Value::as_object)?;
@@ -194,7 +214,8 @@ fn compose<'a>(file: &Value, mission: &str, choice: &dyn Fn(&str) -> Option<&'a 
                 Some(value) => {
                     let status = Status::parse(entry.at(3).and_then(Value::as_str));
                     if (status == Status::Play) == play {
-                        rules.insert(key, (value.to_string(), status));
+                        let asset = entry.at(4).and_then(Value::as_str).map(str::to_ascii_lowercase);
+                        rules.insert(key, (value.to_string(), status, asset));
                     }
                 }
             }
@@ -257,13 +278,19 @@ fn same(rule: &str, own: Option<&str>) -> bool {
 /// was prepared with.
 pub fn for_class(mods: &[ModRules], class: &str, def: &Value) -> Vec<Rule> {
     let class = class.to_ascii_lowercase();
-    let of_class = |m: &ModRules| m.rules.range((class.clone(), String::new())..).next().is_some_and(|((c, _), _)| *c == class);
-    let Some(m) = mods.iter().rev().find(|m| of_class(m)) else {
+    // Current look rules are side-qualified. Older mods use the unqualified class ID.
+    let legacy = class.rsplit_once('/').map(|(_, unit)| unit.to_owned());
+    let Some((m, class)) = mods.iter().rev().find_map(|m| {
+        std::iter::once(&class).chain(legacy.as_ref()).find_map(|key| {
+            let ((first, _), _) = m.rules.range((key.clone(), String::new())..).next()?;
+            (first == key).then_some((m, key.clone()))
+        })
+    }) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for ((_, property), (value, status)) in m.rules.range((class.clone(), String::new())..).take_while(|((c, _), _)| *c == class) {
-        if same(value, def_value(def, property).as_deref()) {
+    for ((_, property), (value, status, asset)) in m.rules.range((class.clone(), String::new())..).take_while(|((c, _), _)| *c == class) {
+        if asset.is_none() && same(value, def_value(def, property).as_deref()) {
             continue;
         }
         match status {
@@ -272,6 +299,7 @@ pub fn for_class(mods: &[ModRules], class: &str, def: &Value) -> Vec<Rule> {
             Status::Look => out.push(Rule {
                 property: property.clone(),
                 value: value.clone(),
+                asset: asset.clone(),
                 status: *status,
                 dir: m.dir.clone(),
             }),
@@ -313,7 +341,16 @@ pub struct PlayRules {
 /// One mod's play rules: (class, property) to its value, a finite number above zero.
 pub type PlayLayer = BTreeMap<(String, String), f64>;
 
+// The reserved mission row is never a soldier class. It uses the same layer order,
+// script switches and server-only composition as the class rules.
+const NOTIFY_RADIUS: (&str, &str) = ("@mission", "aivehiclenotifyradius");
+
 impl PlayRules {
+    pub fn vehicle_notify_radius(&self) -> Option<f64> {
+        let key = (NOTIFY_RADIUS.0.to_owned(), NOTIFY_RADIUS.1.to_owned());
+        self.layers.iter().rev().find_map(|(_, layer)| layer.get(&key).copied())
+    }
+
     pub fn read(files: &dyn Files, mission: &str) -> PlayRules {
         let Some(options) = options(files) else {
             return PlayRules::default();
@@ -326,11 +363,13 @@ impl PlayRules {
             let Some(file) = rules_file(files, id) else { continue };
             let server = entry.get("server");
             let choice = |group: &str| server.and_then(|c| c.get(group)).and_then(Value::as_str);
-            let Some(rules) = compose(&file, mission, &choice, true) else { continue };
+            let Some(rules) = compose(&file, mission, &choice, true, None) else { continue };
             let rules: PlayLayer = rules
                 .into_iter()
-                .filter_map(|(key, (value, _))| {
-                    play_key(&key.1)?;
+                .filter_map(|(key, (value, _, _))| {
+                    if (key.0.as_str(), key.1.as_str()) != NOTIFY_RADIUS {
+                        play_key(&key.1)?;
+                    }
                     Some((key, scale(&value)?))
                 })
                 .collect();
@@ -393,6 +432,9 @@ pub fn play_entries<'u>(play: &PlayRules, units: impl IntoIterator<Item = (&'u s
     let mut out = BTreeMap::new();
     if play.is_empty() {
         return out;
+    }
+    if let Some(radius) = play.vehicle_notify_radius() {
+        out.insert(entry_name(NOTIFY_RADIUS.0, NOTIFY_RADIUS.1), number_text(radius));
     }
     for (class, def) in units {
         for (key, value) in play.changes(class, def) {
@@ -461,6 +503,23 @@ mod tests {
         files
     }
 
+    #[test]
+    fn notify_radius_uses_the_server_switch_and_participates_in_the_fingerprint() {
+        let rules = r#"{"schema":1,"groups":{"slot":{"default":"on"}},"switches":["slot"],
+          "rules":[["@mission","aivehiclenotifyradius","30","play"],["@mission","aivehiclenotifyradius",null,null]],
+          "sets":[[0],[1]],"missions":{"space":{"base":0,"choices":{"slot=off":1}}}}"#;
+        let off = r#"{"slot":"off"}"#;
+        let load = |choices, server| files_with(options_of(&[("pack", choices, server)]), &[("pack", rules)]);
+        let files = load(off, "{}");
+        let play = PlayRules::read(&files, "space");
+        assert_eq!(play.vehicle_notify_radius(), Some(30.0));
+        let entries = play_entries(&play, []);
+        assert_eq!(entries["mod-play/@mission/aivehiclenotifyradius"], "30");
+        assert!(play.contributors(entries.keys().map(String::as_str)).contains("pack"));
+        assert!(PlayRules::read(&files, "other").is_empty());
+        assert!(PlayRules::read(&load("{}", off), "space").is_empty());
+    }
+
     fn files(choices: &str, server: &str) -> MemFiles {
         files_with(options_of(&[("harbour-pack", choices, server)]), &[("harbour-pack", RULES)])
     }
@@ -475,6 +534,47 @@ mod tests {
 
     fn entries(play: &PlayRules, units: &[(&str, &Value)]) -> Vec<(String, String)> {
         play_entries(play, units.iter().copied()).into_iter().collect()
+    }
+
+    #[test]
+    fn change_skin_selects_the_matching_replay_before_manual_choices_and_script_switches() {
+        let text = RULES.replace(r#""base":0"#, r#""base":0,"skinRequests":["Winter","Scout"]"#);
+        let scout = def(r#"{"model":"scout"}"#);
+        let requests = ["Winter".to_string(), "Scout".to_string()];
+        let select = |choices: &str, requests: Option<&[String]>| {
+            let files = files_with(options_of(&[("pack", choices, "{}")]), &[("pack", &text)]);
+            let mods = read_for_setup(&files, "Harbour_con", requests);
+            assert!(PlayRules::read(&files, "harbour_con").is_empty());
+            for_class(&mods, "scout", &scout).into_iter().map(|r| r.value).collect::<Vec<_>>()
+        };
+        assert_eq!(select("{}", Some(&requests)), ["scout_red", "red_coat"]);
+        assert_eq!(select("{}", None), ["scout_red", "red_coat"]);
+        assert!(select("{}", Some(&[])).is_empty());
+        assert!(select("{}", Some(&["Scout".into(), "Winter".into()])).is_empty());
+        assert_eq!(select(r#"{"armour":"blue"}"#, Some(&requests)), ["scout_blue"]);
+        assert!(select(r#"{"scripts":"off","armour":"blue"}"#, Some(&requests)).is_empty());
+    }
+
+    #[test]
+    fn scoped_skin_variants_and_explicit_empty_combinations_keep_the_replay() {
+        let text = r#"{"schema":1,"groups":{"a":{"default":"auto"},"b":{"default":"off"}},
+            "clusters":[["a","b"]],
+            "rules":[["ice__army/scout","geometryname","scout","look","coat1"],
+                     ["ice__army/scout","geometryname","scout","look","coat2"],
+                     ["ice__army/scout","overridetexture","blue","look","blue2"]],
+            "sets":[[0],[1,2],[]],"missions":{"yard":{"base":0,"choices":{"a=blue":1},
+                     "combos":{"a=blue&b=on":2}}}}"#;
+        let scout = def(r#"{"model":"scout","OverrideTexture":"blue"}"#);
+        let select = |choices| {
+            let files = files_with(options_of(&[("pack", choices, "{}")]), &[("pack", text)]);
+            let mods = read(&files, "yard");
+            assert!(for_class(&mods, "army/scout", &scout).is_empty());
+            for_class(&mods, "ice__army/scout", &scout).into_iter().map(|r| r.asset.unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(select("{}"), ["coat1"]);
+        assert_eq!(select(r#"{"a":"blue"}"#), ["coat2", "blue2"]);
+        assert_eq!(select(r#"{"a":"blue","b":"on"}"#), ["coat1"]);
+        assert_eq!(select(r#"{"a":"blue","b":"unrecorded"}"#), ["coat2", "blue2"]);
     }
 
     #[test]

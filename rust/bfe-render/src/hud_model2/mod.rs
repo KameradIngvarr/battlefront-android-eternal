@@ -243,6 +243,7 @@ pub struct Layout {
     output_ramps: Vec<(String, Vec<[f64; 4]>)>,
     mesh_maps: HashMap<String, HashMap<String, String>>,
     pub spawn_map: Option<[f64; 2]>,
+    pub large_map: Option<[f64; 2]>,
 }
 
 impl Layout {
@@ -430,6 +431,13 @@ impl Layout {
         let name = node.values.first().and_then(Value::as_str).unwrap_or("");
         let index = self.widgets.len();
         let vertical = node.property("TextAlignment").get(1).and_then(Value::as_str);
+        if node.name == "map" && !node.property("PositionLarge").is_empty() {
+            self.large_map = Some(measure(
+                node.property("PositionLarge"),
+                3,
+                node.numbers("PositionLarge", [0.; 2])?,
+            ));
+        }
         if node.name == "map" && !node.property("PositionSpawn").is_empty() {
             self.spawn_map = Some(measure(
                 node.property("PositionSpawn"),
@@ -563,6 +571,14 @@ impl Layout {
             self.transform(child, depth + 1)?;
         }
         Ok(())
+    }
+
+    /// The Original layout keeps its core fonts even when a companion is installed.
+    pub fn uses_companion_fonts(&self) -> bool {
+        self.widgets.iter().any(|w| {
+            ["gamefont_small_rema", "gamefont_medium_rema", "gamefont_large_rema"]
+                .iter().any(|name| w.font.eq_ignore_ascii_case(name))
+        })
     }
 
     pub fn binding(&self, kind: &str, signal: &str) -> Option<&Widget> {

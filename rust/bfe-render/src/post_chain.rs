@@ -41,6 +41,32 @@ fn halton(mut i: usize, base: usize) -> f64 {
     value
 }
 impl PostChain {
+    /// Both renderers apply contrast around mid-gray, then brightness, in
+    /// display space. A zero gain bypasses the arithmetic entirely.
+    pub fn set_picture(&mut self, brightness: f64, contrast: f64) {
+        let [brightness, contrast] = [brightness, contrast].map(|v| {
+            if v.is_finite() { v.clamp(0.5, 1.5) } else { 1. }
+        });
+        let grade = if brightness == 1. && contrast == 1. {
+            [0.; 2]
+        } else {
+            [brightness * contrast, brightness * (1. - contrast) * 0.5]
+        };
+        self.input[F::SCENE_GRADE..][..2].copy_from_slice(&grade);
+    }
+
+    pub fn scene_grade(&self) -> [f32; 2] {
+        [self.input[F::SCENE_GRADE] as f32, self.input[F::SCENE_GRADE + 1] as f32]
+    }
+
+    /// When grading, combine the low-quality water overlay with the last
+    /// scene pass. Otherwise retain the original blended draw over the blit.
+    pub fn fold_underwater_tint(&mut self, tint: Option<[f64; 4]>) -> bool {
+        let tint = tint.filter(|_| self.scene_grade() != [0.; 2]);
+        self.input[F::UNDERWATER_TINT..][..4].copy_from_slice(&tint.unwrap_or_default());
+        tint.is_some()
+    }
+
     pub fn invalidate(&mut self) { self.state[S::VALID] = 0.; self.state[S::PENDING] = 0.; }
 
     // Upscaler.resize/begin: output resizing and a cut discard history; input
@@ -141,7 +167,10 @@ impl PostChain {
         let fxaa_source = if fxaa && plain { R::SCENE } else { R::POST };
         if !(fxaa && plain) {
             p.step(P::COMPOSITE,if (fxaa || upscale) && !direct {Some(R::POST)} else {None});
-            p.sampler(U::composite::MAP,R::SCENE); p.sampler(U::composite::BLURRED,R::QUARTER); p.sampler(U::composite::GLOW,glow);
+            p.sampler(U::composite::MAP,R::SCENE);
+            // A plain, adjusted frame owns no blur or bloom images.
+            p.sampler(U::composite::BLURRED, if blur { R::QUARTER } else { R::SCENE });
+            p.sampler(U::composite::GLOW, if bloom { glow } else { R::SCENE });
             p.value(U::composite::BLEND,&[if blur { f[F::BLUR_BLEND] } else { 0. }]);
             p.value(U::composite::BLOOM_STRENGTH,&[if bloom && !hdr {0.65} else {0.}]);
             p.value(U::composite::GLOW_ADD,&[if hdr {f[F::HDR_FACTOR].max(0.)} else {0.}]);
@@ -446,6 +475,24 @@ impl Planner<'_> {
         // Keep the small program kind outside the step record's GPU id. Its
         // declared uniform types come from the same generated shader layout.
         self.program = program;
+        // A program can present directly or feed another pass. Explicitly
+        // clear its cached grade whenever it switches to an intermediate.
+        let (tint, grade) = match program {
+            P::COMPOSITE => (U::composite::UNDERWATER_TINT, U::composite::SCENE_GRADE),
+            P::FXAA => (U::fxaa::UNDERWATER_TINT, U::fxaa::SCENE_GRADE),
+            P::FXAA_FAST => (U::fxaa_fast::UNDERWATER_TINT, U::fxaa_fast::SCENE_GRADE),
+            P::BILINEAR => (U::bilinear::UNDERWATER_TINT, U::bilinear::SCENE_GRADE),
+            P::SPATIAL => (U::spatial::UNDERWATER_TINT, U::spatial::SCENE_GRADE),
+            P::SHARPEN => (U::sharpen::UNDERWATER_TINT, U::sharpen::SCENE_GRADE),
+            _ => return,
+        };
+        if target.is_none() {
+            self.value(tint, &self.f[F::UNDERWATER_TINT..][..4]);
+            self.value(grade, &self.f[F::SCENE_GRADE..][..2]);
+        } else {
+            self.value(tint, &[0.; 4]);
+            self.value(grade, &[0.; 2]);
+        }
     }
     fn value(&mut self,slot: usize,values: &[f64]) {
         if !self.complete { return; }

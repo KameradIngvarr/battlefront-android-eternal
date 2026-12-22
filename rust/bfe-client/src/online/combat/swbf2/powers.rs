@@ -1,6 +1,6 @@
 //! Battlefront II power visual effects: explosions, lightning bolts, bone smolders and blade
-//! landing blasts. They are drawn from the battle's published power events, which an Instant
-//! Action client and a server's clients receive alike.
+//! landing blasts. Instant Action and online clients both use published power events
+//! and each soldier's current buffs.
 use super::{blast_lights::Light, group, Receiver};
 use crate::{
     characters::Characters,
@@ -66,6 +66,8 @@ fn parse_power(bytes: &[u8], sequence: u32, tick: f64) -> Option<NetPower> {
         "hit" => PowerEventKind::Hit,
         "thrown" => PowerEventKind::Thrown,
         "blocked" => PowerEventKind::Blocked,
+        // The body an aura reached: it glows as its class shows a buffed soldier.
+        "buffed" => PowerEventKind::Buffed,
         _ => return None,
     };
     let target = match (w.target_id, w.target_generation) {
@@ -155,6 +157,13 @@ struct PendingBolt {
     charge: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attachment {
+    /// With SmolderVanishDeath off a burn can follow the body after death.
+    Burn { vanish: bool },
+    Buff { channel: usize },
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ActiveSmolder {
     target: (u32, u32),
@@ -162,8 +171,7 @@ struct ActiveSmolder {
     group: usize,
     handle: u32,
     remaining: f64,
-    /// Gone with its body's death (`SmolderVanishDeath`, on unless a weapon turns it off).
-    vanish: bool,
+    attachment: Attachment,
 }
 
 /// An emitter weapon's lasting effect on what it hits: its `SmolderEffect` and
@@ -173,6 +181,79 @@ struct BurnSet {
     effect: String,
     pairs: Vec<(u32, usize)>,
     vanish: bool,
+}
+
+/// The timed modifiers an aura gives, in the order offence, defence, health:
+/// how long each lasts (its ordnance's `Buff*Timer`), and the class property
+/// naming the glow a soldier shows while it lasts.
+const BUFF_TIMERS: [&str; 3] = ["BuffOffenseTimer", "BuffDefenseTimer", "BuffHealthTimer"];
+const BUFF_EFFECTS: [&str; 3] = ["BuffOffenseEffect", "BuffDefenseEffect", "BuffHealthEffect"];
+pub(super) const BUFF_DEFAULTS: [&str; 3] = ["com_sfx_buffed_offense", "com_sfx_buffed_defense", "com_sfx_buffed_regen"];
+/// Custom attachments use the ribcage. Stock glows have their own vertical
+/// offsets from the character root, including the heal's ring at +1 m.
+const BUFF_BONE: &str = "bone_ribcage";
+
+/// An aura weapon (Rage, a heal, a rally): its class hash, the seconds each of
+/// its modifiers lasts (0 for one it does not give), and the glow its own
+/// ordnance names for each, used when the buffed soldier's class names none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AuraBuff {
+    weapon: u32,
+    seconds: [f64; 3],
+    own: [Option<usize>; 3],
+}
+
+/// The glows of buffed soldiers: each aura weapon, and by the wire's class id
+/// the effect group a soldier of that class shows for each modifier.
+#[derive(Clone, Debug, Default)]
+struct Buffs {
+    auras: Vec<AuraBuff>,
+    classes: Vec<[Option<usize>; 3]>,
+    stock: [Option<usize>; 3],
+    /// `award-effects = off` clears the class glows (the fields
+    /// `ff_CommandRemoveAwardEffects` blanks): none is drawn.
+    hidden: bool,
+}
+
+/// A record's text field by its name, or by the name's hash where preparation
+/// had no name for the key (the 2005 class files key properties by hash).
+fn named_or_hashed<'a>(record: &'a Value, field: &str) -> Option<&'a str> {
+    prop_str(record, field).or_else(|| prop_str(record, &zero_hash::fnv1a_hex(field)))
+}
+
+/// An offhand aura's buffs, when its ordnance gives any.
+fn aura_buff(weapon: &Value, names: &[(String, usize)]) -> Option<AuraBuff> {
+    let class = prop_str(weapon, "class").or_else(|| prop_str(weapon, "weapon"))?;
+    let ordnance = weapon.get("ordnance")?;
+    if !prop_str(ordnance, "base").is_some_and(|b| b.eq_ignore_ascii_case("emitterordnance")) {
+        return None;
+    }
+    let seconds: [f64; 3] = std::array::from_fn(|i| prop_f64(ordnance, BUFF_TIMERS[i]).filter(|s| *s > 0.).unwrap_or(0.));
+    if seconds.iter().all(|s| *s <= 0.) {
+        return None;
+    }
+    let own = std::array::from_fn(|i| named_or_hashed(ordnance, BUFF_EFFECTS[i]).and_then(|n| group(names, n)));
+    let weapon = zero_fnv1a_lower(class);
+    (weapon != 0).then_some(AuraBuff { weapon, seconds, own })
+}
+
+/// The glows a soldier of `class` shows while buffed, as the mission's pack
+/// binds the class's (inherited) `Buff*Effect` fields.
+fn class_buff_groups(pack: &Value, class: &str, names: &[(String, usize)]) -> [Option<usize>; 3] {
+    let binding = pack
+        .get("bindings")
+        .and_then(|b| b.get(&format!("entc/{}", class.to_ascii_lowercase())));
+    std::array::from_fn(|i| {
+        let key = BUFF_EFFECTS[i];
+        let field = binding.and_then(|b| b.get(key).or_else(|| b.get(&zero_hash::fnv1a_hex(key))));
+        // Older or partial packs may include the shared effects without
+        // binding every soldier. Respect an explicitly blank override.
+        let name = match field {
+            Some(field) => field.at(0)?.as_str()?,
+            None => BUFF_DEFAULTS[i],
+        };
+        group(names, name)
+    })
 }
 
 pub(crate) struct PowerEffects {
@@ -190,6 +271,7 @@ pub(crate) struct PowerEffects {
     burn_sets: Vec<BurnSet>,
     /// Burns published this frame: the burning life, its set, the seconds left, the event's id.
     burns_due: Vec<((u32, u32), usize, f64, u32)>,
+    buffs: Buffs,
     pub bursts: u32,
     pub bolts: u32,
     pub smolder_starts: u32,
@@ -399,16 +481,26 @@ fn record_aim(receiver: &Receiver, id: (u32, u32)) -> Option<(f64, f64)> {
 
 trait PowerBodies {
     fn is_alive(&self, id: (u32, u32)) -> bool;
+    fn body_hidden(&self, _id: (u32, u32)) -> bool {
+        false
+    }
     fn feet_world(&self, id: (u32, u32)) -> Option<[f64; 3]>;
     fn aim_angles(&self, id: (u32, u32)) -> Option<(f64, f64)>;
     fn hand_world(&mut self, id: (u32, u32)) -> Option<[f64; 3]>;
     fn chest_world(&mut self, id: (u32, u32)) -> Option<[f64; 3]>;
     fn bone_world(&mut self, id: (u32, u32), bone_crc: u32) -> Option<[f64; 3]>;
+    /// The wire's class id of the drawn body, when it is drawn.
+    fn class_registry(&self, _id: (u32, u32)) -> Option<usize> {
+        None
+    }
 }
 
 impl PowerBodies for Characters {
     fn is_alive(&self, id: (u32, u32)) -> bool {
         Characters::is_alive(self, id)
+    }
+    fn body_hidden(&self, id: (u32, u32)) -> bool {
+        Characters::body_hidden(self, id)
     }
     fn feet_world(&self, id: (u32, u32)) -> Option<[f64; 3]> {
         Characters::feet_world(self, id)
@@ -425,6 +517,41 @@ impl PowerBodies for Characters {
     fn bone_world(&mut self, id: (u32, u32), bone_crc: u32) -> Option<[f64; 3]> {
         Characters::bone_world(self, id, bone_crc)
     }
+    fn class_registry(&self, id: (u32, u32)) -> Option<usize> {
+        Characters::class_registry(self, id)
+    }
+}
+
+fn buff_record(receiver: &Receiver, (slot, life): (u32, u32)) -> Option<&[f64; r::STRIDE]> {
+    if receiver.corrections != 0 && receiver.own.id == f64::from(slot) {
+        // An own correction supersedes the delayed public body, even on respawn.
+        return (receiver.own.generation == f64::from(life)).then_some(&receiver.own_fact);
+    }
+    receiver.record(kind::SOLDIER, slot.into(), life.into())
+        .or_else(|| receiver.record(kind::DROIDEKA, slot.into(), life.into()))
+}
+
+fn buff_position(receiver: &Receiver, characters: &mut dyn PowerBodies, id: (u32, u32), bone: u32) -> Option<[f64; 3]> {
+    if characters.body_hidden(id) {
+        return None;
+    }
+    let record = buff_record(receiver, id);
+    if let Some(row) = record {
+        if row[r::DEAD] != 0. || row[r::HEALTH] <= 0. || row[r::SEAT_PRESENT] != 0. {
+            return None;
+        }
+    } else if receiver.swbf2_buff_mask(id).is_some() || !characters.is_alive(id) {
+        return None;
+    }
+    // Prefer the pose on screen. The network body can arrive a frame before its rig.
+    let feet = || record.map(|row| [row[r::POSITION], row[r::POSITION + 1], row[r::POSITION + 2]]);
+    if bone == 0 {
+        characters.feet_world(id).or_else(feet)
+    } else {
+        characters.bone_world(id, bone)
+            .or_else(|| characters.chest_world(id))
+            .or_else(|| feet().map(|p| [p[0], p[1] + 1., p[2]]))
+    }
 }
 
 impl PowerEffects {
@@ -436,7 +563,13 @@ impl PowerEffects {
         let mut class_cones: Vec<(usize, f64)> = Vec::new();
         let mut blast_classes: Vec<(u32, String)> = Vec::new();
         let mut burn_sets: Vec<BurnSet> = Vec::new();
+        let mut buffs = Buffs { hidden: !battle.award_effects, ..Buffs::default() };
         for weapon in &defs.weapons {
+            if let Some(aura) = aura_buff(&weapon.record, names) {
+                if !buffs.auras.iter().any(|a| a.weapon == aura.weapon) {
+                    buffs.auras.push(aura);
+                }
+            }
             if let Some(blast) = blade_blast(&weapon.record, pack, names) {
                 if !blasts.iter().any(|b| b.weapon == blast.weapon) {
                     if let Some(explosion) = prop_str(&weapon.record, "ExplosionName") {
@@ -488,6 +621,12 @@ impl PowerEffects {
             .and_then(|w| w.get("height"))
             .and_then(Value::as_f64)
             .filter(|h| h.is_finite());
+        // Medals and pickups also grant these effects in battles with
+        // no aura weapon. The wire's class registry starts at one.
+        buffs.stock = BUFF_DEFAULTS.map(|name| group(names, name));
+        buffs.classes = std::iter::once([None; 3])
+            .chain(defs.registry.classes.iter().map(|class| class_buff_groups(pack, class, names)))
+            .collect();
         // A blade's explosion is no combat record of its own: its light comes
         // from the class files the battle reads it from.
         let wanted: Vec<&str> = blast_classes.iter().map(|(_, n)| n.as_str()).collect();
@@ -509,10 +648,46 @@ impl PowerEffects {
             lights: Vec::with_capacity(8),
             burn_sets,
             burns_due: Vec::with_capacity(LOG_LEN),
+            buffs,
             bursts: 0,
             bolts: 0,
             smolder_starts: 0,
         })
+    }
+
+    /// The award-effects choice: whether buffed soldiers glow.
+    pub(in crate::online) fn set_buff_glows(&mut self, shown: bool) {
+        self.buffs.hidden = !shown;
+    }
+
+    /// A current buff can start a glow without a cast event (medals, pickups,
+    /// late joins). Older servers still give us the aura's own timed events.
+    fn show_buffs(
+        &mut self,
+        receiver: &Receiver,
+        characters: &mut dyn PowerBodies,
+        target: (u32, u32),
+        aura: Option<AuraBuff>,
+        seed: u32,
+        effects: &mut Spawner,
+    ) {
+        if self.buffs.hidden {
+            return;
+        }
+        let mask = receiver.swbf2_buff_mask(target);
+        let class = characters.class_registry(target)
+            .or_else(|| buff_record(receiver, target).map(|row| row[r::CLASS_ID] as usize));
+        let groups = class.and_then(|c| self.buffs.classes.get(c)).copied().unwrap_or([None; 3]);
+        for (i, class_group) in groups.into_iter().enumerate() {
+            let seconds = aura.map_or(0., |a| a.seconds[i]);
+            if !mask.map_or(seconds > 0., |bits| bits & (1 << i) != 0) {
+                continue;
+            }
+            let Some(group) = class_group.or_else(|| aura.filter(|_| seconds > 0.)?.own[i]) else { continue };
+            let bone = if self.buffs.stock.contains(&Some(group)) { 0 } else { zero_hash::crc(BUFF_BONE) };
+            let Some(at) = buff_position(receiver, characters, target, bone) else { continue };
+            self.start_or_refresh_smolder(target, bone, group, seconds, at, seed.wrapping_add(i as u32), Attachment::Buff { channel: i }, effects);
+        }
     }
 
     pub fn class_lightning_cone(&self, class_registry: usize) -> Option<f64> {
@@ -523,9 +698,10 @@ impl PowerEffects {
     }
 
     fn reset(&mut self, effects: &mut Spawner) {
-        for active in self.smolders.drain(..) {
-            effects.stop(active.handle);
-        }
+        self.smolders.retain(|active| match active.attachment {
+            Attachment::Buff { .. } => !effects.try_kill(active.handle),
+            Attachment::Burn { .. } => !effects.try_stop(active.handle),
+        });
         self.pending_bolts.clear();
         self.lights.clear();
         self.burns_due.clear();
@@ -586,13 +762,13 @@ impl PowerEffects {
         duration: f64,
         position: [f64; 3],
         seed: u32,
-        vanish: bool,
+        attachment: Attachment,
         effects: &mut Spawner,
     ) {
         if let Some(existing) = self
             .smolders
             .iter_mut()
-            .find(|s| s.target == target && s.bone_crc == bone_crc && s.group == group)
+            .find(|s| s.target == target && s.bone_crc == bone_crc && s.group == group && s.attachment == attachment)
         {
             existing.remaining = existing.remaining.max(duration);
             return;
@@ -607,7 +783,7 @@ impl PowerEffects {
                 group,
                 handle,
                 remaining: duration,
-                vanish,
+                attachment,
             });
             self.smolder_starts = self.smolder_starts.saturating_add(1);
         }
@@ -654,35 +830,65 @@ impl PowerEffects {
                 let (bone_crc, group) = self.burn_sets[set].pairs[p];
                 let vanish = self.burn_sets[set].vanish;
                 let Some(at) = characters.bone_world(target, bone_crc).or_else(|| characters.chest_world(target)) else { continue };
-                self.start_or_refresh_smolder(target, bone_crc, group, seconds, at, sequence.wrapping_add(p as u32), vanish, effects);
+                self.start_or_refresh_smolder(target, bone_crc, group, seconds, at, sequence.wrapping_add(p as u32), Attachment::Burn { vanish }, effects);
             }
         }
         self.burns_due.clear();
         // Sync active smolders to each victim's live posed bones and stop expired or dead ones.
+        let mut showing = [0u8; bfe_sim::wire::records::SLOT_COUNT];
         let mut i = 0;
         while i < self.smolders.len() {
             let entry = &mut self.smolders[i];
             entry.remaining -= dt.max(0.);
-            let alive = entry.remaining > 0.
-                && effects.playing(entry.handle)
-                && (!entry.vanish || characters.is_alive(entry.target));
-            if !alive {
-                effects.stop(entry.handle);
+            if !effects.playing(entry.handle) {
                 self.smolders.swap_remove(i);
                 continue;
             }
-            if let Some(pos) = characters
-                .bone_world(entry.target, entry.bone_crc)
-                .or_else(|| characters.chest_world(entry.target))
-            {
-                effects.sync(entry.handle, pos, None, None);
-            } else if !entry.vanish {
-                // The body it burns on is gone.
-                effects.stop(entry.handle);
+            let ended = match entry.attachment {
+                Attachment::Buff { channel } => {
+                    let live = receiver.swbf2_buff_mask(entry.target)
+                        .map_or(entry.remaining > 0., |bits| bits & (1 << channel) != 0);
+                    let at = if live && !self.buffs.hidden {
+                        buff_position(receiver, characters, entry.target, entry.bone_crc)
+                    } else { None };
+                    if let Some(pos) = at {
+                        effects.sync(entry.handle, pos, None, None);
+                        if let Some(bits) = showing.get_mut(entry.target.0 as usize) {
+                            *bits |= 1 << channel;
+                        }
+                        false
+                    } else {
+                        effects.try_kill(entry.handle)
+                    }
+                }
+                Attachment::Burn { vanish } => {
+                    if entry.remaining <= 0. || (vanish && !characters.is_alive(entry.target)) {
+                        effects.try_stop(entry.handle)
+                    } else if let Some(pos) = characters.bone_world(entry.target, entry.bone_crc)
+                        .or_else(|| characters.chest_world(entry.target)) {
+                        effects.sync(entry.handle, pos, None, None);
+                        false
+                    } else {
+                        !vanish && effects.try_stop(entry.handle)
+                    }
+                }
+            };
+            if ended {
                 self.smolders.swap_remove(i);
-                continue;
+            } else {
+                i += 1;
             }
-            i += 1;
+        }
+        if !self.buffs.hidden {
+            // Steady-state buffs already moved with their bodies above. Only
+            // resolve groups and start effects for a new or missing channel.
+            for (target, mask) in receiver.swbf2_buffed_lives() {
+                if showing[target.0 as usize] == mask {
+                    continue;
+                }
+                let seed = target.0.wrapping_mul(3).wrapping_add(target.1.rotate_left(16));
+                self.show_buffs(receiver, characters, target, None, seed, effects);
+            }
         }
     }
 
@@ -700,9 +906,17 @@ impl PowerEffects {
                 continue;
             }
             let head = self.scratch_events[i];
-            // Aura effects already exist and are intentionally left untouched.
-            if head.kind == PowerEventKind::Buffed || head.kind == PowerEventKind::Held {
+            // A hold shows nothing of its own; a buff, the buffed body's glow.
+            if head.kind == PowerEventKind::Held {
                 visited[i] = true;
+                continue;
+            }
+            if head.kind == PowerEventKind::Buffed {
+                visited[i] = true;
+                let aura = self.buffs.auras.iter().find(|a| a.weapon == head.weapon).copied();
+                if let (Some(target), Some(aura)) = (head.target, aura) {
+                    self.show_buffs(receiver, characters, target, Some(aura), head.sequence, effects);
+                }
                 continue;
             }
             // A blade's landing blast shows its explosion once, upright, 0.2 m
@@ -765,6 +979,7 @@ impl PowerEffects {
                 if ev.tick != head.tick
                     || ev.weapon != head.weapon
                     || ev.caster != caster
+                    || ev.kind == PowerEventKind::Buffed
                 {
                     continue;
                 }
@@ -824,7 +1039,7 @@ impl PowerEffects {
                                     smolder_timer,
                                     bone_pos,
                                     ev.sequence.wrapping_add(s_i as u32),
-                                    true,
+                                    Attachment::Burn { vanish: true },
                                     effects,
                                 );
                             }
@@ -870,7 +1085,8 @@ impl PowerEffects {
                             }
                         }
                     }
-                    PowerEventKind::Held | PowerEventKind::Buffed => {}
+                    // Buffed events are handled individually in the outer loop.
+                    PowerEventKind::Buffed | PowerEventKind::Held => {}
                 }
             }
             if saw_cast {
@@ -1087,18 +1303,19 @@ mod tests {
             smolders: Vec::with_capacity(MAX_ACTIVE_SMOLDERS),
             pending_bolts: Vec::with_capacity(MAX_PENDING_BOLTS),
             scratch_events: Vec::with_capacity(LOG_LEN),
+            buffs: Buffs::default(),
             bursts: 0,
             bolts: 0,
             smolder_starts: 0,
         };
         // Start and refresh smolder across three bones, verify timer keeps max and stops cleanly.
-        fx.start_or_refresh_smolder((2, 1), arm_l, 2, 4.75, [0., 1.1, 6.], 1, true, &mut effects);
-        fx.start_or_refresh_smolder((2, 1), arm_r, 3, 4.75, [0., 1.1, 6.], 2, true, &mut effects);
-        fx.start_or_refresh_smolder((2, 1), head, 2, 4.75, [0., 1.65, 6.], 3, true, &mut effects);
+        fx.start_or_refresh_smolder((2, 1), arm_l, 2, 4.75, [0., 1.1, 6.], 1, Attachment::Burn { vanish: true }, &mut effects);
+        fx.start_or_refresh_smolder((2, 1), arm_r, 3, 4.75, [0., 1.1, 6.], 2, Attachment::Burn { vanish: true }, &mut effects);
+        fx.start_or_refresh_smolder((2, 1), head, 2, 4.75, [0., 1.65, 6.], 3, Attachment::Burn { vanish: true }, &mut effects);
         assert_eq!(fx.smolders.len(), 3);
         assert_eq!(fx.smolder_starts, 3);
         fx.smolders[0].remaining = 1.25;
-        fx.start_or_refresh_smolder((2, 1), arm_l, 2, 4.75, [0., 1.1, 6.], 4, true, &mut effects);
+        fx.start_or_refresh_smolder((2, 1), arm_l, 2, 4.75, [0., 1.1, 6.], 4, Attachment::Burn { vanish: true }, &mut effects);
         assert_eq!(fx.smolders.len(), 3);
         assert_eq!(fx.smolders[0].remaining, 4.75);
         assert_eq!(fx.smolder_starts, 3);
@@ -1187,6 +1404,7 @@ mod tests {
             smolders: Vec::with_capacity(MAX_ACTIVE_SMOLDERS),
             pending_bolts: Vec::with_capacity(MAX_PENDING_BOLTS),
             scratch_events: Vec::with_capacity(LOG_LEN),
+            buffs: Buffs::default(),
             bursts: 0,
             bolts: 0,
             smolder_starts: 0,
@@ -1306,6 +1524,7 @@ mod tests {
             smolders: Vec::with_capacity(MAX_ACTIVE_SMOLDERS),
             pending_bolts: Vec::with_capacity(MAX_PENDING_BOLTS),
             scratch_events: Vec::with_capacity(LOG_LEN),
+            buffs: Buffs::default(),
             bursts: 0,
             bolts: 0,
             smolder_starts: 0,
@@ -1371,6 +1590,7 @@ mod tests {
             smolders: Vec::with_capacity(MAX_ACTIVE_SMOLDERS),
             pending_bolts: Vec::with_capacity(MAX_PENDING_BOLTS),
             scratch_events: Vec::with_capacity(LOG_LEN),
+            buffs: Buffs::default(),
             bursts: 0,
             bolts: 0,
             smolder_starts: 0,
@@ -1433,6 +1653,7 @@ mod tests {
             smolders: Vec::with_capacity(MAX_ACTIVE_SMOLDERS),
             pending_bolts: Vec::with_capacity(MAX_PENDING_BOLTS),
             scratch_events: Vec::with_capacity(LOG_LEN),
+            buffs: Buffs::default(),
             bursts: 0,
             bolts: 0,
             smolder_starts: 0,
@@ -1442,5 +1663,252 @@ mod tests {
             NetPower { sequence: 70, tick: 300., caster: (9, 3), target: Some((14, 5)), weapon: 4_000_000_001, kind: PowerEventKind::Blocked, position: Some([1., 2., 3.]) },
             NetPower { sequence: 73, tick: 300., caster: (9, 3), target: None, weapon: 5, kind: PowerEventKind::Cast, position: None },
         ], "named effects and unknown actions are not power events");
+    }
+
+    struct Knight {
+        alive: bool,
+        hidden: bool,
+    }
+    impl PowerBodies for Knight {
+        fn is_alive(&self, _: (u32, u32)) -> bool {
+            self.alive
+        }
+        fn body_hidden(&self, id: (u32, u32)) -> bool {
+            self.hidden && id == (6, 2)
+        }
+        fn feet_world(&self, _: (u32, u32)) -> Option<[f64; 3]> {
+            Some([2., 0., 2.])
+        }
+        fn aim_angles(&self, _: (u32, u32)) -> Option<(f64, f64)> {
+            None
+        }
+        fn hand_world(&mut self, _: (u32, u32)) -> Option<[f64; 3]> {
+            None
+        }
+        fn chest_world(&mut self, _: (u32, u32)) -> Option<[f64; 3]> {
+            Some([2., 1.2, 2.])
+        }
+        fn bone_world(&mut self, _: (u32, u32), bone: u32) -> Option<[f64; 3]> {
+            (bone == zero_hash::crc(BUFF_BONE)).then_some([2., 1.3, 2.])
+        }
+        fn class_registry(&self, id: (u32, u32)) -> Option<usize> {
+            (id == (6, 2)).then_some(1)
+        }
+    }
+
+    fn buff_visuals(buffs: Buffs) -> PowerEffects {
+        PowerEffects {
+            visuals: vec![],
+            blasts: vec![],
+            class_cones: vec![],
+            water_height: None,
+            lights: Vec::with_capacity(8),
+            burn_sets: vec![],
+            burns_due: Vec::with_capacity(LOG_LEN),
+            epoch: 1.0,
+            rng: jsrt::rng::ClassicRandom::new(3.0),
+            smolders: Vec::with_capacity(MAX_ACTIVE_SMOLDERS),
+            pending_bolts: Vec::with_capacity(MAX_PENDING_BOLTS),
+            scratch_events: Vec::with_capacity(LOG_LEN),
+            buffs,
+            bursts: 0,
+            bolts: 0,
+            smolder_starts: 0,
+        }
+    }
+
+    #[test]
+    fn buffs_from_snapshots_follow_local_and_remote_lives_without_cast_events() {
+        use bfe_presentation::layout::{command as c, frame as f, header as h, VERSION};
+        use bfe_sim::gen::{WireField, WireSnapshot};
+        use bfe_sim::wire::{buffered::Encoder, revisions::{Plan, Use, BUFFS, INPUT, SOLDIER}, store_world::buffs, PositionBounds};
+        let names: Vec<_> = BUFF_DEFAULTS.iter().enumerate().map(|(i, s)| (s.to_string(), i + 1)).collect();
+        let pack = bfe_content::json::parse(r#"{"bindings":{"entc/custom":{"BuffDefenseEffect":[]}}}"#).unwrap();
+        let stock = class_buff_groups(&pack, "soldier", &names);
+        assert_eq!(stock, [Some(1), Some(2), Some(3)]);
+        assert_eq!(class_buff_groups(&pack, "custom", &names), [Some(1), None, Some(3)]);
+        assert_eq!(class_buff_groups(&pack, "soldier", &[]), [None; 3], "older packs can omit all three");
+
+        for remote in [false, true] {
+            let mut receiver = Receiver::new(serde_json::Value::Null);
+            receiver.control_family = bfe_family::GameFamily::Swbf2;
+            (receiver.registry, receiver.welcomed) = (true, true);
+            if remote {
+                receiver.network.borrow_mut().admit_swbf2();
+                receiver.swbf2_plan = Some(Plan { kinds: vec![(INPUT, Use::Revision(1)), (SOLDIER, Use::Revision(1)), (BUFFS, Use::Revision(1))] });
+            }
+            let mut encoder = Encoder::new(8);
+            let mut send = |receiver: &mut Receiver, tick: f64, epoch: f64, rows: &[(u8, u8, u8)]| {
+                let mut payload = buffs::REVISION.to_le_bytes().to_vec();
+                for &(slot, life, mask) in rows {
+                    payload.extend([slot, life, 0, 0, 0, mask]);
+                }
+                let field = WireField { id: 0., schema: f64::from(buffs::SCHEMA), generation: epoch, payload };
+                let world = if epoch == 1. { vec![field] } else { vec![] };
+                let snapshot = WireSnapshot { tick, epoch, slots: vec![], world };
+                for part in encoder.encode(&snapshot, None, 3., PositionBounds::LEGACY.width()).unwrap() {
+                    receiver.message(false, part, tick * 50.);
+                }
+                assert_eq!(receiver.fault, None);
+            };
+            send(&mut receiver, 3., 1., &[(6, 2, 7)]);
+            assert_eq!(receiver.swbf2_buff_mask((6, 2)), Some(7));
+            let mut row = [0.; r::STRIDE];
+            row[r::KIND] = kind::SOLDIER as f64;
+            row[r::ID] = 6.;
+            row[r::GENERATION] = 2.;
+            row[r::CLASS_ID] = 1.;
+            row[r::HEALTH] = 100.;
+            if remote {
+                receiver.insert_fact(kind::SOLDIER, row);
+            } else {
+                receiver.corrections = 1;
+                receiver.own.id = 6.;
+                receiver.own.generation = 2.;
+                receiver.own.alive = true;
+                receiver.own_fact = row;
+            }
+            let mut fx = buff_visuals(Buffs { stock, classes: vec![[None; 3], stock], ..Buffs::default() });
+            let mut effects = test_spawner(3);
+            let step = |fx: &mut PowerEffects, receiver: &Receiver, effects: &mut Spawner, hidden| {
+                effects.owner.input[f::VERSION] = VERSION.into();
+                effects.owner.input[f::PRESENT] = 1.;
+                effects.owner.input[f::DT] = 0.1;
+                effects.owner.input[f::COMMANDS] = 0.;
+                let mut body = Knight { alive: true, hidden };
+                fx.frame_with_bodies(receiver, &mut body, 1., effects, &mut |_, _, _| None);
+                effects.frame();
+            };
+            step(&mut fx, &receiver, &mut effects, false);
+            assert_eq!(fx.smolders.iter().map(|s| s.group).collect::<Vec<_>>(), vec![1, 2, 3]);
+            let root = f::STRIDE + c::POSITION;
+            assert_eq!(&effects.owner.input[root..root + 3], &[2., 0., 2.], "stock offsets start at the character root");
+            assert!(effects.owner.header[h::DRAWS] >= 3.);
+            step(&mut fx, &receiver, &mut effects, false);
+            assert_eq!(fx.smolder_starts, 3, "unchanged buffs keep their effect handles");
+            let first = fx.smolders[0].handle;
+            send(&mut receiver, 6., 1., &[(6, 2, 2)]);
+            step(&mut fx, &receiver, &mut effects, false);
+            assert_eq!(fx.smolders.iter().map(|s| s.group).collect::<Vec<_>>(), vec![2]);
+            assert!(!effects.playing(first));
+            step(&mut fx, &receiver, &mut effects, true);
+            assert!(fx.smolders.is_empty(), "the camera cannot see its own hidden body");
+            step(&mut fx, &receiver, &mut effects, false);
+            assert_eq!(fx.smolders.len(), 1, "back in third person during the same buff");
+            fx.set_buff_glows(false);
+            step(&mut fx, &receiver, &mut effects, false);
+            assert!(fx.smolders.is_empty());
+            fx.set_buff_glows(true);
+            step(&mut fx, &receiver, &mut effects, false);
+            assert_eq!(fx.smolders.len(), 1);
+            send(&mut receiver, 9., 1., &[]);
+            step(&mut fx, &receiver, &mut effects, false);
+            assert!(fx.smolders.is_empty() && effects.owner.header[h::DRAWS] == 0.);
+            // Rally on the officer and an ally. The brief cast ring has
+            // already disappeared by the time this viewer arrives.
+            row[r::ID] = 7.;
+            row[r::GENERATION] = 1.;
+            receiver.insert_fact(kind::SOLDIER, row);
+            send(&mut receiver, 12., 1., &[(6, 2, 2), (7, 1, 2)]);
+            step(&mut fx, &receiver, &mut effects, false);
+            assert_eq!(fx.smolders.iter().map(|s| (s.target, s.group)).collect::<Vec<_>>(),
+                [((6, 2), 2), ((7, 1), 2)]);
+            assert_eq!(names[1].0, "com_sfx_buffed_defense");
+            step(&mut fx, &receiver, &mut effects, true);
+            assert_eq!(fx.smolders.iter().map(|s| s.target).collect::<Vec<_>>(), [(7, 1)]);
+            send(&mut receiver, 15., 1., &[(6, 3, 7)]);
+            step(&mut fx, &receiver, &mut effects, false);
+            assert!(fx.smolders.is_empty(), "the next life's buffs never light the previous body");
+            send(&mut receiver, 18., 2., &[]);
+            assert_eq!(receiver.swbf2_buff_mask((6, 3)), None, "a new epoch clears the last battle");
+        }
+    }
+
+    #[test]
+    fn an_auras_buffed_bodies_glow_with_their_class_effect_until_the_buff_or_the_body_ends() {
+        use bfe_presentation::network_layout::net_record as wire;
+        let names = vec![("inv_fury_glow".to_string(), 1), ("inv_mend_glow".to_string(), 2), ("inv_ward_glow".to_string(), 3)];
+        // The aura's record: an offhand emitter whose ordnance gives an
+        // offence and a health modifier, naming no glow of its own.
+        let fury = bfe_content::json::parse(
+            r#"{"class":"inv_power_fury","base":"cannon","channel":1,"ordnance":{"base":"emitterordnance","Radius":"7",
+              "BuffOffenseTimer":"10","BuffOffenseMult":"2","BuffHealthTimer":"4","BuffHealthRate":"20"}}"#,
+        )
+        .unwrap();
+        let aura = aura_buff(&fury, &names).expect("an aura that buffs");
+        assert_eq!(aura, AuraBuff { weapon: zero_fnv1a_lower("inv_power_fury"), seconds: [10., 0., 4.], own: [None; 3] });
+        let cone = bfe_content::json::parse(r#"{"class":"inv_power_shove","base":"cannon","ordnance":{"base":"emitterordnance","ConeLength":"9"}}"#).unwrap();
+        assert!(aura_buff(&cone, &names).is_none(), "a cone gives no buff");
+        // The class's glows as the pack binds them: by name, or by the name's
+        // hash where preparation had no name for the key.
+        let pack = bfe_content::json::parse(&format!(
+            r#"{{"bindings":{{"entc/inv_knight":{{"{}":["INV_FURY_GLOW"],"BuffHealthEffect":["inv_mend_glow"],"BuffDefenseEffect":["inv_ward_glow"]}}}}}}"#,
+            zero_hash::fnv1a_hex("BuffOffenseEffect")
+        ))
+        .unwrap();
+        assert_eq!(class_buff_groups(&pack, "INV_Knight", &names), [Some(1), Some(3), Some(2)]);
+        assert_eq!(class_buff_groups(&pack, "inv_squire", &names), [None; 3]);
+
+        let fresh = |hidden: bool| buff_visuals(Buffs {
+            auras: vec![aura],
+            classes: vec![[None; 3], class_buff_groups(&pack, "inv_knight", &names)],
+            hidden,
+            ..Buffs::default()
+        });
+        let mut receiver = Receiver::new(serde_json::Value::Null);
+        receiver.epoch = 1.0;
+        let mut row = [0.; wire::STRIDE];
+        let weapon = zero_fnv1a_lower("inv_power_fury");
+        let cast = format!(r#"{{"kind":"power","action":"cast","weaponId":{weapon},"ownerId":6,"ownerGeneration":2,"position":[2,0,2]}}"#);
+        let buffed = format!(r#"{{"kind":"power","action":"buffed","weaponId":{weapon},"ownerId":6,"ownerGeneration":2,"targetId":6,"targetGeneration":2}}"#);
+        for (id, bytes) in [(50., cast.as_bytes()), (51., buffed.as_bytes())] {
+            row[wire::KIND] = kind::COMBAT as f64;
+            row[wire::SCHEMA] = 8.;
+            row[wire::ID] = id;
+            row[wire::GENERATION] = 1.;
+            row[wire::TICK] = 90.;
+            receiver.publications.push(&row, bytes);
+        }
+        let mut effects = test_spawner(3);
+        let mut knight = Knight { alive: true, hidden: false };
+        let mut no_ray = |_: [f64; 3], _: [f64; 3], _: f64| None;
+        let hidden_by_option = |choice| {
+            let json = serde_json::json!({"mods":{"pack":{"choices":{"award-effects":choice}}}});
+            !bfe_content::mod_rules::battle::Presentation::from_json(Some(json.to_string().as_bytes()), None).award_effects
+        };
+        let mut fx = fresh(hidden_by_option("on"));
+        fx.frame_with_bodies(&receiver, &mut knight, 0., &mut effects, &mut no_ray);
+        let ribs = zero_hash::crc(BUFF_BONE);
+        let lit: Vec<((u32, u32), u32, usize, f64)> = fx.smolders.iter().map(|s| (s.target, s.bone_crc, s.group, s.remaining)).collect();
+        assert_eq!(lit, vec![((6, 2), ribs, 1, 10.), ((6, 2), ribs, 2, 4.)], "the class's offence glow for 10 s and its health glow for 4 s");
+        receiver.publications.clear();
+        fx.frame_with_bodies(&receiver, &mut knight, 5., &mut effects, &mut no_ray);
+        assert_eq!(fx.smolders.iter().map(|s| s.group).collect::<Vec<_>>(), vec![1], "the health glow ends with its modifier");
+        knight.alive = false;
+        fx.frame_with_bodies(&receiver, &mut knight, 0.1, &mut effects, &mut no_ray);
+        assert!(fx.smolders.is_empty(), "death clears the buff and its glow");
+
+        // award-effects off: the class glows are not drawn.
+        let mut receiver_off = Receiver::new(serde_json::Value::Null);
+        receiver_off.epoch = 1.0;
+        receiver_off.publications.push(&row, buffed.as_bytes());
+        let mut hidden = fresh(hidden_by_option("off"));
+        hidden.frame_with_bodies(&receiver_off, &mut Knight { alive: true, hidden: false }, 0., &mut effects, &mut no_ray);
+        assert!(hidden.smolders.is_empty());
+
+        // A new life can arrive before the client has a posed rig for it.
+        let mut fact = [0.; wire::STRIDE];
+        fact[wire::ID] = 6.;
+        fact[wire::GENERATION] = 2.;
+        fact[wire::HEALTH] = 100.;
+        fact[wire::CLASS_ID] = 1.;
+        receiver_off.insert_fact(kind::SOLDIER, fact);
+        hidden.set_buff_glows(true);
+        hidden.frame_with_bodies(&receiver_off, &mut Knight { alive: false, hidden: false }, 0., &mut effects, &mut no_ray);
+        assert_eq!(hidden.smolders.len(), 2, "the live record keeps a newly arrived buff visible");
+        receiver_off.publications.clear();
+        hidden.set_buff_glows(false);
+        hidden.frame_with_bodies(&receiver_off, &mut Knight { alive: true, hidden: false }, 0., &mut effects, &mut no_ray);
+        assert!(hidden.smolders.is_empty(), "turning off award effects also stops existing glows");
     }
 }

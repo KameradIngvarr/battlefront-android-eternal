@@ -4,7 +4,7 @@ use super::{
     SlotKind, Target, Team, MESSAGE_TICKS,
 };
 use bfe_render::hud_model2::{Widget, PLANE};
-use bfe_render::interface::{rotate_z, translate, Color, UV};
+use bfe_render::interface::{rotate_z, translate, Anchor, Color, Instrument, MessagePanel, UV};
 
 
 #[allow(clippy::too_many_arguments)]
@@ -14,14 +14,32 @@ pub(super) fn draw(
     f: f32,
     takeoff_key: &str,
     hero_keys: &[String; 2],
-    pad_hints: &[String],
+    hints: &[String],
+    change_unit: &str,
     memory: &mut Memory,
     style: &mut ReticleStyle,
 ) {
     // Bound labels attached to instruments before admitting optional lists into the frame.
     p.glyph_limit = 32;
+    if memory.large_map {
+        // The PC chart replaces combat instruments. Damage and the active
+        // control hint still reach the player while the chart is open.
+        hurt(p, v, f, &mut memory.hurt);
+        p.instrument(Instrument::TacticalMap, |p| tactical_map(p, v, f));
+        if let Some(prompt) = v.enter_prompt {
+            p.instrument(Instrument::Prompt, |p| super::space::tooltip(p, prompt, hints, change_unit));
+        } else if let Some((slot, opacity)) = v.tooltip {
+            p.instrument(Instrument::Prompt, |p| super::space::hint(p, slot, opacity, takeoff_key, hints));
+        }
+        leaving(p, v, f, &mut memory.leaving);
+        return;
+    }
     let body = v.body.as_ref();
+    let first = p.surface.batch_mut().count;
     let scoped = v.vehicle.is_none() && v.aim.scope.is_some_and(|name| scope_overlay(p, name));
+    p.surface.batch_mut().mark(first, Anchor::Aim(CENTRE));
+    // Above the scope's opaque surround, below the reticle and instruments.
+    hurt(p, v, f, &mut memory.hurt);
     let show_reticle = v.vehicle.is_some()
         || body.is_some_and(|b| {
             !b.reticle.is_empty() || !b.slots.iter().flatten().any(|s| s.kind == SlotKind::Saber)
@@ -43,6 +61,11 @@ pub(super) fn draw(
             .filter(|_| !scoped)
             .map_or(anchor, |xy| p.viewport_point([f64::from(xy[0]), f64::from(xy[1])]));
         reticle_offset = [at[0] - anchor[0], at[1] - anchor[1]];
+        let first = p.surface.batch_mut().count;
+        let pivot = [
+            0.5 + (p.matrix[0] * at[0] + p.matrix[12]) / PLANE[0],
+            0.5 - (p.matrix[5] * at[1] + p.matrix[13]) / PLANE[1],
+        ];
         // A ground hull's seat aims with its own weapon's reticle picture.
         let seat_reticle = v.vehicle.and_then(|seat| seat.ground).map(|ground| ground.reticle);
         let weapon = match body {
@@ -70,13 +93,18 @@ pub(super) fn draw(
         if let Some(seat) = v.vehicle.filter(|seat| seat.ground.is_some()) {
             weapon_rings(p, &seat.slots, v.tick, f, reticle_offset, &mut memory.overheat);
         }
+        p.surface.batch_mut().mark(first, Anchor::Aim(pivot));
     }
     if let Some(target) = &v.target {
-        target_info(p, target, v.team, f);
+        let opacity = memory.panel.opacity(target.lock, target.fading, v.tick, f);
+        target_info(p, target, v.team, f, opacity);
+    } else {
+        memory.panel = TargetPanel::Hidden;
     }
     if let Some(vehicle) = v.vehicle.as_ref() {
         super::space::flight(p, vehicle, v.tick, f, reticle_offset, &mut memory.overheat);
     } else if let Some(body) = body {
+        let first = p.surface.batch_mut().count;
         let awarded = body.role == Role::AwardedHero;
         let health = if awarded {
             "player1.hero.healthFraction"
@@ -91,32 +119,46 @@ pub(super) fn draw(
             }
         }
         energy(p, body.stamina, body.exhausted, f);
-        jetpack(p, v, f, &mut memory.jet);
+        p.mark_instrument(first, Instrument::Health);
+        p.instrument(Instrument::Jetpack, |p| jetpack(p, v, f, &mut memory.jet));
         equipment(p, &body.slots, v.tick, f);
         // Boarding a vehicle or turret is a control hint; another boarding text stands alone.
         let hinted = matches!(v.enter_prompt, Some(Caption::Key(super::ENTER_VEHICLE | super::ENTER_TURRET)));
         if let Some(prompt) = v.enter_prompt.filter(|_| !hinted) {
-            super::space::tooltip(p, prompt);
+            p.instrument(Instrument::Prompt, |p| super::space::tooltip(p, prompt, hints, change_unit));
         }
     }
     scores(p, v, f, &mut memory.bleed);
     // Space Assault switches the small map off; its critical systems use that corner.
     if v.mode == super::Mode::SpaceAssault {
-        super::space::assault(p, v, f, &mut memory.flashes);
+        p.instrument(Instrument::Systems, |p| super::space::assault(p, v, f, &mut memory.flashes));
     } else {
-        radar(p, v, f);
+        p.instrument(Instrument::Radar, |p| { radar(p, v, f, false); });
     }
-    timer(p, v);
-    capture(p, v, f);
+    #[cfg(target_os = "android")]
+    if v.mode != super::Mode::SpaceAssault && p.map_touch_bounds.is_none() {
+        p.place([0.5, 0.]);
+        let area = [466., 66., 92., 40.];
+        p.solid(area, [0., 0., 0., 0.55]);
+        p.set_line(Setting { font: "gamefont_small", align: 1, valign: 1, shadow: true, scale: 1., spacing: super::paint::TEXT_SPACING },
+            [512., 86.], [0., 0.], WHITE, format_args!("MAP"));
+        p.map_touch_area(area);
+    }
+    p.instrument(Instrument::Clock, |p| timer(p, v));
+    p.instrument(Instrument::Capture, |p| capture(p, v, f));
     // The change of unit at a post holds the strip while he may (a control hint waits).
     let changing = matches!(v.enter_prompt, Some(Caption::Key(super::CHANGE_UNIT)));
     if let Some((slot, opacity)) = v.tooltip.filter(|_| !changing) {
-        super::space::hint(p, slot, opacity, takeoff_key, pad_hints);
+        p.instrument(Instrument::Prompt, |p| super::space::hint(p, slot, opacity, takeoff_key, hints));
     }
-    stats(p, v, f, &mut memory.stats);
-    flags(p, v, f, &mut memory.flag_marks);
-    hero_offer(p, v, hero_keys);
-    messages(p, v, f);
+    p.instrument(Instrument::Stats, |p| stats(p, v, f, &mut memory.stats));
+    p.instrument(Instrument::Flags, |p| flags(p, v, f, &mut memory.flag_marks));
+    p.instrument(Instrument::Offer, |p| hero_offer(p, v, hero_keys));
+    p.instrument(Instrument::Messages, |p| {
+        messages(p, MessageList {
+            tick: v.tick, player: v.player, team: v.team, mode: v.mode, events: v.events,
+        }, f, None);
+    });
     leaving(p, v, f, &mut memory.leaving);
 }
 
@@ -149,11 +191,13 @@ fn names(p: &mut Painter<'_>, v: &BattleView<'_>) {
     }
     p.place(CENTRE);
     let setting = Setting { font: "gamefont_small", align: 2, valign: 1, shadow: true, scale: 1., spacing: super::paint::TEXT_SPACING };
-    for tag in v.names.iter().filter(|tag| tag.alpha > 0.) {
+    for (i, tag) in v.names.iter().enumerate().filter(|(_, tag)| tag.alpha > 0.) {
+        let first = p.surface.batch_mut().count;
         let at = p.viewport_point([f64::from(tag.at[0]), f64::from(tag.at[1])]);
         let mut color = team_color(tag.friendly);
         color[3] *= f64::from(tag.alpha);
         p.set_line(setting, at, [0., 0.], color, format_args!("{}", tag.name));
+        p.surface.batch_mut().mark(first, Anchor::Name(i, tag.at.map(f64::from)));
     }
 }
 
@@ -173,7 +217,8 @@ fn flag_world_marks(p: &mut Painter<'_>, v: &BattleView<'_>) {
         scale: 1.,
         spacing: super::paint::TEXT_SPACING,
     };
-    for flag in v.flags {
+    for (i, flag) in v.flags.iter().enumerate() {
+        let first = p.surface.batch_mut().count;
         let Some(screen) = flag.screen else {
             continue;
         };
@@ -203,6 +248,7 @@ fn flag_world_marks(p: &mut Painter<'_>, v: &BattleView<'_>) {
                 p.icon([at[0] - w * 0.5, at[1] - h, w, h], "hud_target_flag_onscreen", color);
             }
         }
+        p.surface.batch_mut().mark(first, Anchor::Flag(i, screen.map(f64::from)));
     }
 }
 
@@ -280,9 +326,6 @@ pub(super) const HERO_OFFER_KEY: &str = "add5467c";
 /// The game's hero offer (`player1.heroSelect`): "Play as <hero>?" and the whole seconds left to take
 /// it, while a hero is offered to the player, as its HUD shows them.
 fn hero_offer(p: &mut Painter<'_>, v: &BattleView<'_>, keys: &[String; 2]) {
-    if cfg!(target_os = "android") {
-        return;
-    }
     let Some(offer) = v.hero_offer else {
         return;
     };
@@ -295,8 +338,8 @@ fn hero_offer(p: &mut Painter<'_>, v: &BattleView<'_>, keys: &[String; 2]) {
         // Draw each line of the localized offer below the preceding line.
         // The controls follow the hero name.
         let pattern = Caption::Key(HERO_OFFER_KEY).resolve(p.catalog);
-        let step = p.surface.line_height(&w.font) * super::paint::TEXT_SCALE;
-        let pattern = with_keys(pattern, keys);
+        let step = p.line_height(&w.font);
+        let pattern = with_keys(pattern, keys, p.catalog);
         // The game's second line names both keys, longer than the HUD's usual bound on one label.
         let bound = std::mem::replace(&mut p.glyph_limit, OFFER_GLYPHS);
         for (row, line) in pattern.split('\n').enumerate() {
@@ -322,19 +365,19 @@ const OFFER_GLYPHS: usize = 96;
 /// Substitute the assigned Accept and Decline keys in order.
 /// The two bracketed fields may contain different bindings.
 /// All other text, including line breaks, comes from the supplied pattern.
-pub(super) fn with_keys(pattern: &str, keys: &[String; 2]) -> String {
-    let mut out = String::with_capacity(pattern.len() + 16);
-    let mut rest = pattern;
-    for key in keys {
-        let Some((head, after)) = rest.split_once('[') else { break };
-        let Some((_, tail)) = after.split_once(']') else { break };
-        out.push_str(head);
-        out.push('[');
-        out.push_str(if key.is_empty() { &after[..after.len() - tail.len() - 1] } else { key });
+pub(super) fn with_keys(pattern: &str, keys: &[String; 2], catalog: &bfe_render::hud_model2::catalog::Catalog) -> String {
+    let count = pattern.split('[').skip(1).filter(|field| field.contains(']')).take(2).count();
+    let mut out = super::tips::bind(pattern, &keys[..count]);
+    let mut separator = "\n";
+    for (i, key) in keys.iter().enumerate().skip(count).filter(|(_, key)| !key.is_empty()) {
+        let (name, fallback) = [("ifs.controls.accept", "Accept"), ("ifs.controls.decline", "Decline")][i];
+        out.push_str(separator);
+        out.push_str(catalog.localized(name).unwrap_or(fallback).trim());
+        out.push_str(" [");
+        out.push_str(key);
         out.push(']');
-        rest = tail;
+        separator = "  ";
     }
-    out.push_str(rest);
     out
 }
 
@@ -389,6 +432,111 @@ fn leaving(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32, memory: &mut Leaving
     p.set_line(setting, centre, [0.; 2], color, format_args!("{text}"));
 }
 
+/// Slots and generations can coincide across soldier, ground and space registries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Controlled {
+    Soldier(super::Subject),
+    Ground(super::Subject),
+    Craft(super::Subject),
+    Turret(super::Subject),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Hurt {
+    seen: Option<(Controlled, u32, f32)>,
+    since: Option<u32>,
+}
+
+/// An awarded hero's lifetime debit, 10 health a second taken off without any damage
+/// (`bfe_sim` `battle::rules::hero_health::LIFETIME_DEBIT_PER_SECOND`), per tick. Online
+/// the role does not distinguish awarded heroes. Confirmed contacts bypass this filter.
+const HURT_DRAIN_PER_TICK: f32 = 10. / 60.;
+
+impl Hurt {
+    fn strength(&mut self, observed: Option<(Controlled, f32)>, hit: Option<u32>, tick: u32, fraction: f32) -> f64 {
+        let Some((subject, health)) = observed.filter(|(_, hp)| hp.is_finite()) else {
+            *self = Self::default();
+            return 0.;
+        };
+        match self.seen {
+            Some((last_subject, last_tick, last)) if last_subject == subject && last_tick <= tick => {
+                // Corrections can change health on the same displayed tick. Ground hull
+                // health is already a fraction, so never apply the soldier's debit to it.
+                let threshold = if matches!(subject, Controlled::Soldier(_)) {
+                    HURT_DRAIN_PER_TICK * (tick - last_tick).max(1) as f32 + 1e-3
+                } else {
+                    0.
+                };
+                if last - health > threshold {
+                    self.since = Some(tick);
+                }
+            }
+            _ => self.since = None,
+        }
+        self.seen = Some((subject, tick, health));
+        if matches!(subject, Controlled::Soldier(_)) {
+            self.since = self.since.max(hit.filter(|&at| at <= tick));
+        }
+        let Some(since) = self.since else { return 0. };
+        let frac = if fraction.is_finite() { fraction.clamp(0., 1.) } else { 0. };
+        let age = f64::from(tick - since) + f64::from(frac);
+        bfe_render::interface::damage_strength(age / 60.)
+    }
+}
+
+fn hurt(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32, memory: &mut Hurt) {
+    let observed = if let Some(vehicle) = v.vehicle {
+        let subject = if vehicle.ground.is_some() {
+            Controlled::Ground(vehicle.subject)
+        } else if vehicle.flight == super::Flight::None {
+            Controlled::Turret(vehicle.subject)
+        } else {
+            Controlled::Craft(vehicle.subject)
+        };
+        Some((subject, vehicle.hull.value.current))
+    } else {
+        v.body.map(|b| (Controlled::Soldier(b.subject), b.health.value.current))
+    };
+    let strength = memory.strength(observed, v.hurt_at, v.tick, f);
+    if strength <= 0. { return; }
+    let [r, g, b] = WARNING_RED;
+    p.place(CENTRE);
+    let window = super::end::window(p);
+    p.solid(window, [r, g, b, 0.08 * strength]);
+    let solid = p.surface.solid_texture();
+    p.surface.batch_mut().damage_edges(solid, strength);
+}
+
+#[test]
+fn hurt_flash_skips_drain_and_clears_between_lives() {
+    let mut hurt = Hurt::default();
+    let body = |generation, hp| Some((Controlled::Soldier(super::Subject { id: 1, generation }), hp));
+    assert_eq!(hurt.strength(body(1, 100.), None, 0, 0.), 0.);
+    assert_eq!(hurt.strength(body(1, 99.), None, 6, 0.), 0.);
+    assert_eq!(hurt.strength(body(1, 100.), None, 7, 0.), 0.);
+    assert_eq!(hurt.strength(body(1, 50.), None, 8, 0.), 1.);
+    assert_eq!(hurt.strength(body(1, 50.), None, 8, 0.5), 1.);
+    assert_eq!(hurt.strength(body(1, 50.), None, 38, 0.), 0.);
+    assert_eq!(hurt.strength(body(1, 40.), None, 38, 0.), 1., "same-tick correction");
+    assert_eq!(hurt.strength(body(2, 20.), None, 39, 0.), 0.);
+    assert_eq!(hurt.strength(body(2, 10.), None, 40, 0.), 1.);
+    assert_eq!(hurt.strength(None, None, 41, 0.), 0.);
+    assert_eq!(hurt.strength(body(2, 5.), None, 42, 0.), 0.);
+}
+
+#[test]
+fn hurt_tracks_the_controlled_hull_without_inheriting_soldier_hits() {
+    let mut hurt = Hurt::default();
+    let id = super::Subject::default();
+    assert_eq!(hurt.strength(Some((Controlled::Soldier(id), 100.)), Some(10), 10, 0.), 1.);
+    let mut tick = 11;
+    for subject in [Controlled::Ground(id), Controlled::Craft(id), Controlled::Turret(id)] {
+        assert_eq!(hurt.strength(Some((subject, 0.8)), Some(10), tick, 0.), 0.);
+        assert_eq!(hurt.strength(Some((subject, 0.79)), Some(10), tick + 1, 0.), 1.);
+        tick += 2;
+    }
+}
+
 /// The aiming reticle's look (the reticleEffects setting). Classic draws the HUD's own pictures
 /// exactly as the game sizes them; Enhanced draws them from their outlines at the screen's own
 /// size and moves them briefly when the aim's state changes, with the 2004 reticle's motion
@@ -412,23 +560,27 @@ fn weapon_mark(slot: Option<&Slot<'_>>) -> u32 {
 /// What the playing screen remembers from one frame to the next.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Memory {
+    pub(super) large_map: bool,
     pub(super) stats: Stats,
     pub(super) flashes: super::space::Flashes,
     pub(super) leaving: Leaving,
     pub(super) flag_marks: FlagMarks,
+    panel: TargetPanel,
     /// The two team counters' bleed pulses, by counter.
     pub(super) bleed: [Pulse; 2],
     /// The weapon's overheat warning's pulse.
     pub(super) overheat: Pulse,
     /// The jetpack bar's comings and goings and its strip's pulse.
     pub(super) jet: JetBar,
+    /// Incoming damage to the controlled soldier or hull.
+    pub(super) hurt: Hurt,
 }
 
 /// The player's own points and kills as last drawn, the last change of each, and the battle
 /// time of that change in seconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Stats {
-    seen: Option<(i32, u32)>,
+    seen: Option<(i32, i32)>,
     delta: (i32, i32),
     changed: f64,
 }
@@ -456,12 +608,11 @@ fn stats(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32, memory: &mut Stats) {
     let frac = if f.is_finite() { f.clamp(0., 1.) } else { 0. };
     let seconds = (v.tick as f64 + f64::from(frac)) / 60.;
     let now = (row.score, row.kills);
-    let count = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
     match memory.seen {
         Some(old) if old != now => {
             memory.delta = (
                 now.0.saturating_sub(old.0),
-                count(now.1).saturating_sub(count(old.1)),
+                now.1.saturating_sub(old.1),
             );
             memory.changed = (v.tick as f64) / 60.;
         }
@@ -497,7 +648,7 @@ fn stats(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32, memory: &mut Stats) {
         (
             "player1.statistic.kills",
             "player1.statistic.killsDelta",
-            count(now.1),
+            now.1,
             memory.delta.1,
         ),
     ] {
@@ -571,7 +722,7 @@ fn capture(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) {
 }
 
 fn bar_piece(p: &mut Painter<'_>, w: &Widget, amount: f64, color: Color) {
-    let mut rect = w.rect;
+    let mut rect = p.bar_rect(w.rect);
     rect[2] *= amount;
     if rect[2] <= 0. {
         return;
@@ -685,15 +836,18 @@ fn faded_gauge(
                 ]
             }
         });
+        // Lift only the fill. The empty section and the backing remain
+        // distinct and the panel's own fade still reaches zero.
+        let alpha = p.surface.batch_mut().instrument_opacity(w.color[3]) * opacity;
         let color = if event.is_some() {
             [
                 base[0] * w.inherit[0],
                 base[1] * w.inherit[1],
                 base[2] * w.inherit[2],
-                w.color[3] * opacity,
+                alpha,
             ]
         } else {
-            [base[0], base[1], base[2], w.color[3] * opacity]
+            [base[0], base[1], base[2], alpha]
         };
         bar_piece(p, w, amount, color);
     }
@@ -710,13 +864,14 @@ fn scores(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32, bleed: &mut [Pulse; 2
         ("player1.team1.pointsText", "player1.team1.reinforcements"),
         ("player1.team2.pointsText", "player1.team2.reinforcements"),
     ];
-    for ((team, (points, reserve)), pulse) in own_first(v).into_iter().zip(signals).zip(bleed.iter_mut()) {
+    for (index, ((team, (points, reserve)), pulse)) in own_first(v).into_iter().zip(signals).zip(bleed.iter_mut()).enumerate() {
+        let first = p.surface.batch_mut().count;
         let layout = &p.catalog.layout;
         if team.show_score {
             let Some(w) = layout.binding("text", points) else {
                 continue;
             };
-            let color = pulse_color(w, pulse, team.id == v.team, team.bleed, v.tick, f);
+            let color = p.surface.batch_mut().score_ink(pulse_color(w, pulse, w.color, team.bleed, v.tick, f));
             p.place(w.pin);
             match team.target {
                 Some(target) => p.game_text(w, w.at, color, format_args!("{}/{target}", team.score)),
@@ -726,10 +881,14 @@ fn scores(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32, bleed: &mut [Pulse; 2
             let Some(w) = layout.binding("text", reserve) else {
                 continue;
             };
-            let color = pulse_color(w, pulse, team.id == v.team, team.bleed, v.tick, f);
+            let mut base = team_color(team.id == v.team);
+            base[3] = w.color[3];
+            let color = p.surface.batch_mut().score_ink(pulse_color(w, pulse, base, team.bleed, v.tick, f));
             p.place(w.pin);
             p.game_text(w, w.at, color, format_args!("{count}"));
         }
+        let role = if index == 0 { Instrument::FriendlyScore } else { Instrument::OpposingScore };
+        p.mark_instrument(first, role);
     }
 }
 
@@ -943,14 +1102,31 @@ fn turned_bar(p: &mut Painter<'_>, w: &Widget, amount: f64, color: Color) {
 }
 
 /// A team counter's colour with its bleed pulse, when its definition has one.
-fn pulse_color(w: &Widget, pulse: &mut Pulse, friendly: bool, rate: f32, tick: u32, f: f32) -> Color {
-    let mut base = team_color(friendly);
-    base[3] = w.color[3];
+fn pulse_color(w: &Widget, pulse: &mut Pulse, color: Color, rate: f32, tick: u32, f: f32) -> Color {
     if w.pulse_event.is_empty() {
-        return base;
+        return color;
     }
     let mix = pulse.mix(w.pulse, Some(bleed_seconds(rate)), tick, f, w.change_rate);
-    std::array::from_fn(|i| if i == 3 { base[i] } else { base[i] + (1. - base[i]) * mix })
+    pulsed(w, color, mix)
+}
+
+/// Ease both ends without changing the duration, midpoint or the time held.
+pub(super) fn ease(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+fn age_ticks(start: u32, tick: u32, fraction: f32) -> f32 {
+    let fraction = if fraction.is_finite() { fraction.clamp(0., 1.) } else { 0. };
+    (tick - start) as f32 + fraction
+}
+
+/// Only the new model settles into its box over eight ticks. Keep the ammunition
+/// and warning instruments at full strength even during rapid weapon switches.
+fn equip_model(age: Option<f32>, scale: [f64; 2], mut color: Color) -> ([f64; 2], Color) {
+    let remaining = age.map_or(0., |ticks| 1. - f64::from(ease(ticks / 8.)));
+    color[3] *= 1. - 0.3 * remaining;
+    (scale.map(|axis| axis * (1. - 0.03 * remaining)), color)
 }
 
 /// The game's weapon boxes: the backdrop model, the weapon's own model where its `MeshInfo`
@@ -974,8 +1150,9 @@ pub(super) fn equipment(p: &mut Painter<'_>, slots: &[Option<Slot<'_>>; 2], tick
             "player1weapon2mesh",
         ],
     ];
-    for (slot, [name, ammo, mesh, infinite, backdrop, model]) in slots.iter().zip(SIGNALS) {
+    for (index, (slot, [name, ammo, mesh, infinite, backdrop, model])) in slots.iter().zip(SIGNALS).enumerate() {
         let Some(slot) = slot else { continue };
+        let first = p.surface.batch_mut().count;
         let layout = &p.catalog.layout;
         // Larger `ZOrder` lies further back: backdrop, weapon, count, infinity.
         if let Some(w) = layout.named(backdrop) {
@@ -985,10 +1162,12 @@ pub(super) fn equipment(p: &mut Painter<'_>, slots: &[Option<Slot<'_>>; 2], tick
             p.place(w.pin);
             p.model(&w.mesh, w.at, scale, w.color);
         }
+        let age = slot.changed_at.filter(|&start| start <= tick).map(|start| age_ticks(start, tick, f));
         let art = layout.mesh(mesh, slot.icon);
         if let Some(w) = layout.mesh_info(model, art) {
+            let (scale, color) = equip_model(age, w.scale, w.color);
             p.place(w.pin);
-            p.model(art, w.at, w.scale, w.color);
+            p.model(art, w.at, scale, color);
         }
         if let Some(count) = slot.rounds {
             if let Some(w) = layout.binding("text", ammo) {
@@ -1000,32 +1179,34 @@ pub(super) fn equipment(p: &mut Painter<'_>, slots: &[Option<Slot<'_>>; 2], tick
             p.place(w.pin);
             p.model(&w.mesh, w.at, w.scale, w.color);
         }
+        let role = if index == 0 { Instrument::Primary } else { Instrument::Secondary };
+        p.mark_instrument(first, role);
         if let Some(label) = layout.binding("text", name) {
             let opacity = if label.enable.is_empty() {
                 1.
             } else {
-                slot.changed_at
-                    .filter(|&start| start <= tick)
-                    .map_or(0., |start| {
-                        let fraction = if f.is_finite() { f.clamp(0., 1.) } else { 0. };
-                        let age = ((tick - start) as f64 + f64::from(fraction)) / 60.;
-                        let [rise, hold, fall] = label.fade;
-                        if age < rise {
-                            age / rise
-                        } else if age < rise + hold {
-                            1.
-                        } else if age < rise + hold + fall {
-                            1. - (age - rise - hold) / fall
-                        } else {
-                            0.
-                        }
-                    })
+                age.map_or(0., |ticks| {
+                    let age = f64::from(ticks) / 60.;
+                    let [rise, hold, fall] = label.fade;
+                    if age < rise {
+                        age / rise
+                    } else if age < rise + hold {
+                        1.
+                    } else if age < rise + hold + fall {
+                        1. - (age - rise - hold) / fall
+                    } else {
+                        0.
+                    }
+                })
             };
             if opacity > 0. {
                 let mut color = label.color;
-                color[3] *= opacity;
+                color[3] *= f64::from(ease(opacity as f32));
                 p.place(label.pin);
+                let first = p.surface.batch_mut().count;
                 p.game_label(label, label.at, color, slot.name);
+                let role = if index == 0 { Instrument::PrimaryLabel } else { Instrument::SecondaryLabel };
+                p.mark_instrument(first, role);
             }
         }
     }
@@ -1261,13 +1442,17 @@ pub(super) fn reticle(
     if let Some(w) = layout.named("player1reticule_bullseye") {
         p.model(&w.mesh, at, w.scale, tinted(w));
     }
+    hit_flash(p, aim, at, tick, f, false);
+}
+
+fn hit_flash(p: &mut Painter<'_>, aim: &Aim<'_>, at: [f64; 2], tick: u32, f: f32, enhanced: bool) {
     if let Some(hit) = aim.hit.filter(|h| tick >= h.tick) {
         let name = if hit.critical {
             "player1reticule_criticalhit"
         } else {
             "player1reticule_hit"
         };
-        let Some(w) = layout.named(name) else {
+        let Some(w) = p.catalog.layout.named(name) else {
             return;
         };
         let frac = if f.is_finite() { f.clamp(0., 1.) } else { 0. };
@@ -1284,9 +1469,18 @@ pub(super) fn reticle(
             0.
         };
         if factor > 0. {
-            let mut col = w.color;
-            col[3] *= factor;
-            p.model(&w.mesh, at, w.scale, col);
+            let mut col = match hit.relation {
+                AimRelation::Friendly => team_color(true),
+                AimRelation::Enemy => team_color(false),
+                AimRelation::Neutral => [1.; 4],
+                AimRelation::None => w.color,
+            };
+            col[3] = w.color[3] * factor;
+            if enhanced {
+                p.model_posed(&w.mesh, at, w.scale, col, 1., 0.);
+            } else {
+                p.model(&w.mesh, at, w.scale, col);
+            }
         }
     }
 }
@@ -1350,29 +1544,7 @@ fn enhanced_reticle(
     if let Some(w) = layout.named("player1reticule_bullseye") {
         p.model_posed(&w.mesh, at, w.scale, tinted(w, pose.alpha), pose.scale, pose.turn);
     }
-    if let Some(hit) = aim.hit.filter(|h| tick >= h.tick) {
-        let name = if hit.critical { "player1reticule_criticalhit" } else { "player1reticule_hit" };
-        let Some(w) = layout.named(name) else {
-            return;
-        };
-        let age = ((tick - hit.tick) as f64 + f64::from(frac)) / 60.;
-        let [fade_in, hold, fade_out] = w.fade;
-        let shown_for = fade_in + hold + w.sustain;
-        let factor = if fade_in > 0. && age < fade_in {
-            age / fade_in
-        } else if age < shown_for {
-            1.
-        } else if fade_out > 0. {
-            (1. - (age - shown_for) / fade_out).clamp(0., 1.)
-        } else {
-            0.
-        };
-        if factor > 0. {
-            let mut col = w.color;
-            col[3] *= factor;
-            p.model_posed(&w.mesh, at, w.scale, col, 1., 0.);
-        }
-    }
+    hit_flash(p, aim, at, tick, f, true);
 }
 
 /// The small map's backdrop under its picture: black, as the 2005 game builds it, at its own
@@ -1380,32 +1552,87 @@ fn enhanced_reticle(
 /// 0.43 as the game's frames show.
 const BACKDROP: Color = [0., 0., 0., 63. / 255.];
 
-fn radar(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) -> Option<[f64; 4]> {
+fn tactical_map(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) {
+    super::end::black(p, 0.4);
+    radar(p, v, f, true);
+    #[cfg(target_os = "android")]
+    {
+        p.place([0.5, 0.]);
+        let area = [466., 20., 92., 40.];
+        p.solid(area, [0., 0., 0., 0.65]);
+        p.set_line(
+            Setting { font: "gamefont_small", align: 1, valign: 1, shadow: true, scale: 1., spacing: super::paint::TEXT_SPACING },
+            [512., 40.], [0., 0.], WHITE, format_args!("EXIT MAP"),
+        );
+        p.map_touch_area(area);
+    }
+    let catalog = p.catalog;
+    let limit = p.glyph_limit;
+    p.glyph_limit = 192;
+    #[cfg(not(target_os = "android"))]
+    if let Some(w) = catalog.layout.named("player1PressSelectToReturn") {
+        p.place(w.pin);
+        let label = catalog.localized(&w.text).unwrap_or("Press Map to return");
+        p.game_text(w, w.at, w.color, format_args!("{label}"));
+    }
+    // Use only objectives visible to this team and player. Bound both the
+    // number of messages and their wrapped lines to the original panel.
+    let panel = catalog.layout.named("player1objectives");
+    let [right, mut top] = panel.map_or([994., 63.], |w| w.at);
+    let width = panel.map_or(357., |w| w.rect[2]).max(1.);
+    p.place([1., 0.]);
+    let setting = Setting { font: "gamefont_small", align: 0, valign: 0, shadow: true, scale: 1., spacing: super::paint::TEXT_SPACING };
+    let step = p.line_height(setting.font);
+    let mut count = 12;
+    for objective in v.objectives.iter().filter(|o| !o.complete && o.audience.includes(v.player, v.team)).take(12) {
+        let text = objective.text.resolve(catalog).trim();
+        if text.is_empty() { continue; }
+        let rows = Rows { at: [right - width, top], width, step, count };
+        let used = p.set_wrapped(setting, rows, [1., 0.9, 0., 1.], format_args!("{text}"));
+        if used >= count { break; }
+        count -= used;
+        top += step * used as f64;
+    }
+    p.glyph_limit = limit;
+}
+
+fn radar(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32, large: bool) -> Option<[f64; 4]> {
     let layout = &p.catalog.layout;
     let w = layout.named("player1map")?;
-    p.place(w.pin);
     let pose = v.vehicle.and_then(|seat| seat.map_pose).or_else(|| {
         v.body.map(|b| super::MapPose {
             map: b.map,
             yaw: b.yaw,
         })
-    })?;
-    let [x, y] = w.at;
-    let r = 0.5 * MAP_ACROSS * w.scale[0].abs();
+    });
+    // A fixed gun may have no heading. It still gets the full chart.
+    if !large && pose.is_none() { return None; }
+    let [x, y] = if large { layout.large_map.unwrap_or([512., 384.]) } else { w.at };
+    p.place(if large { bfe_render::hud_model2::pin([x, y]) } else { w.pin });
+    let r = if large {
+        // The north marker is authored at the rim, relative to the map group.
+        let radius = layout.named("NorthLarge").map_or(0., |n| (n.at[1] - w.at[1]).abs());
+        if radius > 1. { radius.min(PLANE[1] - y).min(y).min(x).min(PLANE[0] - x) } else { 240. }
+    } else { 0.5 * MAP_ACROSS * w.scale[0].abs() };
     let rect = [x - r, y - r, 2. * r, 2. * r];
-    let backdrop = layout.named("BackdropSmall");
+    if !large {
+        p.map_touch_area(rect);
+    }
+    let backdrop = layout.named(if large { "BackdropLarge" } else { "BackdropSmall" });
     let mask = p.art(backdrop.map_or("map_mask", |art| &art.mask));
     let solid = p.surface.solid_texture();
     p.image(rect, solid, UV, BACKDROP, mask);
-    let center = point(pose.map, f);
+    let player = pose.map(|pose| point(pose.map, f));
+    let center = if large { [0.5; 2] } else { player? };
     // Battlefield facing is (sin yaw, cos yaw) with +Z south and -Z north; rotating
     // the north-up map by (yaw - PI) puts the viewer's facing straight up and turns
     // the map counter-clockwise when the viewer turns right.
-    let heading = f64::from(pose.yaw.angle_at(f)) - std::f64::consts::PI;
+    let bearing = pose.map_or(0., |pose| f64::from(pose.yaw.angle_at(f)) - std::f64::consts::PI);
+    let heading = if large { 0. } else { bearing };
     let (sin, cos) = heading.sin_cos();
     let rotate = |dx: f64, dy: f64| [cos * dx - sin * dy, sin * dx + cos * dy];
     let local = rotate_z(translate(p.matrix, x, y, 0.), heading);
-    let uv = backdrop.map_or(UV, |art| art.uv);
+    let uv = if large { UV } else { backdrop.map_or(UV, |art| art.uv) };
     let span = [[uv[0], uv[2]], [uv[1], uv[3]]].map(|[a, b]| (b - a).abs().clamp(1e-5, 1.));
     let start = [center[0] - span[0] / 2., center[1] - span[1] / 2.];
     let end = [start[0] + span[0], start[1] + span[1]];
@@ -1442,29 +1669,37 @@ fn radar(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) -> Option<[f64; 4]> {
             }
         }
     }
-    // Both authored meshes point up. Their centre is the player's location in the texture.
-    let mut has_pointer = false;
-    for key in ["PlayerDirectionSmall", "PlayerFOVSmall"] {
-        if let Some(art) = layout.named(key).filter(|w| p.mesh_art(&w.mesh) != 0) {
-            p.image(rect, p.mesh_art(&art.mesh), UV, art.color, mask);
-            has_pointer = true;
+    if !large {
+        // Both authored meshes point up. Their centre is the player's location in the texture.
+        let mut has_pointer = false;
+        for key in ["PlayerDirectionSmall", "PlayerFOVSmall"] {
+            if let Some(art) = layout.named(key).filter(|w| p.mesh_art(&w.mesh) != 0) {
+                p.image(rect, p.mesh_art(&art.mesh), UV, art.color, mask);
+                has_pointer = true;
+            }
         }
-    }
-    if !has_pointer {
-        p.solid([x - 2., y - 7., 4., 11.], WHITE);
+        if !has_pointer {
+            p.solid([x - 2., y - 7., 4., 11.], WHITE);
+        }
     }
     let visible = v.contacts.iter().filter(|c| c.icon != POST_CONTACT).filter_map(|c| {
         let uv = point(c.map, f);
         let dx = (uv[0] - center[0]) * 2. / span[0];
         let dy = (uv[1] - center[1]) * 2. / span[1];
-        (dx.hypot(dy) * r <= r - 5.).then_some((c, r * dx, r * dy))
+        let scale = if c.icon_scale.is_finite() && c.icon_scale > 0. {
+            f64::from(c.icon_scale).clamp(0.25, 4.)
+        } else {
+            1.
+        };
+        let half = 5. * scale;
+        (dx.hypot(dy) * r <= r - half).then_some((c, r * dx, r * dy, half))
     });
-    for (c, dx, dy) in visible.take(128) {
+    for (c, dx, dy, half) in visible.take(128) {
         let [dx, dy] = rotate(dx, dy);
         let (u, w) = (x + dx, y + dy);
         let color = team_color(c.team == v.team);
         if p.art(c.icon) != 0 {
-            p.icon([u - 5., w - 5., 10., 10.], c.icon, color);
+            p.icon([u - half, w - half, 2. * half, 2. * half], c.icon, color);
         } else {
             p.solid([u - 2., w - 2., 4., 4.], color);
         }
@@ -1493,6 +1728,10 @@ fn radar(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) -> Option<[f64; 4]> {
             team_color(post.team == v.team)
         };
         p.icon([x + dx - half, y + dy - half, 2. * half, 2. * half], post_art, color);
+        if let Some(number) = post.post_number.filter(|_| large) {
+            let setting = Setting { font: "gamefont_small", align: 2, valign: 1, shadow: true, scale: 0.8, spacing: 0. };
+            p.set_line(setting, [x + dx, y + dy - half], [0.; 2], WHITE, format_args!("{number}"));
+        }
     }
     // The mission script's markers, sized as the script set them (the plane's 10 units at
     // size 1, INFERRED), in their own colour. Out of range they are not shown.
@@ -1521,7 +1760,25 @@ fn radar(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) -> Option<[f64; 4]> {
         let color = if flag.team == 0 { WHITE } else { team_color(flag.team == v.team) };
         p.icon([x + dx - half, y + dy - half, 2. * half, 2. * half], flag.icon, color);
     }
-    if let Some(north) = layout.named("NorthSmall") {
+    if large {
+        if let Some([u, v]) = player {
+            let [a, b] = [2. * u - 1., 2. * v - 1.];
+            let shrink = r.min((r - 13.) / a.hypot(b).max(1e-6));
+            let [dx, dy] = [a * shrink, b * shrink];
+            let local = rotate_z(translate(local, dx, dy, 0.), -bearing);
+            let pointer = layout.named("PlayerFOVLarge").map_or(0, |w| p.mesh_art(&w.mesh));
+            let yellow = [1., 0.9, 0.1, 1.];
+            if pointer != 0 {
+                p.projected_image(local, [-24., -24., 24., 24.], pointer, UV, yellow, 0);
+            }
+            let solid = p.surface.solid_texture();
+            p.projected_image(local, [-2., -11., 2., 0.], solid, UV, yellow, 0);
+            p.projected_image(local, [-4., -4., 4., 4.], solid, UV, yellow, 0);
+        }
+        if let Some(north) = layout.named("NorthLarge") {
+            p.icon([x - 9., y - r - 8., 18., 16.], &north.bitmap, north.color);
+        }
+    } else if let Some(north) = layout.named("NorthSmall") {
         let [dx, dy] = [north.at[0] - x, north.at[1] - y];
         p.projected_image(
             local,
@@ -1547,13 +1804,51 @@ fn faded(color: Color, opacity: f32) -> Color {
     [color[0], color[1], color[2], color[3] * f64::from(opacity.clamp(0., 1.))]
 }
 
+/// Only a previously absent panel fades in. Health changes and a new target
+/// under the reticle update immediately, as do locks and the first battle frame.
+#[derive(Clone, Copy, Debug, Default)]
+enum TargetPanel {
+    #[default]
+    Steady,
+    Hidden,
+    Entering(u32),
+    Leaving(f32),
+}
+
+impl TargetPanel {
+    fn opacity(&mut self, lock: Lock, fading: Option<f32>, tick: u32, f: f32) -> f32 {
+        if lock != Lock::None {
+            *self = Self::Steady;
+            return fading.unwrap_or(1.);
+        }
+        if matches!(self, Self::Hidden) && fading.is_none() {
+            *self = Self::Entering(tick);
+        }
+        let strength = match *self {
+            Self::Entering(start) if start <= tick => 0.75 + 0.25 * ease(age_ticks(start, tick, f) / 6.),
+            Self::Leaving(start) if fading.is_some() => start,
+            _ => 1.,
+        };
+        if let Some(left) = fading {
+            // A fleeting contact can disappear during arrival. Fade from that
+            // strength without brightening again or extending the client's timer.
+            *self = Self::Leaving(strength);
+            return strength * left;
+        }
+        if strength >= 1. {
+            *self = Self::Steady;
+        }
+        strength
+    }
+}
+
 /// The target's name and health at the top centre, or, once locked, the lock-on group at the
 /// lower right; the four corners of a lock around the target on screen. A shielded target's bar
 /// gives its shield, with the "Shield" line under it. Once the reticle has left the target the
 /// panel keeps its last name and bar, the bar in the neutral colour, and fades out.
-fn target_info(p: &mut Painter<'_>, t: &Target<'_>, team: u8, f: f32) {
+fn target_info(p: &mut Painter<'_>, t: &Target<'_>, team: u8, f: f32, opacity: f32) {
+    let first = p.surface.batch_mut().count;
     let locked = t.lock != Lock::None;
-    let opacity = t.fading.unwrap_or(1.);
     if opacity <= 0. {
         return;
     }
@@ -1565,7 +1860,11 @@ fn target_info(p: &mut Painter<'_>, t: &Target<'_>, team: u8, f: f32) {
     };
     if let Some(w) = layout.binding("text", key) {
         p.place(w.pin);
-        p.game_label(w, w.at, faded(w.color, opacity), t.name);
+        let color = faded(w.color, opacity);
+        let name = t.name.resolve(p.catalog);
+        if locked || !super::paint::native_caption(p, w, color, format_args!("{name}"), None) {
+            p.game_label(w, w.at, color, t.name);
+        }
     }
     if t.shielded && !locked {
         if let Some(w) = layout.binding("text", "player1.weapon1.target.shieldName") {
@@ -1582,6 +1881,7 @@ fn target_info(p: &mut Painter<'_>, t: &Target<'_>, team: u8, f: f32) {
         let color = if t.fading.is_some() || t.team == 0 { NEUTRAL } else { team_color(t.team == team) };
         faded_gauge(p, key, health, f, Some(color), opacity);
     }
+    p.mark_instrument(first, Instrument::Target);
     let Some(bounds) = t.bracket.filter(|_| locked) else {
         return;
     };
@@ -1604,6 +1904,7 @@ fn target_info(p: &mut Painter<'_>, t: &Target<'_>, team: u8, f: f32) {
     } else {
         art.color
     };
+    let first = p.surface.batch_mut().count;
     for (x, dx) in [(l, 1.), (r, -1.)] {
         for (y, dy) in [(t0, 1.), (b, -1.)] {
             let [u0, v0, u1, v1] = art.uv;
@@ -1626,6 +1927,10 @@ fn target_info(p: &mut Painter<'_>, t: &Target<'_>, team: u8, f: f32) {
             );
         }
     }
+    p.surface.batch_mut().mark(first, Anchor::Bracket([
+        (art.rect[2] * p.matrix[0]).abs() / PLANE[0],
+        (art.rect[3] * p.matrix[5]).abs() / PLANE[1],
+    ]));
 }
 
 /// Glyphs one kill message or notice may hold: two player names at their longest and the
@@ -1646,11 +1951,19 @@ const ADMIN: &str = "10e2f4e1";
 const CHAT_TOP: f64 = 3.;
 const STRIP_ALPHA: f64 = 160. / 255.;
 
+pub(super) struct MessageList<'a> {
+    pub tick: u32,
+    pub player: u32,
+    pub team: u8,
+    pub mode: Mode,
+    pub events: &'a [Event<'a>],
+}
+
 /// The message list at the top left, the one list for kill messages, notices and chat: the
 /// newest messages that fit its `NumLines` rows, oldest at the top, each in its own colour.
 /// A new line fades in; a line past its time fades out and the lines under it then move up at
 /// the definition's `ScrollSpeed`.
-fn messages(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) {
+pub(super) fn messages(p: &mut Painter<'_>, v: MessageList<'_>, f: f32, band: Option<f64>) {
     let layout = &p.catalog.layout;
     let Some(list) = layout.binding("MultilineText", "player1.message") else {
         return;
@@ -1667,13 +1980,18 @@ fn messages(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) {
     };
     // A message longer than the format's box breaks at spaces onto the next row (TextBreak Word).
     let width = if format.text_box[0] > 0. { format.text_box[0] } else { list.rect[2] };
+    // On the statistics page wrap inside the strip left of its title, at the same glyph size.
+    let width = band.map_or(width, |pixels| width.min((pixels / p.unit - 2.).max(1.)));
+    let panel = p.surface.batch_mut().track_anchors.then(|| MessagePanel::new(step, width));
+    let width = panel.as_ref().map_or(width, |s| s.width);
+    let rows = if panel.is_some() { rows.min(MessagePanel::ROWS) } else { rows };
     let setting = Setting {
         font: &format.font,
         align: format.align,
         valign: 0,
         shadow: format.shadow,
         scale: 1.,
-        spacing: super::paint::TEXT_SPACING,
+        spacing: super::paint::TEXT_SPACING * if panel.is_some() { 0.5 } else { 1. },
     };
     let [fade_in, _, fade_out] = format.fade;
     let speed = list.scroll;
@@ -1725,6 +2043,23 @@ fn messages(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) {
             used += need;
         }
     }
+    if let Some(panel) = &panel {
+        let mut lines = 0.;
+        let mut visible = 0.;
+        let mut strength = 0f64;
+        for &(_, _, _, room, opacity) in picked[..count].iter().rev() {
+            lines += room;
+            if opacity > 0. {
+                visible = lines;
+                strength = strength.max(opacity);
+            }
+        }
+        let solid = p.surface.solid_texture();
+        let batch = p.surface.batch_mut();
+        if batch.count + 1 < p.limit {
+            panel.draw(batch, p.matrix, solid, [list.rect[0], list.rect[1]], visible, strength);
+        }
+    }
     // Oldest at the top, newest at the bottom of the list.
     let mut row = 0.;
     for &(index, need, skip, room, opacity) in picked[..count].iter().rev() {
@@ -1738,6 +2073,7 @@ fn messages(p: &mut Painter<'_>, v: &BattleView<'_>, f: f32) {
                 step,
                 count: need,
             };
+            let color = if panel.is_some() { MessagePanel::ink(color) } else { color };
             let color = faded(color, opacity as f32);
             p.set_wrapped_after(setting, at, skip, color, format_args!("{a}{b}{c}{d}{g}"));
         }
@@ -1900,5 +2236,37 @@ mod flag_fade_tests {
         assert_eq!([0., 0.25, 0.5, 2.].map(|age| switched(fade, true, age)), [0., 0.5, 1., 1.]);
         assert_eq!([0., 0.1, 0.2, 1.].map(|age| switched(fade, false, age)), [1., 0.5, 0., 0.]);
         assert_eq!((switched([0.; 3], true, 0.), switched([0.; 3], false, 0.)), (1., 0.));
+    }
+}
+
+#[cfg(test)]
+mod arrival_tests {
+    use super::*;
+
+    #[test]
+    fn equipment_settles_without_hiding_the_model_or_changing_its_final_tint() {
+        let scale = [-1., 2.];
+        let tint = [0.8, 0.7, 0.6, 0.5];
+        let at = |age| equip_model(age, scale, tint);
+        let (small, dim) = at(Some(0.));
+        let (mid, bright) = at(Some(age_ticks(10, 13, 0.5)));
+        assert!(small[0] < 0. && small[1] < mid[1] && mid[1] < scale[1]);
+        assert!(dim[3] > 0. && dim[3] < bright[3] && bright[3] < tint[3]);
+        assert_eq!(at(Some(8.)), (scale, tint));
+        assert_eq!(at(None), (scale, tint));
+        assert_eq!(age_ticks(10, 10, f32::NAN), 0.);
+    }
+
+    #[test]
+    fn a_short_contact_leaves_from_its_arrival_strength_and_does_not_dim_a_lock() {
+        let mut panel = TargetPanel::Hidden;
+        let first = panel.opacity(Lock::None, None, 9, 0.);
+        let halfway = panel.opacity(Lock::None, None, 12, 0.);
+        assert!(first >= 0.75 && first < halfway && halfway < 1.);
+        assert_eq!(panel.opacity(Lock::None, Some(1.), 12, 0.), halfway);
+        assert_eq!(panel.opacity(Lock::None, Some(0.5), 42, 0.), halfway * 0.5);
+        assert_eq!(panel.opacity(Lock::None, None, 43, 0.), 1.);
+        panel = TargetPanel::Hidden;
+        assert_eq!(panel.opacity(Lock::Locked, None, 50, 0.), 1.);
     }
 }

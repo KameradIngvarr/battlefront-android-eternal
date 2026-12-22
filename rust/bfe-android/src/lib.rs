@@ -70,6 +70,7 @@ const ACTION_NEXT_SECONDARY: i32 = 12;
 const ACTION_BLOCK: i32 = 13;
 const ACTION_HERO_ACCEPT: i32 = 14;
 const ACTION_HERO_DECLINE: i32 = 15;
+const ACTION_MAP: i32 = 16;
 
 const UI_REQ_NONE: u8 = 0;
 const UI_REQ_IMPORT_PACK: u8 = 1;
@@ -158,6 +159,7 @@ static HOST: OnceLock<Mutex<HostState>> = OnceLock::new();
 static TELEMETRY: OnceLock<Mutex<Telemetry>> = OnceLock::new();
 static TOUCH_INPUT: OnceLock<Mutex<SharedTouchInput>> = OnceLock::new();
 static IN_GAMEPLAY: AtomicBool = AtomicBool::new(false);
+static MAP_TOUCH_BOUNDS: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 static TOUCH_CONTEXT: AtomicU8 = AtomicU8::new(0);
 static TOUCH_SPRINT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TOUCH_AIM_ASSIST: AtomicBool = AtomicBool::new(false);
@@ -1419,6 +1421,7 @@ impl RenderRuntime {
                 ACTION_SCOREBOARD => {
                     battle.handle_key("Tab", down, false, &mut self.settings);
                 }
+                ACTION_MAP if down && battle.map_touch_bounds().is_some() => battle.toggle_tactical_map(),
                 ACTION_PERSPECTIVE => {
                     let trig = if flight_mode {
                         first_or(&battle.input.device.flight.perspective, InputTrigger::Key(KeyCode::KeyV))
@@ -1679,6 +1682,9 @@ impl RenderRuntime {
                             ControlContext::Starfighter => 3,
                         };
                         TOUCH_CONTEXT.store(touch_context, Ordering::Release);
+                        if let Ok(mut bounds) = MAP_TOUCH_BOUNDS.lock() {
+                            *bounds = if in_gameplay { battle.map_touch_bounds() } else { None };
+                        }
                         IN_GAMEPLAY.store(in_gameplay, Ordering::Release);
                         if let Ok(mut offer) = HERO_OFFER.lock() {
                             *offer = if in_gameplay {
@@ -2447,6 +2453,20 @@ pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeGamepla
             down: down != JNI_FALSE,
         });
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_battlefront_eternal_rust_BfeNative_nativeIsMapTouch(
+    _env: JNIEnv,
+    _class: JClass,
+    x: jfloat,
+    y: jfloat,
+) -> jboolean {
+    let inside = IN_GAMEPLAY.load(Ordering::Acquire)
+        && MAP_TOUCH_BOUNDS.lock().ok().and_then(|bounds| *bounds).is_some_and(|[l, t, r, b]| {
+            (l..=r).contains(&x) && (t..=b).contains(&y)
+        });
+    if inside { JNI_TRUE } else { JNI_FALSE }
 }
 
 #[no_mangle]

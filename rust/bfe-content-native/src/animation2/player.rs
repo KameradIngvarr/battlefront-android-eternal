@@ -31,7 +31,6 @@ pub struct Arena {
     history: Vec<Local>,
     next: Vec<Local>,
     transition: Vec<Local>,
-    overlay: Vec<Local>,
     model_space: Vec<Matrix4>,
     world: Vec<Matrix4>,
     palette: Vec<f32>,
@@ -40,7 +39,6 @@ pub struct Pose<'a> {
     history: &'a mut [Local],
     next: &'a mut [Local],
     transition: &'a mut [Local],
-    overlay: &'a mut [Local],
     pub model_space: &'a mut [Matrix4],
     pub world: &'a mut [Matrix4],
     pub palette: &'a mut [f32],
@@ -63,7 +61,6 @@ impl Arena {
             ],
             next: vec![Local::default(); n],
             transition: vec![Local::default(); n],
-            overlay: vec![Local::default(); n],
             model_space: vec![Matrix4::default(); n],
             world: vec![Matrix4::default(); n],
             palette: vec![0.; palette],
@@ -77,7 +74,6 @@ impl Arena {
             history: &mut self.history[offset * HISTORY..offset * HISTORY + joints * HISTORY],
             next: &mut self.next[r.clone()],
             transition: &mut self.transition[r.clone()],
-            overlay: &mut self.overlay[r.clone()],
             model_space: &mut self.model_space[r.clone()],
             world: &mut self.world[r],
             palette: &mut self.palette[offset * 16..(offset + joints) * 16],
@@ -163,7 +159,15 @@ impl Player {
         self.trail = false;
         self.fallback = None;
     }
-    pub fn publish(&mut self, c: &Class, s: State, pose: &mut Pose) -> bool {
+    pub fn publish(&mut self, c: &Class, mut s: State, pose: &mut Pose) -> bool {
+        // A corpse snapshot need not repeat the lethal hit. Keep its bearing
+        // for this death, including a placement cut, until a new life begins.
+        if self.count != 0 && s.action == Action::Death && s.impact.is_none() {
+            let old = self.states[self.newest];
+            if old.action == Action::Death {
+                s.impact = old.impact;
+            }
+        }
         let cut = self.count != 0 && {
             let old = self.states[self.newest];
             s.tick >= old.tick
@@ -284,6 +288,7 @@ impl Player {
         let upper_action = fresh_upper_action || (continuing && self.upper_action);
         // Gates every pitch of the body; the torso also needs a gun or an action that aims.
         let aims_gate = s.seat.is_none()
+            && s.seat_clip.is_none()
             && s.choke_clip.is_none()
             && s.tumble.is_none()
             && s.air != Air::Thrown
@@ -435,41 +440,25 @@ impl Player {
             for (v, j) in pose.next.iter_mut().zip(&rig.joints) {
                 *v = j.bind;
             }
-            let mut apply = |row: Row, time: f64, upper: bool| {
-                let clips = &c.animation.clips;
-                let mut layer = |id: Option<usize>, mask| {
-                    if let Some(i) = id {
-                        clips[i].apply(rig, time, row.repeats, mask, pose.next);
-                    }
-                };
-                if upper {
-                    if rig.torso.is_some() {
-                        layer(row.base, Mask::Upper(&rig.upper));
-                        layer(row.upper, Mask::Upper(&rig.upper));
-                    } else {
-                        // Without an anatomical split, only an explicitly upper clip owns this layer.
-                        if let Some(lower) = row.lower {
-                            layer(row.upper, Mask::Over(&clips[lower]));
-                        } else {
-                            layer(row.upper, Mask::All);
-                        }
-                    }
-                    return;
+            apply_row(c, sample.motion, sample.motion_time, false, pose.next);
+            if let Some(id) = s.seat_clip.filter(|&i| {
+                s.seat_pitch != 0. && sample.motion.base == Some(i) && c.animation.clips[i].frames == 9
+            }) {
+                // seat_time has already interpolated turn across the middle row.
+                // Sample the same column three frames away, then blend by pitch.
+                // Reuse the history slot this publication is about to overwrite.
+                let clip = &c.animation.clips[id];
+                let start = (self.newest + 1) % HISTORY * pose.next.len();
+                let edge = &mut pose.history[start..start + pose.next.len()];
+                edge.copy_from_slice(pose.next);
+                let time = s.seat_time + 3. * s.seat_pitch.signum() / clip.fps;
+                clip.apply(rig, time, false, Mask::All, edge);
+                for (base, &outer) in pose.next.iter_mut().zip(edge.iter()) {
+                    *base = between(*base, outer, s.seat_pitch.abs());
                 }
-                layer(row.base, Mask::All);
-                if row.lower != row.upper {
-                    layer(row.lower, Mask::All);
-                }
-                let mask = match row.lower.filter(|id| Some(*id) != row.upper) {
-                    Some(_) if row.inherited_gait && rig.torso.is_some() => Mask::Upper(&rig.upper),
-                    Some(i) => Mask::Over(&clips[i]),
-                    None => Mask::All,
-                };
-                layer(row.upper, mask);
-            };
-            apply(sample.motion, sample.motion_time, false);
+            }
             if let Some(r) = sample.action {
-                apply(r, sample.action_time, upper_action);
+                apply_row(c, r, sample.action_time, upper_action, pose.next);
             }
             let elapsed_ticks = s.tick.saturating_sub(self.changed);
             let progress = if self.blend > 0. {
@@ -499,20 +488,6 @@ impl Player {
                         if p < 1. {
                             *dst = between(*from, *dst, p);
                         }
-                    }
-                }
-            }
-            if let Some((row, time, weight)) = sample.overlay {
-                pose.overlay.copy_from_slice(pose.next);
-                let clips = &c.animation.clips;
-                for id in [row.base, row.lower, row.upper].into_iter().flatten() {
-                    clips[id].apply(rig, time, row.repeats, Mask::All, pose.overlay);
-                }
-                // A full-body swing keeps its legs; the hit then shows above the hips only.
-                let legs = !sample.action.is_some_and(|a| a.full_body) || rig.torso.is_none();
-                for (i, (dst, hit)) in pose.next.iter_mut().zip(pose.overlay.iter()).enumerate() {
-                    if legs || rig.upper[i] {
-                        *dst = between(*dst, *hit, weight);
                     }
                 }
             }
@@ -602,7 +577,22 @@ impl Player {
         self.body_turn[self.newest] = body;
         self.aim_weights[self.newest] = aim_weights;
         let start = self.newest * pose.next.len();
-        pose.history[start..start + pose.next.len()].copy_from_slice(pose.next);
+        let shown = &mut pose.history[start..start + pose.next.len()];
+        shown.copy_from_slice(pose.next);
+        if let Some((row, time, weight)) = sample.overlay {
+            // Keep the stride and root of a gunner. A melee combo keeps its
+            // existing whole-body reaction except during a full-body swing.
+            let upper = s.combo.is_none()
+                || (rig.torso.is_some() && sample.action.is_some_and(|a| a.full_body));
+            // Only the drawn frame takes the hit. The next transition starts
+            // from the underlying pose even if another shot lands this tick.
+            apply_row(c, row, time, upper, shown);
+            for (i, (hit, &base)) in shown.iter_mut().zip(pose.next.iter()).enumerate() {
+                if !upper || rig.torso.is_none() || rig.upper[i] {
+                    *hit = between(base, *hit, weight);
+                }
+            }
+        }
         self.trail = sample.action.is_some_and(|a| a.attack);
         cut
     }
@@ -824,7 +814,8 @@ impl Player {
             + a * (self.aim_weights[right][1] - self.aim_weights[left][1]);
         // The weights already carry the published gates (no seat, choke, tumble or combo
         // state; a gun, or an action that aims) and the animation set's AimType.
-        let allows_aim = state.pitch != 0. && state.seat.is_none() && state.action != Action::Death;
+        let allows_aim = state.pitch != 0. && state.seat.is_none() && state.seat_clip.is_none()
+            && state.action != Action::Death;
         let clamped_pitch = state.pitch.clamp(-MAX_AIM_PITCH, MAX_AIM_PITCH);
         let torso_pitch = if allows_aim && torso_weight > 0. {
             clamped_pitch * torso_weight
@@ -910,6 +901,36 @@ impl Player {
         }
     }
 }
+
+fn apply_row(c: &Class, row: Row, time: f64, upper: bool, dst: &mut [Local]) {
+    let rig = &c.animation.rig;
+    let clips = &c.animation.clips;
+    let mut layer = |id: Option<usize>, mask| {
+        if let Some(i) = id {
+            clips[i].apply(rig, time, row.repeats, mask, dst);
+        }
+    };
+    if upper {
+        if rig.torso.is_some() {
+            layer(row.base, Mask::Upper(&rig.upper));
+            layer(row.upper, Mask::Upper(&rig.upper));
+        } else {
+            // Without an anatomical split, only an explicitly upper clip owns this layer.
+            if let Some(lower) = row.lower {
+                layer(row.upper, Mask::Over(&clips[lower]));
+            } else {
+                layer(row.upper, Mask::All);
+            }
+        }
+        return;
+    }
+    layer(row.base, Mask::All);
+    if row.lower != row.upper {
+        layer(row.lower, Mask::All);
+    }
+    layer(row.upper, row.upper_mask(&c.animation));
+}
+
 fn between(mut a: Local, b: Local, t: f64) -> Local {
     a.position.lerp(&b.position, t);
     a.rotation.slerp(&b.rotation, t);
@@ -1100,9 +1121,9 @@ mod offhand_tests {
         let struck = State { tick: 1, weapon: 0, combo: Some(1), anim_time: 0., action: Action::Hit, elapsed: 0., ..Default::default() };
         player.publish(&class, struck, &mut pose);
         // Swing frame 0 holds the torso at 1, the hit's at 5: half weight lands at 3.
-        assert!((pose.next[torso].position.y - 3.).abs() < 1e-9, "{}", pose.next[torso].position.y);
+        assert!((pose.history[player.newest * joints + torso].position.y - 3.).abs() < 1e-9);
         player.publish(&class, State { tick: 9, elapsed: 8. / 60., ..struck }, &mut pose);
-        assert!((pose.next[torso].position.y - 1.).abs() < 1e-9, "{}", pose.next[torso].position.y);
+        assert!((pose.history[player.newest * joints + torso].position.y - 1.).abs() < 1e-9);
     }
 
     #[test]

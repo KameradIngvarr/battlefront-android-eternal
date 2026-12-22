@@ -25,6 +25,7 @@ pub struct Cameras {
     body: Option<(f64, f64, usize)>,
     definitions: Vec<usize>,
     remote_defs: Vec<Option<(usize, [f64; 3], f64)>>,
+    pub(super) recon_turns: Vec<(usize, super::replay::ReconTurn)>,
     remote_aim: Option<[f64; 3]>,
     fixed_vehicle_reticle_y: Option<f64>,
     first_fovs: Vec<f64>,
@@ -142,11 +143,17 @@ impl Cameras {
             }
         }
         let mut remote_defs = vec![None; defs.registry.combat.len() + 1];
+        let mut recon_turns = Vec::new();
         for (i, (_, def)) in defs.registry.combat.iter().enumerate() {
             if def.get("base").and_then(bfe_content::Value::as_str) != Some("droid") {
                 continue;
             }
             let (cam_def, eye, zoom_min) = remote_definition(def);
+            if content.content.battle.family == bfe_family::GameFamily::Swbf2
+                && !def.get("GuidedMissile").is_some_and(bfe_content::Value::truthy)
+            {
+                recon_turns.push((i + 1, super::replay::ReconTurn::read(def, zoom_min)));
+            }
             let idx = cameras.definitions.len();
             cameras.definitions.push(cam_def);
             remote_defs[i + 1] = Some((idx, eye, zoom_min));
@@ -177,6 +184,7 @@ impl Cameras {
             body: None,
             definitions,
             remote_defs,
+            recon_turns,
             remote_aim: None,
             fixed_vehicle_reticle_y: None,
             first_fovs,
@@ -213,7 +221,7 @@ impl Cameras {
     ) -> f64 {
         let lease = receiver.own.mount;
         camera.set_flight_mode(receiver.uses_flight_controls());
-        self.frame_after_flight(receiver, prediction, hulls, turrets, camera, rider_eye, drawn, dt, lease)
+        self.frame_after_flight(receiver, prediction, hulls, turrets, camera, rider_eye, drawn, dt, lease, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -228,6 +236,7 @@ impl Cameras {
         drawn: DrawnDeath,
         dt: f64,
         lease: Option<(u32, u32, usize)>,
+        views: Option<&super::first_person2::Views>,
     ) -> f64 {
         let zoom = prediction.display_zoom(&receiver.own);
         // PlayerCombat.usesEyeView also selects eyes for an authored scoped
@@ -266,6 +275,16 @@ impl Cameras {
             }
             _ => 0,
         };
+        if let (Some(views), Some((id, generation, seat))) = (views, lease) {
+            let key = match receiver.own.mount_kind {
+                k::VEHICLE => hulls.cockpit_class(id, generation).map(|class| (class, seat)),
+                k::TURRET => turrets.cockpit_class(id, generation).map(|class| (class, 0)),
+                _ => None,
+            };
+            if let Some(key) = key {
+                camera.forced_view = views.cockpit_mode(key, camera.forced_view);
+            }
+        }
         let first_person = drawn.held_camera.is_none() && camera.effective_first_person();
         self.eye_view = receiver.own.alive && receiver.own.remote.is_none() && (first_person || scoped_eye) && !rolled;
         hulls.hidden = None;
@@ -321,7 +340,9 @@ impl Cameras {
         x[f::CAMERA_FAR] = 20000.;
         let def_idx = self.definitions.get(receiver.own.class).copied().unwrap_or(usize::MAX);
         x[f::SOLDIER_DEF] = def_idx as f64;
-        x[f::SOLDIER_RESET] = (self.body != Some(body) || self.life != lease) as u8 as f64;
+        let returning = receiver.control_family == bfe_family::GameFamily::Swbf2
+            && self.remote_life.is_some() && receiver.own.remote.is_none();
+        x[f::SOLDIER_RESET] = (self.body != Some(body) || self.life != lease || returning) as u8 as f64;
         x[f::RESPONSIVE] = 1.;
         x[f::HAS_EYE] = 1.;
         // The displayed view can still be a mounted chase/cockpit pose on
@@ -430,11 +451,10 @@ impl Cameras {
                 .copied()
                 .flatten()
                 .unwrap_or((usize::MAX, [0., 0.5, 0.], 1.));
-            let zoom = if receiver.own.remote_zoom_step != 0 { zoom_min } else { 1. };
+            let zoom = prediction.recon.map_or_else(|| if receiver.own.remote_zoom_step != 0 { zoom_min } else { 1. }, |d| d.zoom);
             let own_eye = first_person || zoom > 1.;
-            let ryaw = camera.aim()[0];
-            let rpitch = camera.aim()[1];
-            let pos = receiver.own.remote_position;
+            let [ryaw, rpitch] = prediction.recon.map_or_else(|| camera.aim(), |d| d.aim);
+            let pos = prediction.recon.map_or(receiver.own.remote_position, |d| d.position);
             let eye = [pos[0] + eye_offset[0], pos[1] + eye_offset[1], pos[2] + eye_offset[2]];
             let dir = [
                 bfe_pose::rig::math::sin(ryaw) * bfe_pose::rig::math::cos(rpitch),
@@ -480,6 +500,7 @@ impl Cameras {
         self.ignored = ignored;
         let swbf2 = receiver.control_family == bfe_family::GameFamily::Swbf2;
         self.owner.set_near_clearance(swbf2);
+        self.owner.set_responsive_remote(prediction.recon.is_some());
         self.owner.set_authored_pilot_chase(true);
         self.owner.set_pilot_chase(hull.map(|(_, profile, _, _)| profile).unwrap_or_default(), swbf2);
         self.owner.set_lens(self.lens);
@@ -498,6 +519,8 @@ impl Cameras {
                                 chase_y
                             }
                         })
+                    } else if self.owner.input[f::VEHICLE_FLYING] != 0. {
+                        None
                     } else if self.owner.input[f::FIRST_PERSON] != 0. {
                         Some(super::hud::MOUNTED_RETICLE[1])
                     } else {
@@ -506,7 +529,7 @@ impl Cameras {
                 });
             }
             camera.accept_camera(&self.owner.output);
-            if first_person && self.owner.output[o::ENCLOSED] != 0. {
+            if self.in_cockpit() {
                 hulls.hidden = hull.map(|(rig, _, _, _)| rig);
             }
             if first_person && self.owner.output[o::TURRET_ENCLOSED] != 0. {
@@ -515,6 +538,27 @@ impl Cameras {
         }
         if self.owner.output[o::STATUS] == 0. { self.owner.output[o::CUE] } else { 0. }
     }
+    pub(crate) fn mounted_view(&self, hulls: &Hulls, turrets: &super::turrets::Turrets) -> Option<(u32, usize)> {
+        use bfe_presentation::layout::camera_mode as mode;
+        let (id, generation, seat) = self.life?;
+        if self.owner.input[f::FIRST_PERSON] == 0. || self.owner.output[o::STATUS] != 0. {
+            return None;
+        }
+        match self.owner.output[o::MODE] as u32 {
+            mode::VEHICLE => Some((hulls.cockpit_class(id, generation)?, seat)),
+            mode::TURRET => Some((turrets.cockpit_class(id, generation)?, 0)),
+            _ => None,
+        }
+    }
+
+    // The vehicle camera retains its enclosure when a death or remote
+    // camera takes over, even if the last seat lease is still present.
+    fn in_cockpit(&self) -> bool {
+        self.owner.output[o::MODE] == f64::from(bfe_presentation::layout::camera_mode::VEHICLE)
+            && self.owner.input[f::FIRST_PERSON] != 0.
+            && self.owner.output[o::ENCLOSED] != 0.
+    }
+
     /// The 2005 chase solver stops the near plane at an obstruction and keeps
     /// the eye at least the near distance from TrackCenter. Hide the local
     /// third-person silhouette only when the soldier's torso target point is
@@ -562,21 +606,18 @@ impl Cameras {
 
     // Project the seat's sight through the camera as drawn, including its
     // collision offset. A pilot's flight reticle keeps its horizontal anchor.
-    pub fn mounted_aim(&mut self, camera: &crate::scene::MapCamera) -> Option<super::hud::Aim> {
+    pub fn mounted_aim(&mut self, camera: &crate::scene::MapCamera, classic_gunship: bool) -> Option<super::hud::Aim> {
         use bfe_presentation::layout::camera_mode as mode;
         use bfe_presentation::visual_effects_layout::gunner_frame as g;
         let a = &self.owner.input;
         let kind = self.owner.output[o::MODE] as u32;
         if kind == mode::REMOTE {
-            return self.remote_aim.map(|point| super::hud::Aim { point, project_x: false });
+            return self.remote_aim.map(|point| super::hud::Aim::new(point, false));
         }
         if kind == mode::VEHICLE {
             let pilot = a[f::VEHICLE_FLYING] != 0. && a[f::VEHICLE_SEAT] == 0.;
-            if let Some((origin, direction)) = self.vehicle_sight_ray() {
-                return Some(super::hud::Aim {
-                    point: std::array::from_fn(|k| origin[k] + 1024. * direction[k]),
-                    project_x: !pilot,
-                });
+            if let Some((origin, direction)) = self.vehicle_sight_ray().filter(|_| !classic_gunship) {
+                return Some(super::hud::Aim::new(std::array::from_fn(|k| origin[k] + 1024. * direction[k]), !pilot));
             }
             let direction = if pilot {
                 let q = &a[f::VEHICLE_FLIGHT_FRAME..f::VEHICLE_FLIGHT_FRAME + 4];
@@ -594,12 +635,12 @@ impl Cameras {
                     bfe_pose::rig::math::cos(yaw) * bfe_pose::rig::math::cos(pitch),
                 )
             };
-            return Some(super::hud::Aim {
-                point: std::array::from_fn(|k| {
+            return Some(super::hud::Aim::new(
+                std::array::from_fn(|k| {
                     camera.position[k] + 1024. * [direction.x, direction.y, direction.z][k]
                 }),
-                project_x: !pilot,
-            });
+                !pilot,
+            ));
         }
         if kind != mode::TURRET {
             return None;
@@ -647,10 +688,7 @@ impl Cameras {
         self.gunner.resolve();
         let x = &self.gunner.input;
         let direction = &x[g::RETICLE..g::RETICLE + 3];
-        Some(super::hud::Aim {
-            point: std::array::from_fn(|k| camera.position[k] + 1024. * direction[k]),
-            project_x: true,
-        })
+        Some(super::hud::Aim::new(std::array::from_fn(|k| camera.position[k] + 1024. * direction[k]), true))
     }
 }
 
@@ -689,10 +727,7 @@ fn remote_definition(def: &bfe_content::Value) -> (bfe_presentation::cameras::so
     let first = bfe_content::odf::num(def.get("FirstPersonFOV"), 48.) * std::f64::consts::PI / 180.;
     let third = bfe_content::odf::num(def.get("ThirdPersonFOV"), 48.) * std::f64::consts::PI / 180.;
     // A 2005 droid's guns are kept beside the registry (DEPLOYED_KEY).
-    let zoom_min = def
-        .get("weapons")
-        .filter(|v| v.truthy())
-        .or_else(|| def.get(bfe_content::battle::DEPLOYED_KEY).and_then(|d| d.get("weapons")).filter(|v| v.truthy()))
+    let zoom_min = bfe_sim::world::admit::rows::recon::droid_guns(def)
         .and_then(Value::as_array)
         .and_then(|w| w.first())
         .and_then(|w| w.get("ZoomMin"))
@@ -826,6 +861,7 @@ mod mounted_tests {
             body: None,
             definitions: vec![],
             remote_defs: vec![],
+            recon_turns: vec![],
             remote_aim: None,
             fixed_vehicle_reticle_y: None,
             first_fovs: vec![],
@@ -896,6 +932,48 @@ mod mounted_tests {
     }
 
     #[test]
+    fn cockpit_visibility_tracks_the_active_view_across_seats_and_camera_changes() {
+        let mut c = cameras();
+        let mut world = Queries { collision: c.collision.clone(), world: c.world, ignored: -1 };
+        let x = &mut c.owner.input;
+        x[f::VERSION] = VERSION as f64;
+        x[f::DT] = 1. / 60.;
+        x[f::CAMERA_ASPECT] = 16. / 9.;
+        x[f::CAMERA_FAR] = 2000.;
+        x[f::CAMERA_NEAR] = 0.3;
+        x[f::VEHICLE_ACTIVE] = 1.;
+        x[f::VEHICLE_FLYING] = 1.;
+        x[f::VEHICLE_HULL..f::VEHICLE_HULL + 16].copy_from_slice(&Matrix4::default().elements);
+        x[f::VEHICLE_BOUNDS..f::VEHICLE_BOUNDS + 6].copy_from_slice(&[-2., -1., -3., 2., 1., 3.]);
+        x[f::VEHICLE_HAS_EYE] = 1.;
+        x[f::VEHICLE_DRAWN + 3] = 1.;
+        x[f::VEHICLE_FLIGHT_FRAME + 3] = 1.;
+        x[f::SEAT_UP + 1] = 1.;
+        x[f::SEAT_FIRST] = 60_f64.to_radians();
+        x[f::SEAT_THIRD] = 48_f64.to_radians();
+        x[f::FIRST_PERSON] = 1.;
+        c.owner.frame::<V8, _>(&mut world);
+        assert!(c.in_cockpit(), "pilot");
+        c.owner.input[f::FIRST_PERSON] = 0.;
+        c.owner.frame::<V8, _>(&mut world);
+        assert!(!c.in_cockpit(), "chase");
+        c.owner.input[f::FIRST_PERSON] = 1.;
+        c.owner.input[f::VEHICLE_SEAT] = 1.;
+        c.owner.input[f::SEAT_YAW] = std::f64::consts::PI;
+        c.owner.frame::<V8, _>(&mut world);
+        assert!(c.in_cockpit(), "rear gunner");
+        c.owner.input[f::DEATH_ACTIVE] = 1.;
+        c.owner.input[f::DEATH_HFOV] = 48_f64.to_radians();
+        c.owner.frame::<V8, _>(&mut world);
+        assert!(!c.in_cockpit(), "death camera with the old seat lease");
+        c.owner.input[f::DEATH_ACTIVE] = 0.;
+        c.owner.input[f::VEHICLE_FLYING] = 0.;
+        c.owner.input[f::VEHICLE_EYE + 1] = 2.;
+        c.owner.frame::<V8, _>(&mut world);
+        assert!(!c.in_cockpit(), "open seat above the hull");
+    }
+
+    #[test]
     fn ground_seat_and_flight_pilot_use_their_own_aim_frames() {
         let mut cameras = cameras();
         let mut camera = crate::scene::MapCamera::new([1., 2., 3.], [1280, 720]).unwrap();
@@ -903,16 +981,16 @@ mod mounted_tests {
         let mut view = *camera.snapshot();
         view.values[16..32].copy_from_slice(&view_looking_at(camera.position, [2., 2., 3.]));
         camera.drawn_view(view);
-        let ground = cameras.mounted_aim(&camera).unwrap();
-        assert!(ground.project_x);
+        let ground = cameras.mounted_aim(&camera, false).unwrap();
+        assert_eq!(ground.horizontal, super::super::hud::AimHorizontal::Point);
         assert!((ground.point[0] - 1025.).abs() < 1e-9);
         assert!((ground.point[2] - 3.).abs() < 1e-9);
         // A pilot's reticle follows the shown nose, independently of the
         // retained gunner/infantry angles, and stays horizontally centered.
         cameras.owner.input[f::VEHICLE_FLYING] = 1.;
         cameras.owner.input[f::VEHICLE_FLIGHT_FRAME + 3] = 1.;
-        let flight = cameras.mounted_aim(&camera).unwrap();
-        assert!(!flight.project_x);
+        let flight = cameras.mounted_aim(&camera, false).unwrap();
+        assert_eq!(flight.horizontal, super::super::hud::AimHorizontal::Center);
         assert_eq!(flight.point, [1., 2., 1027.]);
     }
 
@@ -927,13 +1005,13 @@ mod mounted_tests {
         x[f::TURRET_EYE..f::TURRET_EYE + 3].copy_from_slice(&[0., 1.5, 1.]);
         x[f::TURRET_CENTER..f::TURRET_CENTER + 3].copy_from_slice(&[0., 1.5, -2.]);
         x[f::TURRET_OFFSET..f::TURRET_OFFSET + 3].copy_from_slice(&[0., 0.5, 1.5]);
-        let aim = cameras.mounted_aim(&camera).unwrap();
+        let aim = cameras.mounted_aim(&camera, false).unwrap();
         let mut actual = Vector3::new(aim.point[0] - 1., aim.point[1] - 1., aim.point[2] + 2.);
         actual.normalize();
         let mut expected = Vector3::new(-1., 1., 22.);
         expected.normalize();
         assert!(actual.distance_to(&expected) < 1e-10);
-        assert!(aim.project_x);
+        assert_eq!(aim.horizontal, super::super::hud::AimHorizontal::Point);
     }
 
     #[test]

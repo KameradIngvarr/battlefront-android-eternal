@@ -73,6 +73,7 @@
 
 pub mod layout;
 mod map;
+mod messages;
 mod panels;
 mod radar;
 pub mod reticle_look;
@@ -408,6 +409,9 @@ impl HudModel {
                 self.health_fader.wake();
                 self.shown_health = f64::NAN;
                 self.shown_hull = f64::NAN;
+                self.health_flash = 0.;
+                self.hull_flash = 0.;
+                self.damage = [0.; 4];
             }
             // The channels' weapons (his own, or his seat's or turret's) and his own
             // health, 0..1, with its icon (hud_health: the original game never shows the
@@ -441,8 +445,11 @@ impl HudModel {
                     self.shown_hull = f64::NAN;
                 } else {
                     let f = clamp(b);
-                    if self.shown_hull.is_nan() || (f - self.shown_hull).abs() > 0.01 {
-                        if !self.shown_hull.is_nan() && f < self.shown_hull {
+                    // Even a small loss on a large hull can be a full hit. The
+                    // occupant need not receive the hull's combat record.
+                    let lost = f < self.shown_hull;
+                    if self.shown_hull.is_nan() || lost || f - self.shown_hull > 0.01 {
+                        if lost {
                             self.hull_flash = 1.;
                         }
                         self.shown_hull = f;
@@ -503,9 +510,13 @@ impl HudModel {
                 // Relation 2, an enemy's red, is the player's defeat.
                 self.banner_defeat = b == 2.;
             }
-            // An explosion hurt the soldier from `angle` radians off his facing
-            // (positive to his right).
+            // Incoming damage refreshes the same flash as the bar's health
+            // loss, even if healing hid it. Only draw an arc for a known source.
             C::DAMAGE => {
+                self.health_flash = 1.;
+                if b != 0. {
+                    return;
+                }
                 let angle = a.sin().atan2(a.cos());
                 let side = if angle.abs() <= PI / 4. {
                     3
@@ -675,6 +686,12 @@ impl HudModel {
         self.fonts[0].draw(&mut self.batch, m, 0.5, y + 0.5, text, SHADOW, 2, scale, scale, 0.);
         self.fonts[0].draw(&mut self.batch, m, 0., y, text, [242. / 255., 239. / 255., 230. / 255., 1.], 2, scale, scale, 0.);
     }
+    fn instrument(&mut self, role: Instrument, publish: impl FnOnce(&mut Self)) {
+        let first = self.batch.count;
+        publish(self);
+        self.batch.mark(first, Anchor::Instrument(role, [1024., self.input[H::HEIGHT]]));
+    }
+
     pub fn build(&mut self, mode: u32) {
         self.commands();
         self.batch.begin();
@@ -689,7 +706,7 @@ impl HudModel {
             return;
         }
         if mode == 0 {
-            self.draw_stats_line();
+            self.instrument(Instrument::Performance, Self::draw_stats_line);
         }
         if mode == 1 {
             self.draw_banner();
@@ -709,26 +726,42 @@ impl HudModel {
         // Layer and covering-overlay precedence was resolved before reaching this
         // branch, so a spawn map never inherits a dead soldier's personal displays.
         if self.input[H::DEAD] != 0. {
-            self.teams();
-            self.messages();
-            self.stats();
+            self.instrument(Instrument::Teams, Self::teams);
+            self.instrument(Instrument::Messages, Self::messages);
+            self.instrument(Instrument::Stats, Self::stats);
         } else {
+            let first = self.batch.count;
             self.scope();
-            self.map();
-            self.teams();
+            self.batch.mark(first, Anchor::Aim([0.5, 0.5]));
+            // Both bars fade linearly over half a second. Use the newest loss.
+            let age = 0.5 * (1. - self.health_flash.max(self.hull_flash));
+            let solid = self.texture(SOLID);
+            self.batch.damage_edges(solid, damage_strength(age));
+            if self.expanded {
+                self.instrument(Instrument::TacticalMap, Self::map);
+            } else {
+                self.instrument(Instrument::Radar, Self::map);
+            }
+            self.instrument(Instrument::Teams, Self::teams);
             self.weapons();
-            self.health();
-            self.spawn_protection();
-            self.flight_prompt();
-            self.capture();
-            self.messages();
+            self.instrument(Instrument::Health, |hud| {
+                hud.health();
+                hud.spawn_protection();
+            });
+            self.instrument(Instrument::Prompt, Self::flight_prompt);
+            self.instrument(Instrument::Capture, Self::capture);
+            self.instrument(Instrument::Messages, Self::messages);
             self.damage();
             self.leaving();
+            let first = self.batch.count;
             self.reticle();
             self.hit_ring();
+            self.batch.mark(first, Anchor::Aim([self.input[H::RETICLE_X], self.input[H::RETICLE_Y]]));
+            let first = self.batch.count;
             self.lock_diamond();
-            self.stats();
-            self.squad();
+            self.batch.mark(first, Anchor::Lock([self.input[H::MARKER_X], self.input[H::MARKER_Y]]));
+            self.instrument(Instrument::Stats, Self::stats);
+            self.instrument(Instrument::Seating, Self::squad);
         }
         self.draw_banner();
     }

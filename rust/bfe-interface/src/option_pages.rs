@@ -6,6 +6,7 @@
 //! navigation, live setting updates, key-capture popup rebinding, and per-frame
 //! screen state synchronization.
 
+mod audio_language;
 mod battle_controls;
 mod controller;
 pub use controller::{PadButton, PadEvent, PadOptions, PadPage, PadRow, BUTTONS_PAGE as PAD_BUTTONS_PAGE, SETTINGS_PAGE as PAD_SETTINGS_PAGE};
@@ -130,6 +131,10 @@ pub struct OptionsContext {
     pub viewpoint: Option<bool>,
     /// When true, appends the `SPEAKER TEST` / `AUDIO DETAILS` action row on `AUDIO OPTIONS`.
     pub has_audio_panel: bool,
+    /// Prepared English, German, French, Italian and Spanish voice packs, or None without Battlefront.
+    pub swbf1_voice_languages: Option<[bool; 5]>,
+    /// Prepared German and French voice packs, or None without Battlefront II.
+    pub swbf2_voice_languages: Option<[bool; 2]>,
     /// When true, shows the `ONLINE OPTIONS` row on the top `OPTIONS` screen.
     pub has_online: bool,
     /// When true, shows the desktop `STEAM & DISCORD` integrations row on the top `OPTIONS` screen.
@@ -173,6 +178,8 @@ impl Default for OptionsContext {
             viewpoint: None,
             // Speaker test panel row is omitted unless explicitly enabled.
             has_audio_panel: false,
+            swbf1_voice_languages: None,
+            swbf2_voice_languages: None,
             // Front-end shell shows `ONLINE OPTIONS` and `CREDITS`.
             has_online: true,
             has_integrations: false,
@@ -269,9 +276,9 @@ pub fn options_menu(ctx: &OptionsContext) -> MenuScreen {
     let mut online_row = RowItem::enabled(
         "online",
         say(strings, Some("ifs.onlineopt.title"), "ONLINE OPTIONS"),
-        Some(WidgetAction::Named("online".to_string())),
+        Some(WidgetAction::OpenPage("online".to_string())),
     );
-    online_row.hidden = !ctx.has_online;
+    online_row.hidden = !ctx.has_online || ctx.in_battle;
     row_items.push(online_row);
 
     // Row 6: desktop `STEAM & DISCORD` integrations.
@@ -350,14 +357,17 @@ fn build_option_items(page: &str, settings: &Settings, ctx: &OptionsContext) -> 
     }
 
     // Convert every schema entry belonging to `page` into a formatted `OptionsItem` row.
-    for spec in options_for(page) {
+    for spec in options_for(page).into_iter().filter_map(|spec| ctx.visible_option(spec)) {
+        if matches!(spec.key, "renderer" | "vrHudScale" | "ambientOcclusion" | "upscaler") {
+            continue;
+        }
         if matches!(spec.key, "exhaustEffects" | "rocketEffects" | "saberEffects") && ctx.battle_family != Some(GameFamily::Swbf2)
             || spec.key == "spawnCountEffects" && ctx.battle_family == Some(GameFamily::Swbf1)
         {
             continue;
         }
         let label = say(&ctx.strings, spec.label_key, spec.label);
-        let value_text = format_option_value(spec, settings, &ctx.strings);
+        let value_text = format_option_value(&spec, settings, &ctx.strings);
         // Compute normalized `[0.0, 1.0]` fill ratio for slider bars.
         let ratio = if spec.kind == OptionKind::Slider {
             let v = settings.get_f64(spec.key);
@@ -367,7 +377,11 @@ fn build_option_items(page: &str, settings: &Settings, ctx: &OptionsContext) -> 
             0.0
         };
         let dim = spec.key == "enhancedSound" && settings.get_string("soundEngine") != "rebuilt";
-        let note = if spec.key == "performancePreset" {
+        let voice_note = ctx.audio_language_note(spec.key);
+        let no_voices = voice_note.is_some() && spec.choices.len() == 1;
+        let note = if let Some(note) = voice_note {
+            note.into()
+        } else if spec.key == "performancePreset" {
             // `note: () => gpuNote(pageGpu())`: the GPU, never the generic timing note.
             crate::gpu_note::gpu_note(&ctx.gpu_renderer).unwrap_or_default()
         } else {
@@ -383,7 +397,7 @@ fn build_option_items(page: &str, settings: &Settings, ctx: &OptionsContext) -> 
             id: spec.key.to_string(),
             label,
             value_text,
-            kind: spec.kind,
+            kind: if no_voices { OptionKind::Action } else { spec.kind },
             ratio,
             min: spec.min,
             max: spec.max,
@@ -392,7 +406,7 @@ fn build_option_items(page: &str, settings: &Settings, ctx: &OptionsContext) -> 
             dim,
             hidden: false,
             note,
-            action: None,
+            action: no_voices.then(|| WidgetAction::Named(spec.key.into())),
         });
         // The field of view rows end with their own reset, apart from the page's.
         if spec.key == "weaponFieldOfView" {
@@ -417,8 +431,8 @@ fn build_option_items(page: &str, settings: &Settings, ctx: &OptionsContext) -> 
         }
     }
 
-    // `GAME OPTIONS` places `RESET TO DEFAULTS` as its final list row rather than a bottom button.
-    if page == "game" {
+    // A reset row on the short pages keeps the same controls as the other rows.
+    if matches!(page, "game" | "online") {
         items.push(OptionsItem {
             id: "reset".to_string(),
             label: String::new(),
@@ -432,7 +446,7 @@ fn build_option_items(page: &str, settings: &Settings, ctx: &OptionsContext) -> 
             dim: false,
             hidden: false,
             note: String::new(),
-            action: Some(WidgetAction::ResetPage("game".to_string())),
+            action: Some(WidgetAction::ResetPage(page.to_string())),
         });
     } else if page == "audio" && ctx.has_audio_panel {
         // When an audio test panel is available, append `SPEAKER TEST` / `AUDIO DETAILS`.
@@ -460,13 +474,17 @@ fn build_option_items(page: &str, settings: &Settings, ctx: &OptionsContext) -> 
 /// Dims the background behind the screen, places the title at `y = 10.0`, and includes
 /// the `GAME` option rows (with `RESET TO DEFAULTS` as the last row) and `BACK`.
 pub fn game_page(settings: &Settings, ctx: &OptionsContext) -> MenuScreen {
-    let items = build_option_items("game", settings, ctx);
+    short_page("game", settings, ctx)
+}
+
+fn short_page(page: &str, settings: &Settings, ctx: &OptionsContext) -> MenuScreen {
+    let items = build_option_items(page, settings, ctx);
     let options =
         OptionsWidget::with_layout("rows", OptionsLayoutKind::Game, items, ctx.surface_height);
     let mut screen = MenuScreen::new(
-        "options-game",
+        format!("options-{page}"),
         vec![
-            Widget::Text(page_title("game", &ctx.strings, 10.0)),
+            Widget::Text(page_title(page, &ctx.strings, 10.0)),
             Widget::Options(options),
             Widget::Button(back_button(&ctx.strings)),
         ],
@@ -872,7 +890,7 @@ pub struct OptionsController {
     pub controls_tab: String,
     controls_family: GameFamily,
     game_selector: bool,
-    /// Most recent host-handled named action (`"online"`, `"integrations"`, `"audioPanel"`).
+    /// Most recent host-handled named action (`"integrations"`, `"audioPanel"`).
     pub last_named_action: Option<String>,
     #[cfg(target_os = "android")]
     pub touch_layout_requested: bool,
@@ -924,6 +942,8 @@ impl OptionsController {
         let screen = match page {
             // `GAME OPTIONS` (`options-game`).
             "game" => game_page(&self.settings, &self.context),
+            "online" if self.context.has_online && !self.context.in_battle =>
+                short_page(page, &self.settings, &self.context),
             // `VIDEO OPTIONS` (`options-video`).
             "video" => video_page(&self.settings, &self.context),
             // `AUDIO OPTIONS` (`options-audio`).
@@ -944,6 +964,7 @@ impl OptionsController {
         let screen_id = top.id.clone();
         let page = match screen_id.as_str() {
             "options-game" => Some("game"),
+            "options-online" => Some("online"),
             "options-video" => Some("video"),
             "options-audio" => Some("audio"),
             _ => None,
@@ -1037,9 +1058,9 @@ impl OptionsController {
             }
             // Left/Right arrow or click on a choice, toggle, or slider row.
             MenuInputEvent::StepOption { key, dir } => {
-                if let Some(spec) = option_entry(&key) {
+                if let Some(spec) = option_entry(&key).and_then(|spec| self.context.visible_option(spec)) {
                     let before = self.settings.get(spec.key);
-                    if step_option(spec, &mut self.settings, dir) {
+                    if step_option(&spec, &mut self.settings, dir) {
                         self.refresh_active_screen();
                         if spec.key == "displayMode" && self.display_trial.is_none() {
                             self.display_trial = Some((before, DISPLAY_TRIAL_SECONDS));
@@ -1085,6 +1106,10 @@ impl OptionsController {
                             "keyBindings"
                         };
                         self.settings.reset_keys([key]);
+                    } else if page == "audio" {
+                        let keys = options_for("audio").into_iter()
+                            .filter_map(|spec| self.context.visible_option(spec).map(|s| s.key));
+                        self.settings.reset_keys(keys);
                     } else {
                         reset_page(&page, &mut self.settings);
                     }
@@ -1126,6 +1151,10 @@ impl OptionsController {
                             *vp = !*vp;
                         }
                         self.refresh_active_screen();
+                    } else if let Some(help) = audio_language::help(&name) {
+                        let mut popup = ok_popup(help, &self.context.strings);
+                        popup.modal = true;
+                        self.stack.push(popup);
                     } else if name == "audioPanel" {
                         let panel = audio_panel_page(&self.context);
                         self.stack.push(panel);
@@ -1217,6 +1246,28 @@ mod tests {
             // One AIMING RETICLE for both games' reticles.
             assert!(rows.iter().any(|row| row.id == "reticleEffects"));
             assert_eq!(rows.iter().any(|row| row.id == "spawnCountEffects"), family != Some(GameFamily::Swbf1));
+        }
+    }
+
+    #[test]
+    fn picture_sliders_work_in_the_menu_and_both_battles() {
+        for family in [None, Some(GameFamily::Swbf1), Some(GameFamily::Swbf2)] {
+            let ctx = OptionsContext { in_battle: family.is_some(), battle_family: family, ..Default::default() };
+            let rows = build_option_items("video", &Settings::new(), &ctx);
+            let mut ctrl = OptionsController::new(Settings::new(), ctx);
+            ctrl.open_page("video");
+            for key in ["brightness", "contrast"] {
+                let row = rows.iter().find(|row| row.id == key).unwrap();
+                assert_eq!(row.kind, OptionKind::Slider);
+                assert_eq!(row.value_text, "100%");
+                assert_eq!(row.ratio, 0.5);
+                ctrl.apply_event(MenuInputEvent::StepOption { key: key.into(), dir: 1 });
+                assert_eq!(ctrl.settings.get_f64(key), 1.01);
+                for (ratio, value) in [(0., 0.5), (1., 1.5), (0.5, 1.)] {
+                    ctrl.apply_event(MenuInputEvent::SetOptionRatio { key: key.into(), ratio });
+                    assert_eq!(ctrl.settings.get_f64(key), value);
+                }
+            }
         }
     }
 
@@ -1425,6 +1476,49 @@ mod tests {
         assert_eq!(state(&ctrl), (count - 1, false), "and Up again to the last row");
     }
 
+    #[test]
+    fn online_options_change_independently_and_reset_without_opening_the_browser() {
+        let mut ctrl = OptionsController::new(Settings::new(), OptionsContext::default());
+        let Some(Widget::Rows(hub)) = ctrl.stack.top().unwrap().widget("options") else {
+            panic!("options hub missing");
+        };
+        let action = hub.visible_rows().find(|r| r.id == "online").unwrap().action.clone().unwrap();
+        ctrl.apply_event(MenuInputEvent::Action(action));
+        assert!(ctrl.last_named_action.is_none());
+        assert_eq!(ctrl.stack.top().unwrap().id, "options-online");
+        let rows = |controller: &OptionsController| {
+            let Some(Widget::Options(list)) = controller.stack.top().unwrap().widget("rows") else {
+                panic!("options rows missing");
+            };
+            list.items.clone()
+        };
+        let initial = rows(&ctrl);
+        assert_eq!(initial[0].value_text, "STANDARD");
+        assert!(initial[0].note.contains("REVEAL YOUR IP"));
+        assert_eq!(initial[1].value_text, "OFF");
+        ctrl.on_key_down("ArrowRight", false);
+        assert_eq!(rows(&ctrl)[0].value_text, "PRIVATE");
+        ctrl.on_key_down("Enter", false);
+        assert_eq!(rows(&ctrl)[0].value_text, "DISABLED");
+        ctrl.on_key_down("ArrowLeft", false);
+        ctrl.on_key_down("ArrowDown", false);
+        ctrl.on_key_down("Enter", false);
+        let changed = rows(&ctrl);
+        assert_eq!(changed[0].value_text, "PRIVATE");
+        assert_eq!(changed[1].value_text, "ON");
+        assert!(changed[1].note.contains("DIRECT-ONLY"));
+        ctrl.apply_event(MenuInputEvent::Action(changed[2].action.clone().unwrap()));
+        assert_eq!(rows(&ctrl)[0].value_text, "STANDARD");
+        assert_eq!(rows(&ctrl)[1].value_text, "OFF");
+        ctrl.on_key_down("Escape", false);
+        assert_eq!(ctrl.stack.top().unwrap().id, "options");
+
+        let paused = OptionsContext { in_battle: true, ..OptionsContext::default() };
+        let mut ctrl = OptionsController::new(Settings::new(), paused);
+        ctrl.open_page("online");
+        assert_eq!(ctrl.stack.top().unwrap().id, "options");
+    }
+
     // Verifies that all four option sub-pages build with expected row counts and navigate back with Escape.
     #[test]
     fn option_pages_build_and_navigate_all_four_pages() -> Result<(), Box<dyn std::error::Error>> {
@@ -1449,24 +1543,26 @@ mod tests {
         ctrl.on_key_down("Escape", false);
         assert_eq!(ctrl.stack.top().ok_or("missing options top")?.id, "options");
 
-        // Open VIDEO OPTIONS and verify all 41 front-end rendering rows (`performancePreset`..`spawnCountEffects`).
+        // Open VIDEO OPTIONS and verify the order of its main rows.
         ctrl.open_page("video");
         let top = ctrl.stack.top().ok_or("missing options-video top")?;
         assert_eq!(top.id, "options-video");
         if let Some(Widget::Options(opts)) = top.widget("rows") {
-            // The browser build's 31 video options in its order, the native RESOLUTION and
-            // INTERFACE SCALE next, the four field of view rows and their reset after them,
-            // and LIGHT BLOOM after BLOOM AND GLOW.
-            assert_eq!(opts.items.len(), 41);
-            assert_eq!(opts.items[0].id, "performancePreset");
-            assert_eq!(opts.items[1].id, "displayMode");
-            assert_eq!(opts.items[2].id, "interfaceScale");
-            assert_eq!(opts.items[3].id, "fieldOfView");
-            assert_eq!(opts.items[7].id, FIELD_OF_VIEW_RESET);
+            assert_eq!(opts.items.len(), 43);
+            assert_eq!(opts.items[0].id, "spawnMapPreview");
+            assert_eq!(opts.items[0].kind, OptionKind::Toggle);
+            assert_eq!(opts.items[0].value_text, "ON");
+            assert_eq!(opts.items[1].id, "performancePreset");
+            assert_eq!(opts.items[2].id, "displayMode");
+            assert_eq!(opts.items[3].id, "interfaceScale");
+            assert_eq!(opts.items[4].id, "brightness");
+            assert_eq!(opts.items[5].id, "contrast");
+            assert_eq!(opts.items[6].id, "fieldOfView");
+            assert_eq!(opts.items[10].id, FIELD_OF_VIEW_RESET);
             assert!(opts.items.windows(2).any(|w| w[0].id == "bloom" && w[1].id == "bloomSwbf2"));
             assert!(!opts.items.iter().any(|row| matches!(&*row.id, "exhaustEffects" | "rocketEffects" | "saberEffects")));
-            assert_eq!(opts.items[38].id, "deathCamera");
-            assert_eq!(opts.items[39].id, "reticleEffects");
+            assert_eq!(opts.items[40].id, "deathCamera");
+            assert_eq!(opts.items[41].id, "reticleEffects");
         } else {
             return Err("expected Options widget on videoPage".into());
         }
@@ -1474,15 +1570,16 @@ mod tests {
         ctrl.on_key_down("Escape", false);
         assert_eq!(ctrl.stack.top().ok_or("missing options top")?.id, "options");
 
-        // Open AUDIO OPTIONS and verify all 11 audio rows (`masterVolume`..`audioClarity`).
+        // Open AUDIO OPTIONS and verify all 12 audio rows (`masterVolume`..`enhanceModAudio`).
         ctrl.open_page("audio");
         let top = ctrl.stack.top().ok_or("missing options-audio top")?;
         assert_eq!(top.id, "options-audio");
         if let Some(Widget::Options(opts)) = top.widget("rows") {
-            // 11 audio options when `has_audio_panel` is false.
-            assert_eq!(opts.items.len(), 11);
+            // 12 audio options when `has_audio_panel` is false.
+            assert_eq!(opts.items.len(), 12);
             assert_eq!(opts.items[0].id, "masterVolume");
             assert_eq!(opts.items[10].id, "audioClarity");
+            assert_eq!(opts.items[11].id, "enhanceModAudio");
         } else {
             return Err("expected Options widget on audioPage".into());
         }

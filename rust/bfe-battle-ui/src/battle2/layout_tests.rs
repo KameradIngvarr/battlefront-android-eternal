@@ -7,6 +7,9 @@ fn radar() -> (Screens, OwnedUiSurface, BattleView<'static>) {
     catalog.layout = Layout::read(
         br#"{"file":"1playerhud","entries":[{"name":"map","values":["player1map"],"children":[
           {"name":"position","values":[230,170]},
+          {"name":"PositionLarge","values":[0.3125,0.5,0,"Viewport"]},
+          {"name":"BackdropLarge","values":["BackdropLarge"],"children":[{"name":"MASK","values":["disc"]}]},
+          {"name":"NorthLarge","values":["NorthLarge"],"children":[{"name":"position","values":[0,-240]},{"name":"Bitmap","values":["north"]}]},
           {"name":"BackdropSmall","values":["BackdropSmall"],"children":[{"name":"MASK","values":["disc"]},{"name":"texcoords","values":[0.12,0.14,0.62,0.64]}]},
           {"name":"PlayerFOVSmall","values":["PlayerFOVSmall"],"children":[{"name":"Mesh","values":["beam"]}]},
           {"name":"PlayerDirectionSmall","values":["PlayerDirectionSmall"],"children":[{"name":"Mesh","values":["pointer"]},{"name":"alpha","values":[0.23]}]},
@@ -40,9 +43,67 @@ fn radar() -> (Screens, OwnedUiSurface, BattleView<'static>) {
 }
 
 #[test]
+fn incoming_hits_hold_one_fading_rim_above_the_scope_and_below_instruments() {
+    let (mut screens, mut surface, mut view) = radar();
+    surface.textures.insert("scope".into(), 907);
+    view.aim.visible = false;
+    view.aim.scope = Some("scope");
+    // The health samples are unchanged. A received hit suffices even at the
+    // first draw, and another refreshes it regardless of the reticle setting.
+    let mut draw = |tick, at, enhanced| {
+        view.tick = tick;
+        view.hurt_at = Some(at);
+        screens.reticle.enhanced = enhanced;
+        surface.batch.begin();
+        screens.draw(&mut surface, &view, [1920., 1080.], 0.);
+        let batch = &surface.batch;
+        assert_eq!(batch.draws[0].texture, 907);
+        let rim = &batch.draws[1];
+        if rim.texture != surface.solid || rim.mask != 0 {
+            return 0.;
+        }
+        assert_eq!(rim.count, 5 * 6, "one faint wash and four adjoining edges");
+        let first = rim.first / 6;
+        assert!(batch.tint[first * 16 + 3] <= 0.08);
+        assert_eq!(plane_corner(&surface, first + 1, 0), [0., 0.]);
+        assert_eq!(plane_corner(&surface, first + 1, 2), [1024., 0.]);
+        for q in first + 1..first + 5 {
+            assert_eq!(batch.tint[q * 16 + 7], 0., "clear towards the aim");
+        }
+        assert!(first + 4 < quad(&surface, 802));
+        batch.tint[(first + 1) * 16 + 3]
+    };
+    assert_eq!(draw(10, 10, false), 0.38);
+    assert_eq!(draw(17, 10, false), 0.38);
+    assert_eq!(draw(18, 18, true), 0.38);
+    assert_eq!(draw(25, 18, true), 0.38);
+    assert_eq!(draw(37, 18, true), 0.19);
+    assert_eq!(draw(48, 18, true), 0.);
+}
+
+#[test]
+fn radar_preserves_class_icon_size_with_bounded_fallbacks() {
+    let (mut screens, mut surface, base) = radar();
+    for (icon_scale, width) in [(1.5, 15.), (0., 10.), (f32::NAN, 10.), (500., 40.)] {
+        let contacts = [Contact {
+            post_number: None, subject: Subject::default(), team: base.team,
+            map: [Sample::steady(0.51); 2], icon: "contact", icon_scale,
+        }];
+        let view = BattleView { contacts: &contacts, ..base };
+        surface.batch.begin();
+        screens.draw(&mut surface, &view, [1024., 768.], 0.);
+        let q = quad(&surface, 805);
+        let actual = (plane_corner(&surface, q, 3)[0] - plane_corner(&surface, q, 0)[0]).abs();
+        assert!((actual - width).abs() < 0.001, "{icon_scale} produced {actual}");
+    }
+}
+
+#[test]
 fn the_contact_limit_applies_inside_the_visible_circle() {
     let (mut screens, mut surface, base) = radar();
     let near = Contact {
+        post_number: None,
+        icon_scale: 1.,
         subject: Subject::default(),
         team: 12,
         map: [Sample::steady(0.51); 2],
@@ -95,6 +156,8 @@ fn the_map_contacts_and_north_turn_under_the_upright_cone() {
     use std::f32::consts::{FRAC_PI_2, PI};
     let (mut screens, mut surface, mut view) = radar();
     let contact = Contact {
+        post_number: None,
+        icon_scale: 1.,
         subject: Subject::default(),
         team: 12,
         map: [0.625, 0.5].map(Sample::steady),
@@ -179,6 +242,8 @@ fn the_map_contacts_and_north_turn_under_the_upright_cone() {
 fn the_cone_stays_inside_the_radar_and_contacts_keep_their_color() {
     let (mut screens, mut surface, base) = radar();
     let contacts = [Contact {
+        post_number: None,
+        icon_scale: 1.,
         subject: Subject::default(),
         team: 12,
         map: [Sample::steady(0.51); 2],
@@ -311,7 +376,7 @@ fn projected_reticle_moves_with_aim_colors_by_relation_and_shows_hit_and_scope()
         position: Some([0.5, 0.30]),
         visible: true,
         relation: AimRelation::Enemy,
-        hit: Some(HitMarker { tick: 95, critical: false }),
+        hit: Some(HitMarker { relation: AimRelation::Enemy, tick: 95, critical: false }),
         scope: None,
     };
     screens.draw(&mut surface, &view, [1024., 768.], 0.);
@@ -337,6 +402,32 @@ fn projected_reticle_moves_with_aim_colors_by_relation_and_shows_hit_and_scope()
     assert!(surface.batch.draws.iter().any(|d| d.texture == 904));
     assert!(!surface.batch.draws.iter().any(|d| d.texture == 903));
 
+    // Moving off the enemy, even onto a friend, cannot recolor the previous hit.
+    view.aim.relation = AimRelation::Friendly;
+    for enhanced in [false, true] {
+        screens.reticle.enhanced = enhanced;
+        // Both imported widgets default to blue. Check the actual vertices for
+        // each kind of damage independently of the aim and team palette helpers.
+        for (critical, texture, alpha) in [(false, 904, 0.82), (true, 905, 0.88)] {
+            for (relation, rgb) in [
+                (AimRelation::Enemy, [223., 32., 32.]),
+                (AimRelation::Neutral, [255.; 3]),
+                (AimRelation::Friendly, [1., 86., 213.]),
+            ] {
+                view.aim.hit = Some(HitMarker { relation, tick: 95, critical });
+                surface.batch.begin();
+                screens.draw(&mut surface, &view, [1024., 768.], 0.);
+                let start = quad(&surface, texture) * 16;
+                for vertex in surface.batch.tint[start..start + 16].as_chunks::<4>().0 {
+                    assert_eq!(&vertex[..3], &rgb.map(|c| c / 255.0_f32));
+                    assert!((vertex[3] - alpha).abs() < 1e-4);
+                }
+            }
+        }
+    }
+    view.aim.hit = Some(HitMarker { relation: AimRelation::Enemy, tick: 95, critical: false });
+    screens.reticle.enhanced = false;
+    view.aim.relation = AimRelation::Enemy;
     // Past the authored hit FadeHoldTime (0.25 s = 15 ticks), the hit marker disappears.
     view.tick = 115;
     surface.batch.begin();
@@ -346,7 +437,7 @@ fn projected_reticle_moves_with_aim_colors_by_relation_and_shows_hit_and_scope()
     // Sniper scope renders four 4:3 mirrored quadrants plus widescreen side strips and critical hit flash.
     view.tick = 100;
     view.aim.scope = Some("optic_quad");
-    view.aim.hit = Some(HitMarker { tick: 60, critical: true }); // age = 40/60 = 0.667 s (inside 0.45 + 0.35 sustain)
+    view.aim.hit = Some(HitMarker { relation: AimRelation::Friendly, tick: 60, critical: true }); // age = 40/60 = 0.667 s (inside 0.45 + 0.35 sustain)
     surface.batch.begin();
     screens.draw(&mut surface, &view, [1280., 720.], 0.);
     let scope_quads: usize = surface
@@ -375,7 +466,8 @@ fn projected_reticle_moves_with_aim_colors_by_relation_and_shows_hit_and_scope()
         ((screen_w / screen_h) - (4. / 3.)).abs() < 1e-3,
         "scope quadrant screen aspect {screen_w}x{screen_h}"
     );
-    assert!(surface.batch.draws.iter().any(|d| d.texture == 905));
+    let start = quad(&surface, 905) * 16;
+    assert_eq!(&surface.batch.tint[start..start + 3], &super::playing::team_color(true).map(|x| x as f32)[..3]);
     assert!(!surface.batch.draws.iter().any(|d| d.texture == 901));
     assert!(!surface.batch.draws.iter().any(|d| d.texture == 903));
 }
@@ -524,6 +616,42 @@ fn window_quads(surface: &OwnedUiSurface, size: [f64; 2]) -> Vec<[f64; 4]> {
             ]
         })
         .collect()
+}
+
+#[test]
+fn single_and_wrapped_glyphs_land_on_pixels_at_every_pin() {
+    use super::paint::{Painter, Rows, Setting, TEXT_SPACING, WHITE};
+    let catalog = Catalog::default();
+    let mut surface = OwnedUiSurface::default();
+    let setting = Setting {
+        font: "gamefont_tiny", align: 2, valign: 0, shadow: true, scale: 1., spacing: TEXT_SPACING,
+    };
+    for size in [[1999., 787.], [1001., 1127.], [3840., 2160.]] {
+        for pin in [[0., 1.], [0.5, 0.], [1., 0.5]] {
+            surface.batch.begin();
+            let mut p = Painter::new(&mut surface, &catalog, size);
+            p.place(pin);
+            p.set_line(setting, [512.3, 10.2], [0.; 2], WHITE, format_args!("333"));
+            let rows = Rows { at: [502.3, 670.2], width: 20., step: 14.1, count: 2 };
+            assert_eq!(p.set_wrapped(setting, rows, WHITE, format_args!("A A")), 2);
+            let quads = window_quads(&surface, size);
+            assert_eq!(quads.len(), 10);
+            let unit = plane_unit(size);
+            let near = |a: f64, b: f64| assert!((a - b).abs() < 0.001, "{size:?} {pin:?}: {a} != {b}");
+            for q in &quads {
+                for &edge in q {
+                    near(edge, edge.round());
+                }
+                near(q[2] - q[0], (7. * unit).round());
+                near(q[3] - q[1], (13. * unit).round());
+            }
+            for (shadow, ink) in [(0, 3), (1, 4), (2, 5), (6, 7), (8, 9)] {
+                for (a, b) in quads[shadow][..2].iter().zip(quads[ink]) {
+                    near(a - b, unit.round().max(1.));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -678,6 +806,31 @@ fn a_bar_draws_its_backing_and_takes_the_team_colour_through_its_group_tint() {
     assert!((fill[1] - enemy[1]).abs() < 1e-3);
     assert!((fill[2] - enemy[2] * 0.2).abs() < 1e-3);
     assert!((fill[3] - 0.5).abs() < 1e-6);
+    let flat = surface.batch.tint[..surface.batch.count * 16].to_vec();
+    surface.batch.begin();
+    surface.batch.track_anchors = true;
+    screens.draw(&mut surface, &view, [1024., 768.], 0.);
+    assert_eq!(surface.batch.count * 16, flat.len());
+    let at = quads[0] * 16;
+    assert_eq!(surface.batch.tint[at..at + 16], flat[at..at + 16]);
+    let at = quads[1] * 16;
+    assert_eq!(surface.batch.tint[at..at + 3], flat[at..at + 3]);
+    assert_eq!(surface.batch.tint[at + 3], 0.75);
+
+    // The bar frame stays on the output grid. A partial fill crops both the
+    // snapped width and the original UV range by the observed fraction.
+    let size = [1999., 787.];
+    surface.batch.begin();
+    screens.draw(&mut surface, &view, size, 0.);
+    let boxes = window_quads(&surface, size);
+    let [l, t, r, b] = boxes[quads[1]];
+    for edge in [l, t, b].into_iter().chain(boxes[quads[0]]) {
+        assert!((edge.round() - edge).abs() < 0.001, "edge at {edge}");
+    }
+    let full = ((size[0] / 2. - 2. * plane_unit(size)).round()
+        - (size[0] / 2. - 102. * plane_unit(size)).round()).abs();
+    assert!((r - l - full * 0.75).abs() < 0.001);
+    assert_eq!(surface.batch.uv[quads[1] * 8 + 6], 0.75);
 }
 
 // A target of no team, and a target the reticle has left, take the neutral colour; the left
@@ -781,9 +934,23 @@ fn hud_text_uses_its_own_font_at_the_games_size_and_counters_read_points_over_ta
     let (eight, _) = x(953);
     // "1/8": no spaces, each advance at the game's size plus its spacing.
     let step = ((7. * super::paint::TEXT_SCALE + 0.5).floor() + super::paint::TEXT_SPACING) as f32;
-    assert!((slash - one - step).abs() < 1e-3, "{one} {slash}");
-    assert!((eight - slash - step).abs() < 1e-3);
-    assert!((tint[0] - 1. / 255.).abs() < 1e-4 && (tint[2] - 213. / 255.).abs() < 1e-4);
+    // The pen stays fractional right up to the final pixel alignment of each glyph.
+    for (i, x) in [one, slash, eight].into_iter().enumerate() {
+        let pen = -150. + (i as f32 - 1.5) * step;
+        assert_eq!(x, pen.round());
+    }
+    assert!((tint[0] - 20. / 255.).abs() < 1e-4 && (tint[2] - 60. / 255.).abs() < 1e-4);
+    let position = surface.batch.position[..surface.batch.count * 12].to_vec();
+    let flat = surface.batch.tint[..surface.batch.count * 16].to_vec();
+    surface.batch.begin();
+    surface.batch.track_anchors = true;
+    screens.draw(&mut surface, &view, [1024., 768.], 0.);
+    assert_eq!(surface.batch.position[..surface.batch.count * 12], position);
+    for d in surface.batch.draws.iter().filter(|d| matches!(d.texture, 951..=953)) {
+        let at = d.first / 6 * 16;
+        let ink = &surface.batch.tint[at..at + 3];
+        assert!(ink[2] > ink[1] && ink[1] > ink[0] && ink[0] > flat[at]);
+    }
 }
 
 /// The 2005 definition's jetpack bar: a group turned 270 degrees at the left edge, a grey fill
@@ -1137,8 +1304,9 @@ fn own_points_and_kills_show_when_they_change_and_fade_after_the_hold() {
     let mut screens = Screens::new(catalog);
     let mut surface = OwnedUiSurface::default();
     surface.textures.insert("tally".into(), 961);
-    for (ch, page) in [(b'3', 962), (b'+', 963), (b'4', 964)] {
-        surface.fonts[1].glyphs.get_mut(&u16::from(ch)).unwrap().page = page;
+    // Give each glyph its own texture so we can read both signed numbers back.
+    for ch in *b"01+-" {
+        surface.fonts[1].glyphs.get_mut(&u16::from(ch)).unwrap().page = 1000 + u32::from(ch);
     }
     let mut view = super::screens_tests::view();
     view.aim.visible = false;
@@ -1147,7 +1315,7 @@ fn own_points_and_kills_show_when_they_change_and_fade_after_the_hold() {
         team: view.team,
         name: "Wren",
         score: 0,
-        kills: 3,
+        kills: 0,
         deaths: 0,
         assists: 0,
         ping: None,
@@ -1155,20 +1323,28 @@ fn own_points_and_kills_show_when_they_change_and_fade_after_the_hold() {
     let mut seen = |screens: &mut Screens, view: &BattleView<'_>| {
         surface.batch.begin();
         screens.draw(&mut surface, view, [1024., 768.], 0.);
-        [961, 962, 963, 964].map(|t| surface.batch.draws.iter().any(|d| d.texture == t))
+        let draws = &surface.batch.draws;
+        let text: String = draws.iter().filter_map(|d| char::from_u32(d.texture.checked_sub(1000)?)).collect();
+        (draws.iter().any(|d| d.texture == 961), text)
     };
     let rows = [row];
     view.scores = &rows;
     view.tick = 100;
-    assert_eq!(seen(&mut screens, &view), [true, true, false, false]);
+    assert_eq!(seen(&mut screens, &view), (true, "0".into()));
     // Past the hold and the fade the group is gone.
     view.tick = 100 + 151;
-    assert_eq!(seen(&mut screens, &view), [false, false, false, false]);
-    // A kill brings it back with the change.
-    row.kills = 4;
+    assert_eq!(seen(&mut screens, &view), (false, String::new()));
+    // The first kill is friendly. Both the total and its change go negative.
+    row.kills = -1;
     let rows = [row];
     view.scores = &rows;
-    assert_eq!(seen(&mut screens, &view), [true, false, true, true]);
+    assert_eq!(seen(&mut screens, &view), (true, "-1-1".into()));
+    // An enemy kill takes the total back to zero.
+    view.tick += 1;
+    row.kills = 0;
+    let rows = [row];
+    view.scores = &rows;
+    assert_eq!(seen(&mut screens, &view), (true, "0+1".into()));
 }
 
 #[test]
@@ -1188,6 +1364,8 @@ fn command_posts_show_on_the_small_map_and_far_ones_rest_on_its_rim() {
     let mut screens = Screens::new(catalog);
     surface.textures.insert("ring".into(), 971);
     let post = |team, x| Contact {
+        post_number: None,
+        icon_scale: 1.,
         subject: Subject::default(),
         team,
         map: [Sample::steady(x), Sample::steady(0.5)],
@@ -1819,17 +1997,28 @@ fn a_players_name_shows_over_the_soldier_and_fades_with_distance() {
     }
 }
 
+#[test]
+fn companion_fonts_keep_their_authored_roles() {
+    use super::paint::font_role;
+    assert_eq!(["gamefont_tiny", "gamefont_small_rema", "GameFont_Medium_REMA", "gamefont_large_rema"]
+        .map(font_role), [0, 1, 2, 3]);
+    assert_eq!(font_role("gamefont_large_other"), 1);
+}
+
 // The hero offer names the player's own Accept and Decline keys: of the game's two bracketed keys, the earlier is
 // Accept's, the later Decline's; with none known the text stays the game's.
 #[test]
 fn the_hero_offer_names_the_players_own_keys() {
-    use super::playing::with_keys;
+    let mut catalog = Catalog::default();
+    catalog.push_language([("ifs.controls.accept", "Accepter"), ("ifs.controls.decline", "Refuser")]);
+    let with_keys = |pattern: &str, keys: &[String; 2]| super::playing::with_keys(pattern, keys, &catalog);
     let text = "A seat for %s\nBoard with [F1] or wait with [F2].";
     let keys = |a: &str, d: &str| [a.to_string(), d.to_string()];
     assert_eq!(with_keys(text, &keys("F1", "F2")), text);
     assert_eq!(with_keys(text, &keys("K", "PAGE DOWN")), "A seat for %s\nBoard with [K] or wait with [PAGE DOWN].");
     assert_eq!(with_keys(text, &keys("", "")), text);
-    assert_eq!(with_keys("Play as %s?", &keys("K", "L")), "Play as %s?");
+    assert_eq!(with_keys("Jouer avec %s ?", &keys("K", "L")), "Jouer avec %s ?\nAccepter [K]  Refuser [L]");
+    assert_eq!(with_keys("%s [F1]", &keys("K", "L")), "%s [K]\nRefuser [L]");
     // Drawn: the substituted line's glyphs, on screen.
     let glyphs = |s: &OwnedUiSurface| s.batch.draws.iter().filter(|d| d.texture == 1).map(|d| d.count / 6).sum::<usize>();
     {
@@ -2575,4 +2764,82 @@ fn the_longest_hint_is_drawn_whole() {
     let drawn: usize = surface.batch.draws.iter().filter(|d| d.texture == 981).map(|d| d.count / 6).sum();
     // Every glyph, the test font drawing spaces too, but for a space at a line break.
     assert!(drawn + 2 >= long.chars().count() && drawn <= long.chars().count(), "{drawn} of {}", long.chars().count());
+}
+
+#[test]
+fn headset_radar_marks_the_disc_and_contacts_without_changing_the_mission_batch() {
+    use bfe_render::interface::{Anchor, Instrument};
+    let build = |tracked| {
+        let (mut screens, mut surface, mut view) = radar();
+        surface.batch.track_anchors = tracked;
+        let contact = Contact {
+            post_number: None,
+            icon_scale: 1.,
+            subject: Subject::default(),
+            team: 12,
+            map: [0.625, 0.5].map(Sample::steady),
+            icon: "contact",
+        };
+        view.contacts = std::slice::from_ref(&contact);
+        screens.draw(&mut surface, &view, [1920., 1080.], 0.);
+        surface.batch
+    };
+    let flat = build(false);
+    let tracked = build(true);
+    assert!(flat.anchors.is_empty());
+    assert_eq!(flat.draws, tracked.draws);
+    assert_eq!(flat.position, tracked.position);
+    assert_eq!(flat.uv, tracked.uv);
+    assert_eq!(flat.mask_uv, tracked.mask_uv);
+    assert_eq!(flat.tint, tracked.tint);
+    let (range, _) = tracked.anchors.iter().find(|(_, tag)| {
+        *tag == Anchor::Instrument(Instrument::Radar, [1920. / (1080. / 768.), 768.])
+    }).unwrap();
+    let contact = tracked.draws.iter().find(|d| d.texture == 805).unwrap();
+    assert!(range.contains(&(contact.first / 6)));
+    assert!(tracked.anchors.windows(2).all(|a| a[0].0.end <= a[1].0.start));
+}
+
+#[test]
+fn tactical_map_toggles_in_ground_and_space_battles_without_rotating_or_zooming_the_chart() {
+    use bfe_render::interface::{Anchor, Instrument};
+    for mode in [Mode::Other, Mode::SpaceAssault] {
+        let (mut screens, mut surface, base) = radar();
+        surface.batch.track_anchors = true;
+        let contact = Contact {
+            post_number: None,
+            icon_scale: 1.,
+            subject: Subject::default(), team: base.team,
+            map: [0.9, 0.5].map(Sample::steady), icon: "contact",
+        };
+        let mut view = BattleView { mode, contacts: std::slice::from_ref(&contact), ..base };
+        let size = [1920., 1080.];
+        for expanded in [false, true, false, true] {
+            surface.batch.begin();
+            screens.draw(&mut surface, &view, size, 0.);
+            let marked = |kind| surface.batch.anchors.iter().any(|(_, tag)| {
+                matches!(tag, Anchor::Instrument(role, _) if *role == kind)
+            });
+            assert_eq!(marked(Instrument::Radar), !expanded && mode != Mode::SpaceAssault);
+            assert_eq!(marked(Instrument::TacticalMap), expanded);
+            assert_eq!(surface.batch.draws.iter().any(|d| d.texture == 805), expanded);
+            if expanded {
+                let quads = window_quads(&surface, size);
+                let [left, top, right, bottom] = quads[quad(&surface, 800)];
+                assert!(((right - left) - (bottom - top)).abs() < 0.01);
+                assert!(((left + right) / 2. - 450.).abs() < 0.01);
+                let [x, _, x2, _] = quads[quad(&surface, 805)];
+                assert!(((x + x2) / 2. - (left + 0.9 * (right - left))).abs() < 0.01);
+                let body = view.body.as_mut().unwrap();
+                body.map = [0.4, 0.6].map(Sample::steady);
+                body.yaw = Sample::steady(1.);
+            }
+            screens.toggle_map();
+        }
+        screens.toggle_map();
+        screens.close_map();
+        surface.batch.begin();
+        screens.draw(&mut surface, &view, size, 0.);
+        assert!(!surface.batch.draws.iter().any(|d| d.texture == 805));
+    }
 }

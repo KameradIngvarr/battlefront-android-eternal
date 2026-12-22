@@ -44,16 +44,17 @@ pub(crate) fn request(w: &mut Root, character: Ref<Character>,services:WorldServ
         ..Default::default()
     },services);
 }
-impl Lifecycle for Native {
-    fn spawn(
+impl Native {
+    fn deploy(
         &mut self, w:&mut Root,
         character: Ref<Character>,
         class: Option<StrId>,
-        post: SpawnPost,
-        at: [f64; 3],
-        yaw: Option<f64>,
+        post: Option<SpawnPost>,
+        point: [f64; 4],
         mut services: WorldServices<'_>,
     ) -> Option<Ref<Unit>> {
+        let [x, y, z, yaw] = point;
+        let at = [x, y, z];
         let class = class?;
         let human = w.sim
             .store
@@ -62,35 +63,17 @@ impl Lifecycle for Native {
             .expect("spawning Character")
             .human;
         let local = human && self.character == Some(character);
-        let transport = if !human {
-            super::f4_connections::mission::bot_transport_spawn(w, character)
-        } else if self.exact.is_none() {
-            super::f4_connections::mission::transport_spawn(w, character)
-        } else {
-            None
-        };
-        let yaw = yaw.unwrap_or(0.0);
-        let (name, at, yaw) = if let Some(spawn) = transport {
-            spawn
-        } else {
-            let at = if human && self.exact.is_some() {
-                at
-            } else {
-                super::native_actions::clear_spawn_in(w, at, yaw)?
-            };
-            let name = match post {
-                SpawnPost::Post(r) => w.sim.store.post.get(r).unwrap().name,
-                SpawnPost::MobilePost(r) => w.sim.store.mobile_post.get(r).unwrap().name,
-            };
-            (name, at, yaw)
-        };
+        let name = post.map(|post| match post {
+            SpawnPost::Post(r) => w.sim.store.post.get(r).unwrap().name,
+            SpawnPost::MobilePost(r) => w.sim.store.mobile_post.get(r).unwrap().name,
+        });
         let unit = if human {
             f4_factory::player(w,
                 &F4PlayerRequest {
                     character: Some(character),
                     body: if local { self.local } else { None },
                     class_name: class,
-                    post: Some(name),
+                    post: name,
                     position: at,
                     yaw,
                     local,
@@ -111,7 +94,7 @@ impl Lifecycle for Native {
         c.class_name = Some(class);
         w.sim.store.unit.get_mut(unit).unwrap().character = Some(character);
         if human {
-            super::f4_connections::mission::spawned(w, character, unit, class, name);
+            super::f4_connections::mission::spawned(w, character, unit, class, name.expect("player spawn post"));
         }
         f4_core::mark_character_in(&mut w.battle, character);
         let u = w.sim.store.unit.get(unit).unwrap();
@@ -122,7 +105,7 @@ impl Lifecycle for Native {
             unit,
             character: Some(character),
             class_name: class,
-            post: Some(name),
+            post: name,
             team: u.team,
             position: [p.x, p.y, p.z],
             local,
@@ -130,11 +113,11 @@ impl Lifecycle for Native {
         .emit(&mut w.sim.events);
         if local {
             let team = w.sim.store.battle.own;
-            if super::human::spawned_frame(&mut w.sim.store.human_spawn, class, Some(name)) {
+            if super::human::spawned_frame(&mut w.sim.store.human_spawn, class, name) {
                 HsEvent::from(super::human::Event::Spawned {
                     team,
                     class_name: class,
-                    post: Some(name),
+                    post: name,
                 })
                 .emit(&mut w.sim.events);
             }
@@ -146,6 +129,53 @@ impl Lifecycle for Native {
                 ..Default::default()
             },services.reborrow());
         }
+        Some(unit)
+    }
+}
+
+impl Lifecycle for Native {
+    fn spawn(&mut self, w: &mut Root, who: Ref<Character>, class: Option<StrId>, post: SpawnPost,
+        at: [f64; 3], yaw: Option<f64>, services: WorldServices<'_>) -> Option<Ref<Unit>> {
+        let [x, y, z] = at;
+        self.deploy(w, who, class, Some(post), [x, y, z, yaw.unwrap_or(0.0)], services)
+    }
+    fn spawn_scripted(&mut self, w: &mut Root, who: Ref<Character>, point: [f64; 4],
+        pick: Option<super::rules::events::ScriptClass>, mut services: WorldServices<'_>) -> Option<Ref<Unit>> {
+        use super::rules::events::ScriptClass;
+        use crate::store::Nullable;
+        let team = super::rules::events::queued_bot(&w.sim.store, who).ok()?;
+        let c = w.sim.store.character.get(who)?;
+        let roster = w.sim.store.spawning.teams.get(team)?;
+        let (class, index, hero) = match pick {
+            Some(ScriptClass::Ordinary(i)) => {
+                let k = roster.classes.get(i).filter(|k| !k.hero)?;
+                (k.name, Nullable::Value(i as f64), false)
+            }
+            Some(ScriptClass::Hero(name)) if w.battle.ai_heroes => (name, Nullable::Null, true),
+            Some(ScriptClass::Hero(_)) => return None,
+            None => {
+                let class = c.class_name?;
+                let k = roster.classes.iter().find(|k| k.name == class)?;
+                if k.hero { return None; }
+                (class, c.class_index, false)
+            }
+        };
+        // The native spawn reads hero status before publishing the body.
+        // Leave the old class and reservation intact if cold stock ran out.
+        let previous = (c.class_name, c.class_index, c.hero);
+        let c = w.sim.store.character.get_mut(who)?;
+        (c.class_name, c.class_index, c.hero) = (Some(class), index, Some(hero));
+        let Some(unit) = self.deploy(w, who, Some(class), None, point, services.reborrow()) else {
+            let c = w.sim.store.character.get_mut(who)?;
+            (c.class_name, c.class_index, c.hero) = previous;
+            return None;
+        };
+        // The path replaces a queued post. Release that reservation exactly once.
+        super::spawning::change_post(&mut w.sim.store, who, None);
+        let c = w.sim.store.character.get_mut(who).unwrap();
+        c.spawn.as_mut().unwrap().ready = false;
+        if !hero { w.sim.store.spawning.teams[team].living += 1.; }
+        self.republish(w, who, services);
         Some(unit)
     }
     fn request_objective(&mut self, w:&mut Root, character: Ref<Character>,services:WorldServices<'_>) {
@@ -335,6 +365,15 @@ pub(crate) fn died(w: &mut Root,
             std::mem::swap(&mut shell, &mut w.sim.store);
             super::spawning::on_death_with_tickets(&mut shell, r, &mut Death {w, services:services.reborrow()}, spend_on_death);
             std::mem::swap(&mut shell, &mut w.sim.store);
+            // A script-selected hero outside the roster has no native
+            // award holder to release it. Keep the class for death callbacks
+            // and the kill feed. Wave preparation will pick a regular class.
+            if w.has_mission() {
+                let c = w.sim.store.character.get_mut(r).unwrap();
+                if !c.human && c.hero == Some(true) && matches!(c.class_index, crate::store::Nullable::Null) {
+                    c.hero = Some(false);
+                }
+            }
             let character_handle = f4_core::character_handle_in(&mut w.battle, r);
             hook(w, F4AIHook {
                 op: F4AIHookOp::Died,

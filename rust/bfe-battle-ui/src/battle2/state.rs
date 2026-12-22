@@ -286,10 +286,18 @@ pub struct Target<'a> {
 #[derive(serde::Deserialize, Clone, Copy, Debug)]
 #[serde(bound(deserialize = "'de: 'a"))]
 pub struct Contact<'a> {
+    #[serde(default)]
+    pub post_number: Option<u32>,
+    #[serde(default = "contact_scale")]
+    pub icon_scale: f32,
     pub subject: Subject,
     pub team: u8,
     pub map: Point,
     pub icon: &'a str,
+}
+
+fn contact_scale() -> f32 {
+    1.
 }
 
 #[derive(serde::Deserialize, Clone, Copy, Debug)]
@@ -385,7 +393,8 @@ pub struct ScoreRow<'a> {
     pub team: u8,
     pub name: &'a str,
     pub score: i32,
-    pub kills: u32,
+    /// Net kills as shown on the boards, including the penalty for friendly fire.
+    pub kills: i32,
     pub deaths: u32,
     pub assists: u32,
     pub ping: Option<u16>,
@@ -417,6 +426,9 @@ pub enum AimRelation {
 
 #[derive(serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HitMarker {
+    /// Relation at impact, independent of what the crosshair is over now.
+    #[serde(default)]
+    pub relation: AimRelation,
     pub tick: u32,
     pub critical: bool,
 }
@@ -535,6 +547,8 @@ pub struct BattleView<'a> {
     pub map_image: &'a str,
     pub teams: [Team<'a>; 2],
     pub body: Option<Body<'a>>,
+    /// Tick of the latest confirmed damage to this soldier life, independent of the aim reticle.
+    pub hurt_at: Option<u32>,
     pub vehicle: Option<Vehicle<'a>>,
     pub aim: Aim<'a>,
     pub target: Option<Target<'a>>,
@@ -677,9 +691,11 @@ mod tests {
             row(4, 10, 5, 8),
             row(5, 14, 1, 9),
             row(0, 10, 4, 2),
+            row(6, 10, -1, 0),
+            row(7, 10, 0, 1),
         ];
         rows.sort_unstable_by(|a, b| compare_score_rows(a, b, 2));
         let slots: Vec<u32> = rows.iter().map(|r| r.player).collect();
-        assert_eq!(slots, [5, 4, 3, 2, 0, 1]);
+        assert_eq!(slots, [5, 4, 3, 2, 0, 1, 7, 6]);
     }
 }

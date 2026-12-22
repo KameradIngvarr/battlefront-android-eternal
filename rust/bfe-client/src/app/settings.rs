@@ -382,6 +382,8 @@ impl PersistedPlayerSettings {
         let mut map = BTreeMap::new();
         let snap = interface.to_desktop_snapshot();
         for (k, v) in snap.values {
+            // Online options only apply in the front end.
+            if matches!(k.as_str(), "serverBrowserPrivacy" | "alwaysUseRelay") { continue; }
             let text = match v {
                 Value::String(s) => s,
                 Value::Bool(b) => if b { "true" } else { "false" }.to_string(),
@@ -629,6 +631,23 @@ pub struct AppSettingsStore {
 const BATTLE_VIEW_KEYS: [&str; 2] = ["spawnScreenView", "scoreboardView"];
 
 impl AppSettingsStore {
+    pub(super) fn apply_online_preferences(&self) {
+        use bfe_online::relay_ping::{set_preferences, PingMode};
+        let mode = match self.interface.get_string("serverBrowserPrivacy").as_str() {
+            "standard" => PingMode::Standard,
+            "private" => PingMode::Private,
+            _ => PingMode::Disabled,
+        };
+        set_preferences(mode, self.interface.get_bool("alwaysUseRelay"));
+    }
+
+    pub(super) fn audio_language(&self, family: bfe_family::GameFamily) -> String {
+        self.interface.get_string(match family {
+            bfe_family::GameFamily::Swbf1 => "audioLanguage2004",
+            bfe_family::GameFamily::Swbf2 => "audioLanguage",
+        })
+    }
+
     fn snapshot_with_battle_views(&self) -> DesktopSettingsSnapshot {
         let mut snapshot = self.interface.to_desktop_snapshot();
         for key in BATTLE_VIEW_KEYS {
@@ -886,6 +905,7 @@ impl AppSettingsStore {
             return Ok(false);
         }
         self.interface = interface.clone();
+        self.apply_online_preferences();
         let snap = self.snapshot_with_battle_views();
         self.player.complete = snap.complete;
         self.player.values = snap.values;

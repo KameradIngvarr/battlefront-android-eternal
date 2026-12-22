@@ -260,11 +260,10 @@ impl Source {
                     append(&mut entry.posts, self.capture.transport_post_id(v.slot_index).ok_or("summary registry prerequisite missing")?)?;
                 }
             }
-            if let Some(space) = w.space {
-                for craft in space.fighters.iter().filter(|craft| craft.team as f64 == team && craft.can_spawn_infantry()) {
-                    if let Some(id) = self.capture.space_transport_post_id(craft.id) {
-                        append(&mut entry.posts, id)?;
-                    }
+            for &(_, r) in crate::battle::f4_tail::space_posts(w.battle) {
+                if crate::battle::spawning::may_spawn_at(store, crate::gen::SpawnPost::Post(r), team) {
+                    let post = store.post.get(r).expect("space transport post");
+                    append(&mut entry.posts, self.capture.post_id(post.name).ok_or("space transport registry prerequisite missing")?)?;
                 }
             }
             // A 2005 mission's limits on how many of a class may live are what
@@ -510,11 +509,18 @@ impl Source {
 }
 pub fn wire_store_source_words() -> u32 { WireStoreSetup::WORDS as u32 }
 
+/// The descriptor and the publisher must agree about the actual admitted
+/// suffix, even if a script requested rocks whose model was unavailable.
+pub(super) fn has_asteroids(w: &crate::world::owner::World, source: u32) -> Option<bool> {
+    Some(w.wire.as_deref()?.sources.get(source as usize)?.fields.has_asteroids())
+}
+
 /// A 2005 battle's capture stage, sized for its admitted world fields before
 /// any capture.
-pub(crate) fn wire_store_source_fields_in(w: &mut crate::world::owner::World, source: usize, fields: usize) -> usize {
+pub(crate) fn wire_store_source_fields_in(w: &mut crate::world::owner::World, source: usize, fields: usize, asteroids: usize) -> usize {
     let Some(owner) = w.wire.as_deref_mut() else { return 0 };
     let Some(source) = owner.sources.get_mut(source) else { return 0 };
+    if source.fields.set_asteroids(asteroids, crate::units::f3_props::census_count_in(&w.units)).is_err() { return 0; }
     if fields > source.stage.entries.capacity() / 2 { source.stage = super::stagger::Stagger::with_capacity(fields); }
     1
 }
@@ -594,6 +600,12 @@ struct NativeProps<'a> { w:&'a Read<'a> }
 impl super::store_world::Props for NativeProps<'_> {
     fn building_count(&self) -> usize { crate::units::f3_props::count_in(self.w.units) }
     fn building(&self, index: usize) -> Option<super::store_world::Building> { crate::units::f3_props::wire_building_in(self.w.units,self.w.battle,index) }
+    fn script_prop(&self, index: usize) -> Option<(bool, StrId)> {
+        let space = self.w.space?;
+        let hidden = (*space.script_prop_hidden.get(index)?)?;
+        Some((space.buildings[space.building_slot(index)?].visible, hidden))
+    }
+    fn building_look(&self, index: usize) -> Option<u8> { crate::units::f3_props::wire_building_look_in(self.w.units, self.w.battle, index) }
     fn animation_count(&self) -> usize { crate::battle::f4_live::wire_animation_count_in(self.w.battle) }
     fn animation(&self, index: usize) -> Option<[f64; 7]> { crate::battle::f4_live::wire_animation_in(self.w.battle,index) }
     fn trap_count(&self) -> usize { crate::battle::f4_live::wire_trap_count_in(self.w.battle) }
@@ -687,7 +699,7 @@ impl Source {
             source.summaries.take(tick, epoch, store, strings, &source.capture, &links, &mut source.stage)?;
             let defs = crate::combat::module::defs_ref(&w.combat);
             source.world.take(tick, store, strings, &defs.weapons, &source.capture, &mut source.stage, |r,u|crate::units::f3::wire_visible_in(w.units,w.fleet,store,r,u))?;
-            super::store_world::take_swbf2(tick, store, &w.movement.swbf2, &mut source.stage)?;
+            super::store_world::take_swbf2(tick, store, w.units, &w.movement.swbf2, &mut source.stage)?;
             source.fields.take(tick, epoch, store, strings, &NativeProps {w}, source.names, &mut source.stage)?;
             source.melee.take(tick, w.units, store, w.combat.powers.as_deref(), &w.combat.power_effects, &mut source.stage)?;
             source.thrown.take(tick, w.units, store, &mut source.stage)?;
@@ -697,6 +709,7 @@ impl Source {
             for offer in source.space.iter().flat_map(|bank| bank.offers()) {
                 source.stage.offer_record(tick, f64::from(offer.schema), f64::from(offer.id), epoch, &offer.payload, offer.state, offer.cadence)?;
             }
+            super::store_world::buffs::take(tick, epoch, store, &w.combat.power_effects, &mut source.stage)?;
             // A 2005 battle's unit and display fields leave with their bodies
             // too, and its mission's and space's with what they describe.
             let complete: &[f64] = &[6., 7., 8., 9., 10., f64::from(crate::movement::soldier::swbf2::body::DISPLAY_SCHEMA),
@@ -705,7 +718,7 @@ impl Source {
                 f64::from(super::mission::TALLY_SCHEMA), f64::from(super::world_anim::SCHEMA),
                 f64::from(super::space::FIGHTER_SCHEMA), f64::from(super::space::FRIGATES_SCHEMA),
                 f64::from(super::space::ORDNANCE_SCHEMA), f64::from(super::space::PROPS_SCHEMA),
-                super::melee::SCHEMA, super::thrown::SCHEMA];
+                super::melee::SCHEMA, super::thrown::SCHEMA, f64::from(super::store_world::buffs::SCHEMA)];
             source.stage.finish(complete); std::mem::swap(stagger, &mut source.stage); Ok(())
         })();
         if result.is_err() { source.summaries.restore_roster_clock(roster_clock); } result
@@ -901,6 +914,17 @@ pub(crate) fn publish_space(w: &mut crate::world::owner::World, source: u32, bou
         source.capture.enable_space_freeze();
         source.space = Some(bank);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn eligible_post_ids(w: &mut crate::world::owner::World, source: u32, tick: f64, team: f64) -> &[f64] {
+    let source = w.wire.as_deref_mut().unwrap().sources.get_mut(source as usize).unwrap();
+    let mut read = Read {
+        sim: &w.sim, input: &w.input, units: &w.units, fleet: &w.fleet, battle: &w.battle,
+        combat: &w.combat, collision: &mut w.collision, movement: &mut w.movement, space: w.space.as_deref(),
+    };
+    let index = source.eligibility(&mut read, tick, 1., team).unwrap();
+    &source.eligibility[index].posts
 }
 
 // SnapshotHost.addClient updates only connection bindings; immutable protocol

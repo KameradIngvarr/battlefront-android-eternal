@@ -102,7 +102,7 @@ impl MapEffects {
             let (mut position, mut turn, mut scale) = (three::Vector3::default(), three::Quaternion::default(), three::Vector3::default());
             matrix.decompose(&mut position, &mut turn, &mut scale);
             let position = [position.x, position.y, position.z];
-            let volume = super::steam::is_steam(&item.effect).then(|| {
+            let volume = super::steam::vent(&item.effect).is_some().then(|| {
                 let pipe = item.effect.ends_with("/prop_steampipe");
                 let mut direction = if pipe { three::Vector3::new(0., 0., 1.) } else { three::Vector3::new(0., 1., 0.) };
                 direction.apply_quaternion(&turn);

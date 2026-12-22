@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import tempfile
+from typing import Optional
 
 from ucfb import child, chunks, node_name
 from zero_family import SWBF2, profile
@@ -32,6 +33,14 @@ def script_index(data):
                 if key not in found:
                     found[key] = data[body[0]:body[1]] if body else None
     return found
+
+
+def identifier_constants(body):
+    """PC Lua 5.0 identifier strings in archive order, with their type and stored size checked."""
+    if body and body.startswith(b"\x1bLua\x50\x01\x04\x04"):
+        for size, value in re.findall(rb"\x04(.{4})([A-Za-z0-9_]+)\x00", body, re.DOTALL):
+            if int.from_bytes(size, "little") == len(value) + 1:
+                yield value.decode("ascii").lower()
 
 
 def _requests(manifest):
@@ -75,6 +84,7 @@ class ScriptChain:
     path: str
     manifest: dict
     bodies: dict
+    loaded: Optional[list] = None
 
     def record(self):
         return {"scriptManifest": self.path, "scripts": self.manifest["scripts"]}
@@ -83,13 +93,26 @@ class ScriptChain:
         yield from self.bodies.items()
         yield self.path, json.dumps(self.manifest, indent=2).encode("utf-8")
 
+    def require_entry(self):
+        """Unresolved optional includes are diagnostic. The entry must be executable first."""
+        first = self.manifest["scripts"][0]
+        if "error" in first:
+            raise ValueError(first["error"])
+        if self.manifest["chunks"][:1] != [self.manifest["entry"]]:
+            raise ValueError(f"{self.path}: script chain does not start with its entry")
+        if self.loaded is not None and self.manifest["chunks"] != self.loaded:
+            raise ValueError(f"{self.path}: script bodies do not match the recorder's ordered loads")
+
     def write(self, root):
+        self.require_entry()
         for name, data in self.products():
             write_if_changed(root / name, data)
 
-    def complete(self, root, mission):
+    def complete(self, root, mission, world=None):
         try:
-            world = json.loads((root / "maps" / self.manifest["map"] / "map.json").read_bytes())
+            self.require_entry()
+            if world is None:
+                world = json.loads((root / "maps" / self.manifest["map"] / "map.json").read_bytes())
             record = world["missions"][mission]
             return (all(record.get(k) == v for k, v in self.record().items())
                     and all(_same_bytes(root / name, data) for name, data in self.products()))
@@ -132,4 +155,22 @@ def script_chain(map_id, manifest, index, archive="mission.lvl"):
         raise ValueError(f"{entry}: recorder loads absent from the ordered requests: {loaded[cursor:]!r}")
     document = {"version": 1, "family": SWBF2, "map": map_id, "era": era, "mode": mode,
                 "entry": entry, "chunks": trace, "scripts": records}
-    return ScriptChain(f"maps/{map_id}/scripts/{stem}.json", document, bodies)
+    if manifest.get("presentFiles"):
+        document["presentFiles"] = manifest["presentFiles"]
+    return ScriptChain(f"maps/{map_id}/scripts/{stem}.json", document, bodies, loaded)
+
+
+def validate_map_scripts(root, map_id, manifests, archive, named_for=None):
+    """Check the actual products against the archive and ordered loads used to record each setup."""
+    index = script_index(archive.read_bytes())
+    world = json.loads((root / "maps" / map_id / "map.json").read_bytes())
+    for setup in manifests:
+        chain = script_chain(map_id, setup, index, named_for=named_for)
+        chain.require_entry()
+        entry = chain.manifest["entry"]
+        if not chain.manifest["era"]:
+            raise ValueError(f"{map_id}: no playable era and mode for {entry!r}")
+        if not (root / chain.path).is_file():
+            raise ValueError(f"{entry}: missing mission manifest {chain.path}")
+        if not chain.complete(root, entry, world):
+            raise ValueError(f"{entry}: {chain.path}, map record or script bodies differ from the recorded chain")

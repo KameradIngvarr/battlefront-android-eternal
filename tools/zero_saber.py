@@ -1,6 +1,7 @@
 """Hilt bindings and visible blade edges from ordered 2005 weapon properties."""
 
 from struct import iter_unpack
+import sys
 
 from zero_hash import crc
 
@@ -39,7 +40,7 @@ def _fire_points(props):
         if key in ("GeometryName", "OffhandGeometryName"):
             yield model, hand, socket, blade
             blade = {}
-            model = value.lower()
+            model = value.lower().removesuffix(".msh")
             hand = "hp_weapons" if key == "GeometryName" else "bone_l_hand"
             socket = "hp_fire"
         elif key in ("FirePointName", "OffhandFirePointName", "AttachedFirePoint"):
@@ -59,13 +60,35 @@ def _fire_points(props):
         elif key == "LightSaberTexture":
             blade["texture"] = value
         elif key == "LightSaberTrailColor":
-            blade["trailColor"] = [int(c) for c in value.split()]
+            # Vibroblades can explicitly disable an inherited light trail.
+            if value.strip().lower() == "clear":
+                blade["trailColor"] = [0, 0, 0, 0]
+                continue
+            # A colour byte each: a mod's "0 0 256 18" means full blue.
+            blade["trailColor"] = [min(max(int(c), 0), 255) for c in value.split()]
     yield model, hand, socket, blade
 
 
 def _socket(skeletons, model, socket):
     rig = skeletons.get(model)
     return next((m for n, m in zip(rig["names"], rig["model"]) if n.lower() == socket), None) if rig else None
+
+
+def _blade_socket(skeletons, model, socket):
+    """Prefer the named point in the hilt's own rig. The legacy hilt-origin
+    placement is an unresolved point, never an alias to a different muzzle."""
+    found = _socket(skeletons, model, socket)
+    if found is not None:
+        return found
+    rig = skeletons.get(model)
+    if not rig or not rig.get("model"):
+        return None
+    # Older synthetic and prepared rigs omit the parent table.
+    parents = rig.get("parents")
+    if parents is None:
+        return rig["model"][0]
+    roots = [i for i, parent in enumerate(parents) if not parent]
+    return rig["model"][roots[0]] if len(roots) == 1 else None
 
 
 def saber_hilts(weapon, actor, animation, models, skeletons, textures):
@@ -81,10 +104,15 @@ def saber_hilts(weapon, actor, animation, models, skeletons, textures):
                 raise ValueError(f"missing hilt model or skeleton {model!r}")
             transform = _socket(skeletons, model, socket)
             if transform is None:
+                if skeletons[model].get("model"):
+                    print(f"{weapon['class']}: skipping blade with missing socket {model}/{socket} "
+                          "and no unique hilt root", file=sys.stderr)
+                    continue
                 raise ValueError(f"missing hilt socket {model}/{socket}")
-            tex = blade["texture"].lower()
-            if tex not in textures:
-                raise ValueError(f"missing blade texture {blade['texture']}")
+            if _socket(skeletons, model, socket) is None:
+                print(f"{weapon['class']}: missing hilt socket {model}/{socket}, keeping the hilt origin",
+                      file=sys.stderr)
+                blade["unresolvedSocket"] = socket
             if (model, hand) not in hilts:
                 hilts[model, hand] = {"model": model, "attachment": attachment(hand, actor, animation), "blades": []}
             hilts[model, hand]["blades"].append({"socket": socket, "transform": transform,

@@ -283,6 +283,7 @@ pub(crate) fn unit_program_key(family: bfe_family::GameFamily, cascades: usize) 
         far: false,
         texture: None,
         bump: None,
+        detail: None,
         record: serde_json::Value::Null,
     };
     if family == bfe_family::GameFamily::Swbf2 {
@@ -314,6 +315,19 @@ pub(crate) fn registry_descriptor(registry: &bfe_content::registry::EntityRegist
     serde_json::json!({"contentEpoch":1,"combatDefinitions":registry.base_combat().iter().map(|(p,_)|p).collect::<Vec<_>>(),"classes":table(&registry.classes),"weapons":table(registry.base_weapons()),"posts":table(&registry.posts),"inputCodes":crate::input_family::WireInputs::new(family).codes(),"bindingProfiles":[[0,{}]]})
 }
 impl Replicas {
+    pub(crate) fn aircraft_impact_aim(
+        &self,
+        receiver: &Receiver,
+        replay: &super::replay::Replay,
+    ) -> Option<super::hud::Aim> {
+        self.hulls.aircraft_impact(
+            receiver,
+            self.cameras.vehicle_sight_ray()?,
+            replay.mounted_body(receiver),
+            &self.shot_aim.borrow(),
+        )
+    }
+
     pub(crate) fn fixed_vehicle_reticle_y(&self, receiver: &Receiver) -> Option<f64> {
         if receiver.space.is_some() {
             self.space_fleet.as_ref().and_then(|fleet| fleet.aircraft_reticle_y)
@@ -1061,7 +1075,7 @@ impl Replicas {
         }
         self.hud.gunner_yaw = self.turrets.gunner_yaw;
         self.buildings.frame(receiver, dt, &mut self.combat.hull_fx);
-        self.items.frame(receiver, tick);
+        self.items.frame_with_recon(receiver, tick, prediction.recon);
         self.items.ride(receiver, &self.hulls, dt);
         self.items.light(&mut self.lights);
         self.items.sync_effects(receiver, &mut self.combat);
@@ -1158,11 +1172,7 @@ impl Replicas {
                 self.slots[slot].shield = (row[r::SHIELD], row[r::SHIELD_ON] != 0., row[r::MODE] >= 11.);
                 self.slots[slot].roll = (row[r::MODE], std::array::from_fn(|i| row[r::VELOCITY + i]));
             }
-            let lease = (row[r::SEAT_PRESENT] != 0.).then_some((
-                row[r::SEAT_VEHICLE_ID] as u32,
-                row[r::SEAT_VEHICLE_GENERATION] as u32,
-                row[r::SEAT_INDEX] as usize,
-            ));
+            let lease = super::receiver::seat_lease(row);
             let mut changed = self.slots[slot].mount != lease;
             let turret = lease.and_then(|(id, generation, _)| self.turrets.source(id as f64, generation as f64));
             let rig = lease.and_then(|(id, generation, _)| self.hulls.rig(id as f64, generation as f64));
@@ -1430,19 +1440,21 @@ impl Replicas {
         // Every body of this frame is bound: show what the server said of them.
         self.present_states(receiver, prediction, tick);
         self.present_events(receiver, prediction, tick);
-        // A bolt's shooter, if he is drawn: his gun origin as last posed.
-        let (bound, slots, units) = (&self.bound, &self.slots, &self.units);
-        let mut casts = super::lightning::Casts { collision: &self.collision, world: self.world };
-        self.arcs.receive(
-            receiver,
-            |id, generation| {
-                let slot = &slots[*bound.get(&(id, generation))?];
-                let out = &units.output[slot.actor * o::STRIDE..];
-                Some((slot.active && !slot.dead && slot.mount.is_none()).then(|| std::array::from_fn(|axis| out[o::COMBAT_BASIS + axis])))
-            },
-            &mut casts,
-        );
-        self.presented.shown[5] = self.arcs.shown;
+        if self.family != bfe_family::GameFamily::Swbf2 {
+            // A bolt's shooter, if he is drawn: his gun origin as last posed.
+            let (bound, slots, units) = (&self.bound, &self.slots, &self.units);
+            let mut casts = super::lightning::Casts { collision: &self.collision, world: self.world };
+            self.arcs.receive(
+                receiver,
+                |id, generation| {
+                    let slot = &slots[*bound.get(&(id, generation))?];
+                    let out = &units.output[slot.actor * o::STRIDE..];
+                    Some((slot.active && !slot.dead && slot.mount.is_none()).then(|| std::array::from_fn(|axis| out[o::COMBAT_BASIS + axis])))
+                },
+                &mut casts,
+            );
+            self.presented.shown[5] = self.arcs.shown;
+        }
         // Network-linked rows receive motion from Rust. The retained parent
         // matrices describe placement only and do not reapply network motion.
         let identity = Matrix4::default().elements;
@@ -1710,6 +1722,7 @@ impl Replicas {
         }
         self.units.aim_frame(aims);
         if self.arcs.reads_units() {
+            let cockpit = self.hulls.cockpit();
             let own = (receiver.own.id as u32, receiver.own.generation as u32);
             // The local player's charge is his predicted weapon's; everyone
             // else's is their record's charge step (applyChargeStep: 63
@@ -1748,7 +1761,7 @@ impl Replicas {
                     Some([point.x, point.y, point.z])
                 };
                 let seated = slot.mount.is_some();
-                let hidden = out[o::GONE] == -1. || (mine && self.first_person.enabled && !slot.dead);
+                let hidden = out[o::SEAT_VISIBLE] == 0. || out[o::GONE] == -1. || eyes || cockpit.hides(slot.mount);
                 let bubble = slot.bubble.and_then(|bubble| self.shields.shell(bubble));
                 let facts = super::lightning::Unit {
                     generation: slot.identity.map_or(0., |identity| identity.1 as f64),
@@ -1794,7 +1807,7 @@ impl Replicas {
         }
         let mut casts = super::lightning::Casts { collision: &self.collision, world: self.world };
         self.arcs.finish(&mut casts, projection, height, bridge);
-        self.combat.present_sniper(camera, projection, height, bridge);
+        self.combat.present_sniper(camera, projection, height, &mut self.lights, bridge);
         self.presented.shown[12] = self.combat.total_streaks;
         self.present_flashes(receiver, None, false, dt, bridge);
         self.present_jets(dt, characters, bridge);
@@ -1858,7 +1871,7 @@ impl Replicas {
         &mut self,
         receiver: &Receiver,
         characters: &mut crate::characters::Characters,
-        arms_visible: bool,
+        arms: Option<&super::first_person2::Views>,
         dt: f64,
         camera: &Matrix4,
         projection: &[f64],
@@ -1869,12 +1882,16 @@ impl Replicas {
         let mut turn = three::Quaternion::default();
         turn.set_from_rotation_matrix(camera);
         let eye = [camera.elements[12], camera.elements[13], camera.elements[14]];
-        self.arcs.begin(dt, eye, [turn.x, turn.y, turn.z, turn.w], false);
+        let arms_visible = arms.is_some_and(|a| a.is_visible());
+        self.arcs.begin(dt, eye, [turn.x, turn.y, turn.z, turn.w], arms_visible);
+        let own = (receiver.own.id as u32, receiver.own.generation as u32);
+        let guns = &self.guns;
         if self.arcs.reads_units() {
-            let own = (receiver.own.id as u32, receiver.own.generation as u32);
             let mission = self.combat.mission_effects.as_deref();
             characters.list_for_arcs(
-                own,
+                receiver,
+                guns,
+                arms,
                 |class| mission.and_then(|m| m.powers.class_lightning_cone(class)),
                 &mut self.arcs,
             );
@@ -1883,19 +1900,29 @@ impl Replicas {
             collision: &self.collision,
             world: self.world,
         };
+        // The 2005 soldier lives in Characters, outside the 2004 replica
+        // slot table. Bind the bolt after the current body and arms are posed.
+        let mut origin = |id| {
+            if !characters.is_alive(id) {
+                return None;
+            }
+            let class = characters.class_registry(id)?;
+            let caster = guns.casters.get(class).copied().flatten();
+            Some(match caster {
+                Some((weapon, _)) if id == own && arms_visible => arms?.fire_point_world(weapon),
+                Some((weapon, _)) => characters.weapon_fire_point_world(id, weapon, guns.muzzles[weapon]),
+                None => characters.hand_world(id),
+            })
+        };
+        self.arcs.receive(receiver, |id, life| origin((id, life)), &mut casts);
         if let Some(mission) = &mut self.combat.mission_effects {
             mission.powers.drain_bolts(&mut self.arcs, &mut casts);
         }
         self.presented.shown[5] = self.arcs.shown;
-        self.arcs.prepare(|shooter| {
-            characters
-                .is_alive(shooter)
-                .then(|| characters.hand_world(shooter))
-                .flatten()
-        });
+        self.arcs.prepare(|id| origin(id).flatten());
         characters.pose_for_arcs(&mut self.arcs);
         self.arcs.finish(&mut casts, projection, height, bridge);
-        self.combat.present_sniper(camera, projection, height, bridge);
+        self.combat.present_sniper(camera, projection, height, &mut self.lights, bridge);
         self.presented.shown[12] = self.combat.total_streaks;
         self.present_flashes(receiver, Some(characters), arms_visible, dt, bridge);
         self.present_jets(dt, Some(characters), bridge);
@@ -2056,6 +2083,12 @@ impl Replicas {
     /// A class registry id's name ("" when unknown).
     pub fn class_name(&self, id: usize) -> &str {
         self.class_names.get(id).map_or("", String::as_str)
+    }
+
+    /// The definition-to-registry mapping and prediction policy shared with
+    /// the muzzle flashes and shot sounds.
+    pub(crate) fn shot_weapons(&self) -> &super::lightning::Guns {
+        &self.guns
     }
     /// The own body's feet as drawn, for its footsteps (PlayerSounds.updateFeet
     /// and updateDroideka read the same bones): the heights of a soldier's
@@ -2280,7 +2313,7 @@ impl Replicas {
     /// `size` is the frame's size in pixels and `depth` the renderer's
     /// texture of the opaque scene's depth, which soft particles read.
     pub fn present_shields(&mut self, dt: f64, eye: [f64; 3], camera: &[f64], size: [i32; 2], depth: u32, bridge: &mut Bridge) {
-        self.combat.particles.project(bridge, camera, Some((self.soft, size, depth)));
+        self.combat.particles.project(bridge, camera, eye, Some((self.soft, size, depth)));
         self.combat.map_effects.view(camera, eye);
         self.combat.project(bridge, camera, size[1] as f64);
         self.presented.shown[11] = self.combat.total_blasters;
@@ -2523,6 +2556,7 @@ impl Replicas {
             .chain(self.held.iter().flatten().flat_map(|model| {
                 model.rows.iter().map(|row| row[draw::REC_BONES] as usize)
             }))
+            .chain(self.space_fleet.iter().map(|fleet| fleet.max_bones()))
             .chain([self.hulls.max_bones(), self.turrets.max_bones(), self.buildings.max_bones(), self.animated.max_bones()])
             .max()
             .unwrap_or(1)
@@ -2541,17 +2575,26 @@ impl Replicas {
             out.push((id, std::array::from_fn(|k| row[o::POSITION + k]), std::array::from_fn(|k| row[o::VELOCITY + k])));
         }
     }
-    pub fn record_budget(&self) -> usize {
+    pub fn ship_record_budget(&self, bridge: &Bridge, available: usize) -> usize {
+        let guns = self.turrets.record_budget();
+        guns + self.buildings.visible_record_budget(bridge, available.saturating_sub(guns))
+    }
+    pub fn record_budget(&self, bridge: &Bridge, available: usize) -> usize {
         let actors: usize = self
             .slots
             .iter()
             .filter(|s| s.active)
             .map(|s| 1 + s.held.and_then(|id| self.held.get(id)).and_then(Option::as_ref).map_or(0, |m| m.rows.len()))
             .sum();
-        actors + self.space_fleet.as_ref().map_or(0, |f| f.budget()) + self.animated.record_budget() + self.buildings.record_budget() + self.hulls.record_budget() + self.turrets.record_budget() + self.items.record_budget() + self.combat.record_budget()
+        let ordinary = actors + self.space_fleet.as_ref().map_or(0, |f| f.budget())
+            + self.animated.record_budget() + self.hulls.record_budget()
+            + self.items.record_budget() + self.combat.record_budget();
+        ordinary + self.ship_record_budget(bridge, available.saturating_sub(ordinary))
     }
-    pub fn hidden_shadow_budget(&self) -> usize {
-        self.hulls.hidden_shadow_budget() + self.turrets.hidden_shadow_budget()
+    pub fn hidden_shadow_budget(&self) -> (usize, usize) {
+        let hulls = self.hulls.hidden_shadow_budget();
+        let guns = self.turrets.hidden_shadow_budget();
+        (hulls.0 + guns.0, hulls.1 + guns.1)
     }
     // Enclosed eye views hide their hull's color while keeping its sun shadow.
     // These records follow the visible prefix and never enter the color pass.
@@ -2570,20 +2613,32 @@ impl Replicas {
     /// ship sections and frigates are) after `records`, for the far scene.
     pub fn append_ship_parts(&self, bridge: &mut Bridge, records: usize, bones: usize) -> (usize, usize) {
         let (records, bones) = self.turrets.append(bridge, records, bones);
-        self.buildings.append(bridge, records, bones)
+        let (records, bones) = self.buildings.append(bridge, records, bones);
+        self.buildings.append_asteroids(bridge, records, bones, (0, 0))
+    }
+    /// Publish the field after all other visible actors. Only enclosed
+    /// hulls and turrets may still need slots for their hidden shadows.
+    pub fn append_asteroids(&self, bridge: &mut Bridge, records: usize, bones: usize, shadows: bool) -> (usize, usize) {
+        if !self.buildings.has_asteroids() {
+            return (records, bones);
+        }
+        let reserve = if shadows { self.hidden_shadow_budget() } else { (0, 0) };
+        let end = self.buildings.append_asteroids(bridge, records, bones, reserve);
+        crate::shadows::limit_distance(&mut bridge.r.core.input, records, end.0, 70.);
+        end
     }
     pub fn append(&mut self, bridge: &mut Bridge, mut records: usize, mut bones: usize) -> (usize, usize) {
         // Drawing clips at the renderer's existing record and bone budgets.
         // Filling either leaves gameplay, transport and the next frame alive.
         let camera = bridge.r.core.camera();
-        // The 2004 game's soldier near rule (`near`), in third-person views.
-        // 2005 soldiers are the characters', which apply it themselves.
+        // The 2005 characters apply the same near rule in their own pass.
         let near_rule = (self.family == bfe_family::GameFamily::Swbf1 && !self.cameras.eye_view).then(|| {
-            let eye: [f64; 3] = std::array::from_fn(|i| bridge.r.core.input[*CAMERA_AT + i]);
+            let eye = std::array::from_fn(|i| bridge.r.core.input[*CAMERA_AT + i]);
             let (forward, near) = near::view(&bridge.r.core.input[..16], &camera.view);
             (eye, forward, near)
         });
-        for slot in &self.slots {
+        let cockpit = self.hulls.cockpit();
+        for (unit, slot) in self.slots.iter().enumerate() {
             if !slot.active {
                 continue;
             }
@@ -2595,7 +2650,7 @@ impl Replicas {
             let output = &self.units.output[slot.actor * o::STRIDE..];
             // Enclosed seats hide their occupants, including their held gear.
             // A body gone up is undrawn for the rest of its life.
-            if output[o::SEAT_VISIBLE] == 0. || output[o::GONE] == -1. {
+            if output[o::SEAT_VISIBLE] == 0. || output[o::GONE] == -1. || cockpit.hides(slot.mount) {
                 continue;
             }
             // An off-camera actor retains stale bone matrices. Cull from

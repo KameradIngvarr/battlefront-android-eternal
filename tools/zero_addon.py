@@ -54,7 +54,7 @@ def skipped():
 
 
 # A mod's add-on folders (separated by os.pathsep), the armies its missions read from them, and
-# the folder holding an army a mission reads from both the game and its add-on, as one archive.
+# the folder holding the archives under their per-add-on side names.
 MOD_ADDONS = "BFE_MOD_ADDONS"
 MOD_SIDES = "BFE_MOD_SIDES"
 MOD_SIDE_DIR = "BFE_MOD_SIDE_DIR"
@@ -143,6 +143,16 @@ def map_archive(name, game=GAME):
     return battle_world(name, game) or stock
 
 
+def is_sound_request(raw_path):
+    """An add-on can keep a bank in a numbered folder or a level's own Sound folder."""
+    norm, _ = normalize_addon_path(raw_path.split(";", 1)[0])
+    path = norm.lower()
+    if not path.startswith("dc:"):
+        return path.startswith("sound/")
+    parts = [part for part in path[3:].split("/") if part]
+    return len(parts) >= 2 and re.fullmatch(r"sound[0-9]*", parts[-2]) is not None
+
+
 def world_read(chunk):
     """The world a mission script reads: its last ReadDataFile of
     <folder>\\<file>.lvl outside SIDE and sound ("GEO\\geo1.lvl",
@@ -153,7 +163,7 @@ def world_read(chunk):
             continue
         path = args[0].split(";", 1)[0]
         parts = [part for part in (path[3:] if path[:3].lower() == "dc:" else path).replace("/", "\\").split("\\") if part]
-        if len(parts) == 2 and parts[0].lower() not in ("side", "sound") and parts[1].lower().endswith(".lvl"):
+        if len(parts) == 2 and parts[0].lower() != "side" and not is_sound_request(path) and parts[1].lower().endswith(".lvl"):
             world = path
     return world
 
@@ -179,8 +189,8 @@ def battle_world(name, game=GAME):
 
 
 def side_archive(side, game=GAME):
-    """A side's archive, SIDE/<side>.lvl: the game's, else an add-on's own
-    army (Jabba's Palace's Gamorreans are Side/gam.lvl)."""
+    """A side's archive, SIDE/<side>.lvl: a per-add-on side in BFE_MOD_SIDE_DIR,
+    else the mod add-on's own army, else the game's, else an installed add-on's own army."""
     prof = zero_family.profile()
     if side.lower() in mod_sides():
         joined = os.environ.get(MOD_SIDE_DIR, "").strip()
@@ -265,8 +275,24 @@ def add_on_maps(add_on, key=LISTS[0]):
     out = []
     for chunk in mission_scripts(add_on.script.read_bytes()).values():
         found = global_tables(load(chunk), env={name: {} for name in LISTS}, builtins={"getn": getn})
-        out += [{**item, "addOn": add_on.name} for item in found.get(key) or []
-                if isinstance(item, dict) and isinstance(item.get("mapluafile"), str)]
+        for item in found.get(key) or []:
+            if not isinstance(item, dict) or not isinstance(item.get("mapluafile"), str):
+                continue
+            entry = {**item, "addOn": add_on.name}
+            # Numbered battles can read different world archives for the same
+            # map and era. Give each its own map, keeping its mission's name.
+            if zero_family.is_swbf2():
+                out.append(entry)
+                continue
+            variants = [k[5:] for k, v in item.items() if v and re.fullmatch(r"side_[rcai][0-9]+", k)]
+            if not variants or any(item.get("side_" + letter) for letter in "rcai"):
+                out.append(entry)
+            for variant in variants:
+                row = {k: v for k, v in entry.items() if not k.startswith("side_")}
+                row["mapluafile"] += "_" + variant
+                row["side_" + variant[0]] = 1
+                row["variant"] = variant
+                out.append(row)
     return out
 
 

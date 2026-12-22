@@ -9,6 +9,9 @@ use bfe_online::{browser::Spectators, declared::Statements};
 #[derive(Deserialize)]
 pub struct Server{
     pub id:String,pub protocol:usize,pub profile:String,pub simulation:String,pub content:String,pub query:String,
+    /// The battle's gameplay fingerprint, as a 2005 server's reply names it beside `content`
+    /// (which a server may set to a label of its own).
+    #[serde(default)]pub fingerprint:String,
     #[serde(default)]pub name:String,
     #[serde(default,deserialize_with="Spectators::read")] pub spectators:Spectators,
     /// Set while the battle is over and the next one is announced (the end table).
@@ -89,7 +92,7 @@ impl Server{
     pub fn validate(&self)->Result<(),String>{
         self.identity()?;
         if self.protocol!=contract::PROTOCOL||self.profile!=contract::PROFILE||self.simulation!=contract::SIMULATION{return Err(version_mismatch(&self.simulation));}
-        if self.query.len()>2048||self.content.len()>128||self.name.len()>400{return Err("invalid server information".into());}Ok(())
+        if self.query.len()>2048||self.content.len()>128||self.fingerprint.len()>128||self.name.len()>400{return Err("invalid server information".into());}Ok(())
     }
     // The identity announced here pins the subsequent signed UDP handshake.
     // It is not inferred from the address or the server display name.
@@ -187,6 +190,16 @@ pub fn identity(path:&Path)->Result<Identity,String>{
     },Err(e)=>Err(format!("cannot save identity: {e}"))}
 }
 #[cfg(test)]mod tests{
+    #[test]
+    fn a_relay_only_join_fails_without_udp_credentials() {
+        let unsupported = serde_json::from_value(serde_json::json!({
+            "username":"test", "credential":"test",
+            "urls":["turns:example.invalid:443","turn:example.invalid:3478?transport=tcp"]
+        })).unwrap();
+        for credentials in [Err("unavailable".into()), Ok(unsupported)] {
+            assert!(super::open_player_relay(credentials).err().unwrap().contains("Always Use Relay"));
+        }
+    }
     // The password rides in the hello as `password` only when the player gave one;
     // otherwise the hello is the one a released server always read.
     #[test]
@@ -288,7 +301,7 @@ pub fn identity(path:&Path)->Result<Identity,String>{
     fn scripted_session_requires_its_explicit_family_map_and_mission() {
         let mut server = super::Server {
             id: String::new(), protocol: 0, profile: String::new(), simulation: String::new(),
-            content: "advertised".into(), query: String::new(), name: String::new(), next: None,
+            content: "advertised".into(), fingerprint: String::new(), query: String::new(), name: String::new(), next: None,
             state: None, loading_map: None,
             spectators: Spectators::Unavailable, password: false, mods: Vec::new(), allow_client_mods: None, statements: Default::default(),
         };
@@ -301,6 +314,29 @@ pub fn identity(path:&Path)->Result<Identity,String>{
     }
 
     use super::*;
+    // A sit-out names each mod the battle needs by how the player holds it: ready (the
+    // server's files, prepared, here under another id), not prepared yet, another version,
+    // or not installed.
+    #[test]fn each_needed_mod_is_named_with_how_the_player_holds_it(){
+        use super::super::sitout::Held;
+        let mods=std::env::temp_dir().join(format!("bfe-needed-{}",random::<8>().unwrap().iter().map(|b|format!("{b:02x}")).collect::<String>()));
+        let [a,b,c,d,e]=["a","b","c","d","e"].map(|h|h.repeat(64));
+        for (id,sha,prepared) in [("copy-of-ready",&a,true),("unprepared",&c,false),("another",&b,true)]{
+            let record=serde_json::json!({"id":id,"name":id,"version":"1","game":"swbf2","kinds":["map"],"archiveSha256":sha,"archiveBytes":10,"preparedGeneration":3});
+            std::fs::create_dir_all(mods.join(id)).unwrap();
+            std::fs::write(mods.join(id).join(bfe_content::mods::MOD_RECORD_FILE),record.to_string()).unwrap();
+            if prepared{std::fs::create_dir_all(mods.join(id).join("prepared/3")).unwrap();}
+        }
+        let server:Vec<bfe_online::mods::ServerModInfo>=serde_json::from_value(serde_json::json!([
+            {"id":"ready","name":"Ready One","contentHash":a,"replaces":true,"game":"swbf2"},
+            {"id":"unprepared","name":"Unprepared One","contentHash":c,"replaces":true,"game":"swbf2"},
+            {"id":"another","name":"Another One","contentHash":d,"replaces":true,"game":"swbf2"},
+            {"id":"absent","name":"Absent One","contentHash":e,"replaces":true,"game":"swbf2"}])).unwrap();
+        let needs=needed_mods_in(&mods,&server,GameFamily::Swbf2,"swbf2/qq1","?map=swbf2/qq1&side=rep&era=cw&mode=con&mission=qq1c_con");
+        let held:Vec<(&str,Held)>=needs.iter().map(|n|(n.name.as_str(),n.held)).collect();
+        assert_eq!(held,[("Ready One",Held::Ready),("Unprepared One",Held::NotPrepared),("Another One",Held::OtherVersion),("Absent One",Held::No)]);
+        let _=std::fs::remove_dir_all(&mods);
+    }
     // One rule for both games: a battle whose map the player has not prepared
     // is sat out. A 2004 battle without it asks for that role in a hello that
     // is otherwise the released one with no content; with the map the join is
@@ -532,7 +568,9 @@ pub fn prepare_for_role(address:&str,root:&Path,path:&Path,name:&str,password:Op
     }
     // The battle's game, and the next one's while it is announced, before any content.
     let mut selection=server.selection().map_err(PrepareError::Refused)?;
-    let root=&session_root(root,&server,&selection);
+    // Held while the hello is read from it.
+    let held=session_root_held(root,&server,&selection);
+    let root=&held.root;
     let hello=with_password(role_hello(root,&server,&mut selection,name,gate,watch)?,password);
     // A locked server says whether the typed password is right before anything loads.
     if server.password{check_password(address,path,&server,&hello)?;}
@@ -567,22 +605,94 @@ pub fn check_password(address:&str,path:&Path,server:&Server,hello:&[u8])->Resul
     Err(PrepareError::Refused(answer))
 }
 
+/// The server's mods the battle of `selection` needs (`mods_needed_for`), each as the player
+/// holds it: a sit-out the server gives a join whose files differ names those the player does
+/// not hold ready, not the player's copy of the game (docs/mods-internals.md "Online").
+pub fn needed_mods(server:&Server,selection:&super::selection::Selection)->Vec<super::sitout::NeededMod>{
+    let mods=crate::app::settings::current_desktop_paths().user_data.join("mods");
+    needed_mods_in(&mods,&server.mods,selection.family,&selection.map,&selection.query)
+}
+
+/// [`needed_mods`] of the server's `server_mods` for the battle of `map` and `query`, with the
+/// player's mods installed in `mods_dir`: ready when the server's version is installed (under
+/// any id) and prepared; not prepared yet when it is installed but not prepared, or prepared
+/// before an update; another version when the server's id holds other files; else not installed.
+pub fn needed_mods_in(mods_dir:&Path,server_mods:&[bfe_online::mods::ServerModInfo],family:GameFamily,map:&str,query:&str)->Vec<super::sitout::NeededMod>{
+    use super::sitout::{Held,NeededMod};
+    let mission=bfe_content::mods::query_mission_id(query);
+    let needed=bfe_online::mods::mods_needed_for(server_mods,map,mission.as_deref());
+    if needed.is_empty(){return Vec::new();}
+    let records=bfe_content::mods::scan_installed_records(mods_dir).unwrap_or_default();
+    needed.iter().map(|m|{
+        let wanted=m.as_server_mod();
+        let own=records.iter().find(|r|r.id==m.id&&r.game==family);
+        let held=match bfe_content::mods::server_copy(&records,family,&wanted){
+            Some(copy) if copy.active_prepared_dir(mods_dir).is_some()=>Held::Ready,
+            Some(_)=>Held::NotPrepared,
+            None=>match own{
+                Some(record) if wanted.same_files(record)=>Held::NotPrepared,
+                Some(_)=>Held::OtherVersion,
+                None=>Held::No,
+            },
+        };
+        NeededMod{id:m.id.clone(),name:m.name.clone(),held,coming:None}
+    }).collect()
+}
+
+/// The gameplay fingerprint of the battle a reply names: its `fingerprint`, else its `content`
+/// when that is one (a released 2005 server names it there only).
+fn battle_fingerprint(server:&Server)->Option<&str>{
+    [server.fingerprint.as_str(),server.content.as_str()].into_iter().find(|text|text.starts_with("bfe-content-sha256-"))
+}
+
 /// The root a join's battle is played from (laid out as the library at `root`): the player's
-/// installed copy of the server's mods in the server's version (enabled here or not), plus
-/// the player's own enabled cosmetic-only replacement mods where the server allows client mods,
-/// else the library. A player's simulation-affecting mod the server does not play is never
-/// read, and an unmodded server with no mods installed reads nothing more (docs/mods-internals.md "Online").
+/// installed copies of the server's mods (the same files under any id, enabled here or not),
+/// composed in the server's order with its choices, plus the player's own enabled cosmetic-only
+/// replacement mods where the server allows client mods, else the library. A player's
+/// simulation-affecting mod the server does not play is never read, and an unmodded server
+/// with no mods installed reads nothing more (docs/mods-internals.md "Online"). Of the roots a
+/// 2005 battle can be played from (with the player's looks, without them, the library alone),
+/// the first whose gameplay fingerprint is the server's is taken.
 pub fn session_root(root:&Path,server:&Server,selection:&super::selection::Selection)->std::path::PathBuf{
-    if selection.map.is_empty(){return root.to_path_buf();}
+    session_root_held(root,server,selection).root
+}
+
+/// [`session_root`], held from the moment it is composed for as long as the join keeps it
+/// (`bfe_content::mods::hold_overlay`): no prune or trim takes it while the battle reads it.
+pub fn session_root_held(root:&Path,server:&Server,selection:&super::selection::Selection)->bfe_content::mods::HeldRoot{
+    let unheld=|root:&Path|bfe_content::mods::HeldRoot{root:root.to_path_buf(),hold:None};
+    if selection.map.is_empty(){return unheld(root);}
     let mods=crate::app::settings::current_desktop_paths().user_data.join("mods");
     let allow_client=server.allow_client_mods!=Some(false);
     if server.mods.is_empty()&&(!allow_client||!mods.join(bfe_content::mods::MOD_STATE_FILE).is_file()){
-        return root.to_path_buf();
+        return unheld(root);
     }
-    let offered:Vec<_>=server.mods.iter()
-        .map(|m|bfe_content::mods::ServerMod::new(&m.id,&m.content_hash)).collect();
+    let offered:Vec<bfe_content::mods::ServerMod<'_>>=server.mods.iter().map(bfe_online::mods::ServerModInfo::as_server_mod).collect();
     let map=selection.map.rsplit('/').next().unwrap_or(&selection.map);
-    bfe_content::mods::session_battle_root(&mods,root,selection.family,map,&offered,allow_client,None)
+    let plain=bfe_content::mods::session_battle_root_held(&mods,root,selection.family,map,&offered,allow_client,None);
+    if selection.family!=GameFamily::Swbf2{return plain;}
+    let digest=|root:&Path|{
+        let query=bfe_family::swbf2::content_query(&selection.query,map)?;
+        let files=bfe_content::files::DirFiles::from_resolved_root(GameFamily::Swbf2.content_dir(root),GameFamily::Swbf2);
+        let manifest=bfe_content_native::fingerprint::manifest_for_family(&files,GameFamily::Swbf2,&query).ok()?;
+        bfe_content_native::fingerprint::manifest_hash(&manifest).ok()
+    };
+    // The player's own mods that play this battle as the game does keep their looks: the root
+    // with them is taken only when its gameplay fingerprint is the one without them.
+    let mission=bfe_content::mods::query_mission_id(&selection.query).filter(|_|allow_client);
+    let looks=mission.map(|mission|bfe_content::mods::session_battle_root_with_looks_held(&mods,root,selection.family,map,Some(&mission),&offered,allow_client,None)).filter(|looks|looks.root!=plain.root);
+    let Some(wanted)=battle_fingerprint(server) else{
+        return match looks{
+            Some(looks) if digest(&plain.root).is_some_and(|a|digest(&looks.root).is_some_and(|b|a==b))=>looks,
+            _=>plain,
+        };
+    };
+    let library=(plain.root!=root).then(||unheld(root));
+    if looks.is_none()&&library.is_none(){return plain;}
+    // The first whose fingerprint is the server's: with the looks, without them, the library.
+    if let Some(looks)=looks.filter(|looks|digest(&looks.root).as_deref()==Some(wanted)){return looks;}
+    if digest(&plain.root).as_deref()==Some(wanted){return plain;}
+    library.filter(|library|digest(&library.root).as_deref()==Some(wanted)).unwrap_or(plain)
 }
 
 /// Whether a join plays the battle of `family` on `map`: this build plays that
@@ -700,7 +810,7 @@ pub fn listed_server(master:&bfe_online::master::MasterClient,server_id:&str)->R
         stated:battle.family.clone(),mode:Some(battle.mode.clone())
     }).unwrap_or_default();
     let server=Server{id:listing.id.clone(),protocol:listing.protocol.unwrap_or(0) as usize,profile:contract::PROFILE.to_string(),simulation:listing.simulation.clone().unwrap_or_default(),
-        content:listing.content.clone().unwrap_or_default(),query:listing.query.clone().unwrap_or_default(),name:listing.name.clone(),next:None,state:None,loading_map:None,spectators:listing.spectators,password:listing.password,mods:listing.mods.clone(),allow_client_mods:listing.allow_client_mods,statements};
+        content:listing.content.clone().unwrap_or_default(),fingerprint:String::new(),query:listing.query.clone().unwrap_or_default(),name:listing.name.clone(),next:None,state:None,loading_map:None,spectators:listing.spectators,password:listing.password,mods:listing.mods.clone(),allow_client_mods:listing.allow_client_mods,statements};
     server.validate()?;Ok((server,listing))
 }
 // The battle a server's answer to our offer names ("battle"), and the next one while it is
@@ -764,6 +874,9 @@ impl Server{
     }
     fn forget_listing(&mut self){
         self.statements=Statements::default();
+        // Its fingerprint was the other battle's too.
+        self.content.clear();
+        self.fingerprint.clear();
     }
     /// The battle this reply names, resolved once before any content is read; refused for a
     /// game this build does not know, two games, or an announced next battle it cannot load.
@@ -855,6 +968,27 @@ fn listed_match_wait(stop:&std::sync::atomic::AtomicBool,version:&mut dyn FnMut(
 }
 // `on_battle` hears the battle the server names (the next one while it is announced), for the
 // loading screen to show.
+fn open_player_relay(credentials: Result<bfe_online::master::RelayCredentials, String>)
+    -> Result<bfe_transport::endpoint::ClientRelay, String>
+{
+    const UNAVAILABLE: &str = "Always Use Relay is on, but no UDP relay is available.";
+    let credentials = credentials.map_err(|_| UNAVAILABLE)?;
+    let host = credentials.urls.iter().find_map(|url| {
+        let host = url.strip_prefix("turn:")?;
+        let host = match host.split_once('?') {
+            Some((host, "transport=udp")) => host,
+            Some(_) => return None,
+            None => host,
+        };
+        host.rsplit_once(':')?.1.parse::<u16>().ok().filter(|p| *p != 0)?;
+        Some(host)
+    }).ok_or(UNAVAILABLE)?;
+    let server = bfe_transport::resolve::address(host, Instant::now()+Duration::from_secs(3))
+        .map_err(|_| UNAVAILABLE)?.find(std::net::SocketAddr::is_ipv4).ok_or(UNAVAILABLE)?;
+    bfe_transport::endpoint::ClientRelay::open(server, &credentials.username, &credentials.credential)
+        .map_err(|e| e.to_string())
+}
+
 pub fn prepare_listed(server_id:&str,root:&Path,path:&Path,name:&str,password:Option<&str>,gate:bfe_family::Gate,on_battle:&mut dyn FnMut(&str))->Result<(Server,super::selection::Selection,Box<bfe_transport::endpoint::Endpoint>),String>{
     prepare_listed_for_role(server_id,root,path,name,password,false,gate,on_battle)
 }
@@ -870,33 +1004,50 @@ pub fn prepare_listed_for_role(server_id:&str,root:&Path,path:&Path,name:&str,pa
     if let Some(words)=asks_first(&server,password){return Err(words.to_string());}
     let id=listing.id.to_ascii_lowercase();
     if id.len()!=64||!id.bytes().all(|b|b.is_ascii_hexdigit()){return Err("invalid server identity".into());}
-    if listing.relay_policy.as_deref()==Some("never"){return Err("This server is listed without an address. Refresh the list.".into());}
+    let relay_only=bfe_online::relay_ping::always_relay();
+    if listing.relay_policy.as_deref()==Some("never"){
+        return Err(if relay_only {
+            "This server only accepts direct connections. Always Use Relay is on."
+        } else {
+            "This server is listed without an address. Refresh the list."
+        }.into());
+    }
     // A rotation or query in the directory can predate the current battle. Only a game this
     // build does not know, or two games, end the join here: a 2005 battle is played or sat
     // out once the server names it, as the gate decides.
     if !matches!(listing.family_reading(),bfe_online::browser::FamilyReading::Known(_)){listing.declared_family()?;}
-    // The relay the master names also answers STUN: this player's public address.
     let credentials=master.relay_credentials(Some(&id));
-    if let Err(error)=&credentials{eprintln!("online join: no relay credentials ({error}); trying without them");}
-    let stun_host=credentials.as_ref().ok().and_then(|c|rv::stun_from_turn_urls(&c.urls)).unwrap_or_else(||rv::DEFAULT_STUN.to_string());
-    let stun=bfe_transport::resolve::address(&stun_host,Instant::now()+Duration::from_secs(3)).ok().and_then(|mut a|a.find(SocketAddr::is_ipv4));
-    let v4=UdpSocket::bind("0.0.0.0:0").map_err(|e|format!("cannot open UDP socket: {e}"))?;
-    let mut offered=Vec::with_capacity(4);
-    let port=v4.local_addr().map_err(|e|e.to_string())?.port();
-    if let Some(stun)=stun{
-        if let Some(ip)=rv::local_address(stun){offered.push(Candidate{address:SocketAddr::new(ip,port),kind:"host"});}
-        match rv::reflexive(&v4,stun,Duration::from_secs(3)){
-            Some(mapped)=>{if !offered.iter().any(|c|c.address==mapped){offered.push(Candidate{address:mapped,kind:"srflx"});}},
-            None=>eprintln!("online join: no STUN answer from {stun_host}"),
+    let (sockets, offered, relay) = if relay_only {
+        // A relay-only join never discovers or advertises a local or
+        // reflexive address. Failure is final and cannot enter the direct arm.
+        let relay = open_player_relay(credentials)?;
+        let offered = vec![Candidate { address: relay.address(), kind: "relay" }];
+        (Vec::new(), offered, Some(relay))
+    } else {
+        if let Err(error)=&credentials{eprintln!("online join: no relay credentials ({error}); trying without them");}
+        let stun_host=credentials.as_ref().ok().and_then(|c|rv::stun_from_turn_urls(&c.urls)).unwrap_or_else(||rv::DEFAULT_STUN.to_string());
+        let stun=bfe_transport::resolve::address(&stun_host,Instant::now()+Duration::from_secs(3)).ok().and_then(|mut a|a.find(SocketAddr::is_ipv4));
+        let v4=UdpSocket::bind("0.0.0.0:0").map_err(|e|format!("cannot open UDP socket: {e}"))?;
+        let mut offered=Vec::with_capacity(4);
+        let port=v4.local_addr().map_err(|e|e.to_string())?.port();
+        if let Some(stun)=stun{
+            if let Some(ip)=rv::local_address(stun){offered.push(Candidate{address:SocketAddr::new(ip,port),kind:"host"});}
+            match rv::reflexive(&v4,stun,Duration::from_secs(3)){
+                Some(mapped)=>{if !offered.iter().any(|c|c.address==mapped){offered.push(Candidate{address:mapped,kind:"srflx"});}},
+                None=>eprintln!("online join: no STUN answer from {stun_host}"),
+            }
+        }else{eprintln!("online join: cannot resolve STUN server {stun_host}");}
+        let mut sockets=vec![v4];
+        // IPv6 when this machine has a global address (no NAT to open there).
+        if let Ok(v6)=UdpSocket::bind("[::]:0"){
+            let global=rv::local_address("[2001:4860:4860::8888]:53".parse().map_err(|_|"bad address")?).filter(|ip|matches!(ip,std::net::IpAddr::V6(v)if v.segments()[0]&0xe000==0x2000));
+            if let (Some(ip),Ok(local))=(global,v6.local_addr()){offered.push(Candidate{address:SocketAddr::new(ip,local.port()),kind:"host"});}
+            sockets.push(v6);
         }
-    }else{eprintln!("online join: cannot resolve STUN server {stun_host}");}
-    let mut sockets=vec![v4];
-    // IPv6 when this machine has a global address (no NAT to open there).
-    if let Ok(v6)=UdpSocket::bind("[::]:0"){
-        let global=rv::local_address("[2001:4860:4860::8888]:53".parse().map_err(|_|"bad address")?).filter(|ip|matches!(ip,std::net::IpAddr::V6(v)if v.segments()[0]&0xe000==0x2000));
-        if let (Some(ip),Ok(local))=(global,v6.local_addr()){offered.push(Candidate{address:SocketAddr::new(ip,local.port()),kind:"host"});}
-        sockets.push(v6);
-    }
+        (sockets, offered, None)
+    };
+    let relay_keep = relay.as_ref().map(|r| r.keepalive()).transpose().map_err(|e| e.to_string())?;
+    let mut last_refresh = Instant::now();
     eprintln!("online join: offering {} candidates to {}",offered.len(),&id[..12]);
     let mut signalling=Signalling::open(&master).map_err(|e|format!("Cannot reach the online service to contact this server: {e}"))?;
     let nonce=rv::new_nonce()?;
@@ -911,6 +1062,12 @@ pub fn prepare_listed_for_role(server_id:&str,root:&Path,path:&Path,name:&str,pa
     let mut deadline=Instant::now()+Duration::from_secs(10);let mut first=None;let mut resend=Instant::now()+Duration::from_millis(2500);
     let mut between:Option<Instant>=None;
     while first.is_none()&&Instant::now()<deadline{
+        if let Some(refresh) = &relay_keep {
+            if last_refresh.elapsed() >= Duration::from_secs(10) {
+                refresh();
+                last_refresh = Instant::now();
+            }
+        }
         let mut lost=false;
         if Instant::now()>=resend{
             resend=Instant::now()+Duration::from_millis(2500);
@@ -960,7 +1117,7 @@ pub fn prepare_listed_for_role(server_id:&str,root:&Path,path:&Path,name:&str,pa
     let (found,candidates)=std::sync::mpsc::channel();let (start,started)=std::sync::mpsc::channel();
     for path in &first{let _=found.send(*path);}
     let alive=std::sync::Arc::new(());let watch=std::sync::Arc::downgrade(&alive);
-    let keep=sockets[0].try_clone().map_err(|e|e.to_string())?;
+    let keep=sockets.first().map(UdpSocket::try_clone).transpose().map_err(|e|e.to_string())?;
     let hello_offered=offered.clone();
     std::thread::Builder::new().name("bfe-rendezvous".into()).spawn(move||{
         // Until the handshake starts (after the battle loads), keep this
@@ -974,7 +1131,14 @@ pub fn prepare_listed_for_role(server_id:&str,root:&Path,path:&Path,name:&str,pa
             }
             if !renewed&&Instant::now()>=next_keep{
                 next_keep=Instant::now()+Duration::from_secs(2);
-                for path in known.iter().filter(|p|p.is_ipv4()){let _=keep.send_to(&[bfe_transport::layout::packet::PUNCH as u8,0,0,0,0,0,0,0,0],path);}
+                if let Some(refresh) = &relay_keep {
+                    if last_refresh.elapsed() >= Duration::from_secs(10) {
+                        refresh();
+                        last_refresh = Instant::now();
+                    }
+                } else if let Some(keep) = &keep {
+                    for path in known.iter().filter(|p|p.is_ipv4()){let _=keep.send_to(&[bfe_transport::layout::packet::PUNCH as u8,0,0,0,0,0,0,0,0],path);}
+                }
             }
             match signalling.receive(Duration::from_millis(200)){
                 Ok(Some(text))=>if let Some(paths)=rv::parse_answer(&text,&id,&nonces){
@@ -990,9 +1154,15 @@ pub fn prepare_listed_for_role(server_id:&str,root:&Path,path:&Path,name:&str,pa
         }
         signalling.close();
     }).map_err(|e|e.to_string())?;
-    let root=&session_root(root,&server,&selection);
+    // Held while the hello is read from it.
+    let held=session_root_held(root,&server,&selection);
+    let root=&held.root;
     let hello=with_password(role_hello(root,&server,&mut selection,name,gate,spectate)?,password);
-    let endpoint=bfe_transport::endpoint::Endpoint::rendezvous(sockets,transport,server.identity()?,&hello,
-        bfe_transport::endpoint::Rendezvous{candidates,start:Some(start),alive}).map_err(|e|e.to_string())?;
+    use bfe_transport::endpoint::{Endpoint, Rendezvous};
+    let routes = Rendezvous { candidates, start: Some(start), alive };
+    let endpoint = match relay {
+        Some(relay) => Endpoint::relayed(relay, transport, server.identity()?, &hello, routes),
+        None => Endpoint::rendezvous(sockets, transport, server.identity()?, &hello, routes),
+    }.map_err(|e| e.to_string())?;
     Ok((server,selection,Box::new(endpoint)))
 }

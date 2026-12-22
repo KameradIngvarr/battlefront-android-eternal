@@ -128,7 +128,7 @@ impl Pose {
 #[derive(Debug, Default)]
 pub(crate) struct AudioClasses {
     pub fighters: Vec<u32>,
-    pub fighter_weapons: Vec<[u32; 5]>,
+    pub fighter_weapons: Vec<[u32; bfe_sim::space::flight::MAX_FIGHTER_WEAPONS]>,
     pub building_classes: Vec<(u32, u32)>,
     pub turret_weapons: Vec<u32>,
     pub doors: Vec<u32>,
@@ -193,12 +193,14 @@ pub(crate) struct Hull {
     pub boost_speed: f64,
     pub thrusting: bool,
     pub piloted: bool,
+    pub mobile_spawn: bool,
     pub trick: bfe_sim::space::flight::SpaceTrick,
     pub velocity: [f64; 3],
     pub state: SpaceFlightState,
-    pub mobile_spawn: bool,
     pub weapon_count: u8,
-    pub weapons: [HullWeapon; 5],
+    pub weapons: [HullWeapon; bfe_sim::space::flight::MAX_FIGHTER_WEAPONS],
+    /// Authoritative world aim for occupied turret seats in a local world.
+    pub gunner_aims: [Option<[f64; 3]>; 5],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -388,12 +390,16 @@ impl Frame {
         alpha: f64,
         view: &crate::scene::View,
         bridge: &mut crate::render_bridge::Bridge,
+        marker: &mut Option<[f64; 3]>,
     ) {
         use bfe_render::hud_model::layout::HudFrame as H;
         if self.mount.is_none() {
             return;
         }
         let x = &mut bridge.hud_model.input;
+        // On foot the regular HUD owns the marker. In a craft this
+        // sample replaces both its screen location and its world point.
+        *marker = None;
         x[H::MARKER] = 0.;
         let Some((slot, life, channel, progress)) = self.fighter_lock else { return };
         let Some(target) = self.hulls.iter().find(|f| f.id == slot && f.generation == life) else {
@@ -412,6 +418,7 @@ impl Frame {
         matrix.elements.copy_from_slice(&view.values[..16]);
         p.apply_matrix4(&matrix);
         if (-1. ..=1.).contains(&p.z) {
+            *marker = Some(at);
             x[H::MARKER] = 1.;
             x[H::MARKER_X] = (p.x + 1.) * 0.5;
             x[H::MARKER_Y] = (1. - p.y) * 0.5;
@@ -477,7 +484,7 @@ impl Frame {
         self.fighter_lock = pilot.and_then(|f| {
             let lock = space.profiles[f.profile_index].weapons.iter().enumerate()
                 .filter(|(_,w)| w.seat == seat)
-                .map(|(i,_)| f.weapon_locks[i])
+                .filter_map(|(i,_)| f.weapon_locks.get(i).copied())
                 .find(|l| l.kind == bfe_sim::space::flight::SpaceLockTargetKind::Fighter)?;
             if lock.kind != bfe_sim::space::flight::SpaceLockTargetKind::Fighter {
                 return None;
@@ -504,6 +511,8 @@ impl Frame {
                 previous: o.prev_matrix,
                 current: o.live_matrix,
             }));
+        // placement() uses binary search, including on local and replay frames.
+        self.props.sort_unstable_by_key(|p| p.instance);
         self.turrets.clear();
         self.turrets.extend(space.buildings.iter().enumerate().filter_map(|(att_idx, b)| {
             let t = b.turret.as_ref()?;
@@ -563,6 +572,12 @@ impl Frame {
             for event in view.rules.observed_transitions() {
                 if let Event::MissionObject { object: ObjectHandle::Prop(handle), transition: SystemTransition::Kill, .. } = event {
                     if let Some(b) = world.space_mission_building(handle) {
+                        // A script or infantry kill can precede Space's next tick.
+                        // Use the same BuildingDestroyed event as a fighter kill
+                        // so a drifting asteroid shatters only once.
+                        if b.base.eq_ignore_ascii_case("asteroid") {
+                            continue;
+                        }
                         if self.deaths.len() < self.deaths.capacity() {
                             self.deaths.push(Destruction {
                                 class: audio_control::swbf2::zero_hash(&b.class),
@@ -662,9 +677,12 @@ impl Frame {
         }
         for f in space.fighters.iter().filter(|f| f.alive) {
             let profile = &space.profiles[f.profile_index];
-            let weapon_count = profile.weapons.len().min(5);
+            let weapon_count = profile
+                .weapons
+                .len()
+                .min(bfe_sim::space::flight::MAX_FIGHTER_WEAPONS);
             let w_hashes = audio.fighter_weapons[f.profile_index];
-            let mut weapons = [HullWeapon::default(); 5];
+            let mut weapons = [HullWeapon::default(); bfe_sim::space::flight::MAX_FIGHTER_WEAPONS];
             for (wi, slot) in weapons.iter_mut().enumerate().take(weapon_count) {
                 let spec = &profile.weapons[wi];
                 let rt = &f.weapons[wi];
@@ -695,6 +713,7 @@ impl Frame {
             self.hulls.push(Hull {
                 id: f.id,
                 generation: f.generation,
+                mobile_spawn: f.mobile_spawn_active,
                 class: audio.fighters[f.profile_index],
                 team: f.team as u8,
                 previous: Pose {
@@ -721,9 +740,9 @@ impl Frame {
                 trick: f.trick,
                 velocity: f.velocity,
                 state: f.state,
-                mobile_spawn: f.can_spawn_infantry(),
                 weapon_count: weapon_count as u8,
                 weapons,
+                gunner_aims: std::array::from_fn(|seat| f.gunners[seat].and(f.gunner_inputs[seat].aim)),
             });
         }
     }

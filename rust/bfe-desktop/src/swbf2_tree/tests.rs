@@ -299,6 +299,39 @@ fn tree(dir: &Path, install: &Path, edit: impl FnOnce(&mut serde_json::Map<Strin
     put(dir, SWBF2_PREPARE_STATE_FILE, value.to_string().as_bytes());
 }
 
+#[test]
+fn standalone_server_mods_read_only_a_complete_stock_library() {
+    let scratch = Scratch::new("standalone-server");
+    let dir = scratch.join("standalone");
+    let game = install(&scratch.join("game"));
+    let tools = swbf2_tools(None).unwrap();
+    let mut ctx = crate::mods::ModContext::new(&dir, &dir);
+    ctx.standalone_swbf2 = true;
+    let write = |complete, generation| tree(&dir, &game, |fields| {
+        fields.insert("swbf2Version".into(), json!(generation));
+        fields.insert("complete".into(), json!(complete));
+    });
+    put(&dir, MENU_MISSIONS, br#"{"version":2,"missions":[]}"#);
+    put(&dir, "mods/my-pack/prepared/20/swbf2/.content/common/common.json", b"mod");
+    write(true, tools.generation);
+    let before = snapshot(&dir);
+    assert_eq!(ctx.prepared_games(), [false, true]);
+    assert_eq!(standalone_mod_library(&dir, &tools).unwrap(), dir);
+    assert!(locate(&dir).is_err(), "a standalone read never authorizes a desktop write");
+    assert!(matches!(inspect(&dir, &tools, None).unwrap(), Swbf2Record::Foreign(_)));
+    assert_eq!(snapshot(&dir), before);
+    write(false, tools.generation);
+    assert_eq!(ctx.prepared_games(), [false, false]);
+    write(true, tools.generation - 1);
+    assert_eq!(ctx.prepared_games(), [false, false]);
+    write(true, tools.generation);
+    fs::remove_file(dir.join("maps/zz1/geom.bin")).unwrap();
+    assert_eq!(ctx.prepared_games(), [false, false]);
+    write(true, tools.generation);
+    put(&dir, OLD_RECORD, b"{}");
+    assert_eq!(ctx.prepared_games(), [false, false]);
+}
+
 /// An Enhanced Sound file of the fixture, which no list names.
 const ENHANCED: &str = "audio/enhanced/zz1sub/manifest.json";
 
@@ -683,7 +716,9 @@ fn the_client_and_the_tools_leave_the_same_files_out_of_a_record() {
         fields["outputs"]["common"].as_array_mut().unwrap().push(json!(["common/sky/suns.json", suns.len()]));
     };
     type Case<'a> = (&'a str, &'a dyn Fn(&Path), bool, bool);
-    let cases: [Case; 7] = [
+    let cases: [Case; 9] = [
+        ("optional voices", &|dir| put(dir, "audio/voices/de/ready.json", b"{}"), false, true),
+        ("a different audio directory", &|dir| put(dir, "audio/voices2/fr/ready.json", b"{}"), false, false),
         ("as prepared before the suns existed", &|_| {}, false, true),
         ("the menu added the suns, unlisted", &|dir| put(dir, "common/sky/suns.json", suns), false, true),
         ("an addition stopped half way left its part file", &|dir| put(dir, "common/sky/.bfe-suns-0123456789abcdef0123456789abcdef.part", b"{"), false, true),

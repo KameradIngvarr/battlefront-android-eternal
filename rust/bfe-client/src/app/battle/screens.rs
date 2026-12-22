@@ -1,8 +1,10 @@
 //! Battlefront II presentation entry for either an observed world or a recorded battle.
 mod art;
+mod chat;
 mod flight;
 mod ground;
 mod launcher;
+mod lettering;
 mod linger;
 pub(in crate::app) use launcher::HeroRow;
 mod live;
@@ -58,6 +60,53 @@ pub(super) fn apply_screen_bindings(screens: &mut Screens, settings: &bfe_interf
         screens.catalog.localized(key)
     });
     screens.hero_keys = hero_key_captions(settings, |key| screens.catalog.localized(key));
+    bind_keyboard_hints(screens, settings);
+}
+
+/// PC templates name keys in the order of the actions below. A translated
+/// field can differ from the key caption and an action can occur twice.
+fn bind_keyboard_hints(screens: &mut Screens, settings: &bfe_interface::Settings) {
+    use bfe_battle_ui::battle2::{tips::{self, slot::*}, CHANGE_UNIT};
+    use bfe_interface::hotkeys::{swbf2_key_caption, ControlContext::*};
+    let [infantry, vehicle, jedi, flight] =
+        [Infantry, Vehicle, Jedi, Starfighter].map(|context| context.bindings(settings));
+    let catalog = &screens.catalog;
+    let bind = |id: &str, bindings: &std::collections::BTreeMap<String, Vec<String>>, actions: &[(&str, &str)]| {
+        let Some(pattern) = catalog.localized(id) else { return String::new() };
+        let keys: Vec<_> = actions.iter().map(|&(action, named)| {
+            let codes = bindings.get(action).map_or(&[][..], Vec::as_slice);
+            codes.iter().find(|code| *code == named).or(codes.first()).map_or_else(
+                String::new, |code| swbf2_key_caption(code, |name| catalog.localized(name)),
+            )
+        }).collect();
+        tips::bind(pattern, &keys)
+    };
+    let use_key = [("presses.use", "KeyE")];
+    screens.change_unit_hint = bind(CHANGE_UNIT, &infantry, &use_key);
+    screens.keyboard_hints = tips::DEFS.iter().enumerate().map(|(slot, def)| {
+        let id = def.text;
+        match slot {
+            JETPACK => bind(id, &infantry, &[("presses.jump", "Space")]),
+            SPRINT => bind(id, &infantry, &[("axes.forward+", "KeyW"), ("holds.sprint", "ShiftLeft")]),
+            FIRE_AND_SWITCH => bind(id, &infantry, &[("holds.firePrimary", "Mouse0"), ("holds.fireSecondary", "Mouse2"),
+                ("presses.nextSecondary", "WheelUp"), ("presses.nextPrimary", "WheelDown")]),
+            TARGET => bind(id, &infantry, &[("presses.targetLock", "KeyQ")]),
+            BOOST => bind(id, &vehicle, &[("axes.forward+", "KeyW"), ("holds.boost", "ShiftLeft"), ("axes.forward+", "KeyW")]),
+            ENTER_VEHICLE | ENTER_TURRET => bind(id, &infantry, &use_key),
+            TAKE_OFF | LAND => bind(id, &flight, &[("takeoff", "Space")]),
+            SWITCH_SEATS => bind(id, &vehicle, &[("presses.nextPrimary", "WheelUp"), ("presses.previousPrimary", "WheelDown")]),
+            SABER_ATTACK => bind(id, &jedi, &[("holds.firePrimary", "Mouse0")]),
+            SABER_BLOCK => bind(id, &jedi, &[("holds.block", "KeyF")]),
+            FORCE_JUMP => bind(id, &jedi, &[("presses.jump", "Space")]),
+            FORCE_POWERS => bind(id, &jedi, &[("holds.fireSecondary", "Mouse2")]),
+            PRIMARY_FIRE => bind(id, &flight, &[("firePrimary", "Mouse0")]),
+            SECONDARY_FIRE => bind(id, &flight, &[("fireSecondary", "Mouse2")]),
+            EVASIVE => bind(id, &flight, &[("trick", "AltLeft"), ("rollLeft", "KeyA"), ("rollRight", "KeyD"), ("brake", "KeyS")]),
+            THRUSTERS => bind(id, &flight, &[("throttle", "KeyW"), ("boost", "ShiftLeft"), ("throttle", "KeyW")]),
+            LOCK_ON | CLEAR_TARGETS => bind(id, &flight, &[("targetLock", "KeyQ")]),
+            _ => String::new(), // Steering has no keyboard fields.
+        }
+    }).collect();
 }
 
 /// The player's Accept and Decline keys for the hero offer's text, as the 2005 game captions keys: the key the
@@ -77,6 +126,36 @@ pub(super) fn hero_key_captions<'a>(settings: &bfe_interface::Settings, localize
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translated_hints_follow_rebinding_and_leave_pad_wording_alone() {
+        use bfe_battle_ui::battle2::{tips::{DEFS, slot::*}, CHANGE_UNIT};
+        use bfe_interface::hotkeys::ControlContext::*;
+        let mut settings = bfe_interface::Settings::new();
+        let mut screens = Screens::new(Default::default());
+        screens.catalog.push_language([
+            (DEFS[TAKE_OFF].text, "Décoller [ESPACE]"),
+            (DEFS[LAND].text, "Atterrir"),
+            (DEFS[TARGET].text, "[Q] et [Q]"),
+            (DEFS[SPRINT].text, "[W] + [MAJ]"),
+            (CHANGE_UNIT, "Changer"),
+            ("ifs.controls.k", "Ké"),
+        ]);
+        screens.pad_hints = vec!["Pad".into()];
+        for (action, code) in [("presses.use", "KeyX"), ("axes.forward+", "KeyP"), ("presses.targetLock", "KeyU")] {
+            Infantry.rebind(&mut settings, action, Some(code));
+        }
+        for (code, caption) in [("KeyJ", "J"), ("KeyK", "KÉ")] {
+            Starfighter.rebind(&mut settings, "takeoff", Some(code));
+            apply_screen_bindings(&mut screens, &settings);
+            assert_eq!(screens.keyboard_hints[TAKE_OFF], format!("Décoller [{caption}]"));
+            assert_eq!(screens.keyboard_hints[LAND], format!("Atterrir [{caption}]"));
+            assert_eq!(screens.keyboard_hints[TARGET], "[U] et [U]");
+            assert!(screens.keyboard_hints[SPRINT].starts_with("[P] + "));
+            assert_eq!(screens.change_unit_hint, "Changer [X]");
+            assert_eq!(screens.pad_hints, ["Pad"]);
+        }
+    }
+
     #[test]
     fn a_saved_rebind_refreshes_the_battle_prompt_without_changing_the_other_game() {
         use bfe_interface::{hotkeys::ControlContext, SettingValue, Settings};
@@ -312,7 +391,7 @@ impl Live {
             .is_some_and(|s| view::phase(s, receiver, hud, self.stats_due()) != Phase::Playing)
     }
 
-    /// Notes each roster place's own name before a hero's can take its place.
+    /// Remember bot names across hero changes and forget them on player takeover.
     fn remember_names(&mut self, receiver: &crate::online::receiver::Receiver) {
         for (slot, row) in receiver.roster.rows() {
             self.names.remember(slot, row.human, &row.name());
@@ -354,6 +433,7 @@ impl Live {
             self.mode,
             &self.map_name,
             &self.map_image,
+            self.screens.map_expanded(),
             self.team_labels.as_ref().unwrap(),
             &self.names,
             Default::default(),
@@ -375,12 +455,7 @@ impl Live {
                     header.reinforcements = team.headline();
                     header.logo = Some(team.icon.to_owned());
                 }
-                for character in &mut port.characters {
-                    if let Some(row) = v.scores.iter().find(|r| r.player as usize == character.slot) {
-                        character.name = row.name.to_owned();
-                        character.points = row.score;
-                    }
-                }
+                view::apply_scores(port, v.scores);
             },
         );
         // Flags captured, hero points and medals, by roster place.
@@ -432,6 +507,7 @@ impl Live {
             self.mode,
             &self.map_name,
             &self.map_image,
+            self.screens.map_expanded(),
             self.team_labels.as_ref().unwrap(),
             &self.names,
             slot_icons,

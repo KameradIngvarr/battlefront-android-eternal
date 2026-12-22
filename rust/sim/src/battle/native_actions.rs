@@ -3,7 +3,7 @@
 //! and the remaining foreign AI operations need the lifecycle interface.
 use crate::world::owner::World as Root;
 use super::{f4_live::with_store_in, mobile::MobileEvent, observation::{Mount,Mounts},
-    owned_world::Services, registry::Targets, rules::events::EventQueue, world::Member as BattleMember};
+    owned_world::Services, registry::Targets, rules::events::{EventQueue, ScriptClass}, world::Member as BattleMember};
 use crate::{ gen::*, store::{Ref, StrId}, units::f3::{self,WorldServices}};
 use three::Vector3;
 
@@ -12,6 +12,7 @@ use three::Vector3;
 /// readiness commands qualify their Character life. Unit spawning itself is a
 /// native factory operation and finishes before returning its reference.
 pub trait Lifecycle {
+    fn spawn_scripted(&mut self, w: &mut Root, who: Ref<Character>, point: [f64; 4], pick: Option<ScriptClass>, services: WorldServices<'_>) -> Option<Ref<Unit>>;
     fn spawn(&mut self, w:&mut Root, character:Ref<Character>, class:Option<StrId>, post:SpawnPost, at:[f64;3], yaw:Option<f64>, services:WorldServices<'_>) -> Option<Ref<Unit>>;
     fn request_objective(&mut self, w:&mut Root, character:Ref<Character>, services:WorldServices<'_>);
     fn republish(&mut self, w:&mut Root, character:Ref<Character>, services:WorldServices<'_>);
@@ -93,6 +94,10 @@ impl<F:Lifecycle,H:HumanDriver> Services for Actions<'_, '_,F,H> {
     fn piloted(&mut self,s:&Store,r:Ref<Unit>)->Option<[f64;3]> {
         s.recon_droid.get(crate::recon::module::piloted_in(&self.w.units,s,r)?).map(|d|d.position)
     }
+    fn space_crew_timer(&self, s: &Store, r: Ref<Unit>) -> Option<f64> {
+        let (craft, _) = self.w.space()?.carrier_seat(s, r, s.unit.get(r)?.generation)?;
+        Some(craft.oob_timer)
+    }
     fn relation(&mut self,a:f64,b:f64)->f64 {f3::relation_in(&self.w.units, a,b)}
     fn prepare_record(&mut self,s:&mut Store,r:Ref<Character>) {super::f4_core::prepare_record(&mut self.w.battle, s,r);}
     fn point(&mut self,s:&mut Store,r:Option<Ref<Character>>) {super::f4_core::point(&mut self.w.battle, s,r);}
@@ -131,7 +136,7 @@ impl<F:Lifecycle,H:HumanDriver> Services for Actions<'_, '_,F,H> {
         settle_spawn_in(self.w, at)
     }
     fn spawn_shut_in(&mut self,at:[f64;3])->bool {
-        crate::ai::owned::walk::spawn_shut_in(self.w, at)
+        spawn_intersects_wall(self.w, at) || crate::ai::owned::walk::spawn_shut_in(self.w, at)
     }
     fn droideka_class(&mut self,class:Option<StrId>)->bool {
         class.and_then(|c|f3::class_body_in(self.w,c)).is_some_and(|b|matches!(b,f3::ClassBody::Droideka{..}))
@@ -189,12 +194,117 @@ impl<F:Lifecycle,H:HumanDriver> super::stats::TextWorld for Actions<'_, '_, F,H>
 
 impl<F:Lifecycle,H:HumanDriver> super::spawning::RandomWorld for Actions<'_, '_, F,H> { fn random_next(&mut self, stream:u32)->f64 { f3::random_next_in(&mut self.w.units,stream) as f64 } }
 
-use super::rules::events::{ObjectHandle, ObjectProperty, ObjectState, RuleError, RuleResult};
+use super::rules::events::{FlyerCommand, FlyerTarget, ObjectHandle, ObjectProperty, ObjectState, RuleError, RuleResult};
 use super::rules::objects::ObjectServices;
 
 impl<F: Lifecycle, H: HumanDriver> ObjectServices for Actions<'_, '_, F, H> {
     fn add_landing_region(&mut self, name: &str) -> RuleResult<()> {
         self.w.space_add_landing_region(name).map(|_| ()).ok_or(RuleError::NotAvailable)
+    }
+    fn set_unit_ai_damage_threshold(&mut self, key: F3UnitKey, fraction: f64) -> RuleResult<()> {
+        let thresholds = &mut self.w.battle.unit_ai_damage_thresholds;
+        if fraction > 0. {
+            thresholds.insert(key.slot, (key, fraction));
+        } else {
+            thresholds.remove(&key.slot);
+        }
+        Ok(())
+    }
+    fn set_unit_health(&mut self, s: &mut Store, key: F3UnitKey, property: ObjectProperty) -> RuleResult<()> {
+        let value = match property {
+            ObjectProperty::Health(v) | ObjectProperty::MaxHealth(v) => v,
+            _ => return Err(RuleError::NotAvailable),
+        };
+        if !value.is_finite() || value <= 0. { return Err(RuleError::InvalidValue); }
+        // The soldier record rounds current health to sixteen bits. A script
+        // may adjust a living body, never kill it or revive it past death.
+        let value = value.clamp(1., f64::from(u16::MAX));
+        let r = key.reference();
+        with_store_in(self.w, s, |w| {
+            let unit = key.validate_mut(&mut w.sim.store).map_err(|_| RuleError::StaleHandle)?;
+            let combat = &mut unit.combat;
+            if !unit.alive || unit.dead || unit.removed || combat.dead ||
+                !combat.health.is_finite() || combat.health <= 0. ||
+                !combat.max_health.is_finite() || combat.max_health <= 0. {
+                return Err(RuleError::StaleHandle);
+            }
+            if matches!(property, ObjectProperty::MaxHealth(_)) {
+                crate::units::module::remember_max_health_in(&mut w.units, r, combat.max_health);
+                combat.max_health = value;
+                combat.health = v8math::min(combat.health, value);
+            } else {
+                combat.health = v8math::min(value, combat.max_health);
+            }
+            f3::changed_in(w, r);
+            Ok(())
+        })
+    }
+    fn spawn_scripted(&mut self, s: &mut Store, who: Ref<Character>, point: [f64; 4], pick: Option<ScriptClass>) -> RuleResult<bool> {
+        let result = with_store_in(self.w, s, |w| self.lifecycle.spawn_scripted(w, who, point, pick, self.services.reborrow()));
+        // A freshly killed hero may still occupy the last factory body.
+        // Report an unsuccessful deployment and leave the bot in its queue.
+        match (result, pick) {
+            (Some(_), _) => Ok(true),
+            (None, Some(_)) => Ok(false),
+            (None, None) => Err(RuleError::NotAvailable),
+        }
+    }
+    fn pilot_craft(&self, s: &Store, who: Ref<Character>) -> Option<(u32, u32, bool)> {
+        let (slot, f) = self.w.space()?.fighters.iter().enumerate().find(|(_, f)| {
+            f.alive && f.pilot.and_then(|p| s.owner_snapshot.get(p.owner)).and_then(|o| o.character) == Some(who)
+        })?;
+        Some((slot as u32, f.generation, f.state == crate::space::flight::SpaceFlightState::Landed))
+    }
+    fn craft_class(&self, slot: u32, generation: u32) -> Option<&str> {
+        let space = self.w.space()?;
+        let craft = space.fighters.get(slot as usize).filter(|f| f.generation == generation && f.alive)?;
+        Some(&space.profiles.get(craft.profile_index)?.class_name)
+    }
+    fn command_flyer(&mut self, target: FlyerTarget<'_>, command: FlyerCommand) -> RuleResult<()> {
+        self.w.space_mut().ok_or(RuleError::NotAvailable)?.command_flyer(target, command)
+    }
+    fn command_post(&self, s: &Store, object: &ObjectHandle) -> Option<Ref<Post>> {
+        // A destructible post's name resolves to its physical building.
+        match object {
+            ObjectHandle::Post(SpawnPost::Post(r)) => Some(*r),
+            ObjectHandle::Prop(handle) => s.command_posts.posts.iter().copied().find(|&r| {
+                s.post.get(r).and_then(|p| p.building)
+                    .and_then(|b| crate::units::f3_props::building_owner(&self.w.units, s, b))
+                    .is_some_and(|owner| owner.kind == handle.kind && owner.slot == handle.slot && owner.generation == handle.generation)
+            }),
+            _ => None,
+        }
+    }
+    fn post_building(&self, s: &Store, building: Ref<Building>) -> RuleResult<ObjectHandle> {
+        let owner = crate::units::f3_props::building_owner(&self.w.units, s, building).ok_or(RuleError::NotAvailable)?;
+        self.current(s, &ObjectHandle::Prop(owner.clone()))
+    }
+    fn set_capture_region(&mut self, s: &mut Store, object: &ObjectHandle, name: &str) -> RuleResult<()> {
+        if self.current(s, object)? != *object { return Err(RuleError::StaleHandle); }
+        let reference = self.command_post(s, object).ok_or(RuleError::NotAvailable)?;
+        let map = self.w.fleet.map.as_ref().ok_or(RuleError::NotAvailable)?;
+        let capture = match map.named.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)) {
+            Some((_, built)) => Some(super::regions::from_content(built)),
+            // Add-ons use an unplaced xxx name to suspend capture until the next objective.
+            None if name.is_empty() || name.as_bytes().first_chunk::<3>().is_some_and(|s| s.eq_ignore_ascii_case(b"xxx"))
+                || name.as_bytes().last_chunk::<3>().is_some_and(|s| s.eq_ignore_ascii_case(b"xxx")) => None,
+            None => return Err(RuleError::UnknownName),
+        };
+        let post = s.post.get_mut(reference).ok_or(RuleError::StaleHandle)?;
+        if post.capture != capture {
+            post.capture = capture;
+            post.counts.clear();
+            post.contested = false;
+            post.neutralize = 0.0;
+            post.progress = 0.0;
+            post.toward = 0.0;
+            if let Some(battle) = self.w.ai.battle_mut() {
+                if let Some(index) = battle.state.population.index(PostRef::Post(reference)) {
+                    battle.state.posts.set_capture(index, post.capture.as_ref());
+                }
+            }
+        }
+        Ok(())
     }
     fn script_death_region(&mut self, name: &str, add: bool) -> RuleResult<()> {
         if !add {
@@ -224,6 +334,9 @@ impl<F: Lifecycle, H: HumanDriver> ObjectServices for Actions<'_, '_, F, H> {
     fn planning_arcs(&mut self, name: &str, blocked: bool) -> bool {
         self.w.nav_block_planning_arcs(name, blocked)
     }
+    fn flyer_path(&mut self, name: &str, enabled: bool) -> RuleResult<()> {
+        self.w.ai.flyer_paths.set(name, enabled).then_some(()).ok_or(RuleError::UnknownName)
+    }
     fn animation(&mut self, name: &str, call: crate::battle::ground_anims::AnimationCall) -> bool {
         // A map without terrain's Space battlefield's groups, else the map's own.
         self.w.world_animation_call(name, call)
@@ -248,6 +361,24 @@ impl<F: Lifecycle, H: HumanDriver> ObjectServices for Actions<'_, '_, F, H> {
     fn shields(&self,s:&Store,object:&ObjectHandle)->RuleResult<(f64,f64,f64)> { shields(self.w,s,object) }
     fn current(&self,s:&Store,object:&ObjectHandle)->RuleResult<ObjectHandle> { current(self.w,s,object) }
     fn state(&self,s:&Store,object:&ObjectHandle)->RuleResult<ObjectState> { object_state(self.w,s,object) }
+
+    fn restore_prop(&mut self, s: &mut Store, object: &ObjectHandle) -> RuleResult<()> {
+        let ObjectHandle::Prop(h) = object else { return Err(RuleError::NotAvailable) };
+        let state = self.state(s, object)?;
+        let (health, max) = state.health.ok_or(RuleError::NotAvailable)?;
+        if max != f64::INFINITY {
+            return self.change(s, object, ObjectProperty::Health(max));
+        }
+        // Kamino reopens both disabled posts and posts explicitly destroyed by
+        // KillObject. Infinity denotes an indestructible building in the map.
+        if state.alive && health == max { return Ok(()); }
+        if h.kind != F4ObjectKind::Building { return Err(RuleError::NotAvailable); }
+        let index = crate::units::f3_props::building_of_in(&self.w.units, h).ok_or(RuleError::NotAvailable)?;
+        with_store_in(self.w, s, |w| {
+            crate::units::f3_props::restore_building(w, index, self.services.reborrow());
+        });
+        Ok(())
+    }
 
     fn change(&mut self, s: &mut Store, object: &ObjectHandle, property: ObjectProperty) -> RuleResult<()> {
         if self.current(s, object)? != *object { return Err(RuleError::StaleHandle); }
@@ -290,6 +421,10 @@ impl<F: Lifecycle, H: HumanDriver> ObjectServices for Actions<'_, '_, F, H> {
             }
             ObjectHandle::Door(instance) => {
                 let ObjectProperty::Locked(locked) = property else { return Err(RuleError::NotAvailable) };
+                if let Some(doors) = self.w.battle.ground_doors.as_deref_mut() {
+                    return doors.set_locked(*instance as usize, locked, &mut self.w.collision, self.w.movement.flags_mut())
+                        .then_some(()).ok_or(RuleError::StaleHandle);
+                }
                 let id = self.w.space().and_then(|s| s.doors.iter().find(|d| d.instance == *instance as usize))
                     .ok_or(RuleError::StaleHandle)?.id;
                 self.w.space_set_door_locked(id, locked).then_some(()).ok_or(RuleError::NotAvailable)
@@ -330,7 +465,8 @@ pub(super) fn current(w:&Root, s: &Store, object: &ObjectHandle) -> RuleResult<O
             ObjectHandle::Vehicle { vehicle, .. } => Ok(ObjectHandle::Vehicle {
                 vehicle: *vehicle, life: s.vehicle.get(*vehicle).ok_or(stale)?.target_generation,
             }),
-            ObjectHandle::Door(i) if w.space().is_some_and(|s| s.doors.iter().any(|d| d.instance == *i as usize)) => Ok(object.clone()),
+            ObjectHandle::Door(i) if w.space().is_some_and(|s| s.doors.iter().any(|d| d.instance == *i as usize))
+                || w.battle.ground_doors.as_ref().is_some_and(|doors| doors.contains(*i as usize)) => Ok(object.clone()),
             ObjectHandle::Post(SpawnPost::Post(r)) if s.post.contains(*r) => Ok(object.clone()),
             ObjectHandle::Post(SpawnPost::MobilePost(r)) if s.mobile_post.contains(*r) => Ok(object.clone()),
             ObjectHandle::Flag(_) => Ok(object.clone()),
@@ -378,6 +514,26 @@ pub(super) fn object_state(w:&Root, s: &Store, object: &ObjectHandle) -> RuleRes
         };
         Ok(ObjectState { alive, team, health })
     }
+
+/// A spawn path can run right through a wall or a prop even when the floor connects
+/// to a planning hub. Check across the body rather than casting out from its centre:
+/// a plane through the centre must also be seen. Only solid soldier collision counts.
+fn spawn_intersects_wall(w: &mut Root, [x, y, z]: [f64; 3]) -> bool {
+    use crate::units::native::fixed_cast_in;
+    use bfe_content::collision::mask::SOLDIER;
+    let world = f3::collision_world_in(&w.units);
+    let r = crate::ai::nav::units::DEFAULT_RADIUS;
+    for height in [0.6, 1.25] {
+        let level = y + height;
+        if fixed_cast_in(w, world, [x - r, level, z], [1., 0., 0.], 2. * r, SOLDIER, true).is_some()
+            || fixed_cast_in(w, world, [x, level, z - r], [0., 0., 1.], 2. * r, SOLDIER, true).is_some()
+        {
+            return true;
+        }
+    }
+    // A thin tabletop can sit entirely between the two horizontal checks.
+    fixed_cast_in(w, world, [x, y + 0.6, z], [0., 1., 0.], 0.65, SOLDIER, true).is_some()
+}
 
 /// The 2005 game's spawn placement: from the spawn point a cast 10 m up (to just under a roof, else 9.9 m), then a
 /// cast 20 m down onto the nearest floor. Where a roof of any kind is within the 10 m (`roof`), this keeps the point
@@ -462,32 +618,21 @@ mod settle_tests {
     use super::settle_spawn;
 
     #[test]
-    fn a_spawn_in_a_wall_moves_to_clear_ground_on_the_same_deck() {
+    fn spawn_needs_body_clearance_even_with_an_open_floor() {
         use bfe_content::install::CollisionKernel;
-        for deck in [true, false] {
-            let mut world = crate::world::owner::World::new();
-            let vertices = [
-                0., 0., -4., 0., 3., -4., 0., 3., 4., 0., 0., 4.,
-                -4., 0., -4., 4., 0., -4., 4., 0., 4., -4., 0., 4.,
-            ];
-            let faces = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
-            let indices = if deck { &faces[..] } else { &faces[..6] };
-            let bvh = bfe_content::bvh::build(bfe_content::bvh::Positions::F32(&vertices), indices);
-            let pos = world.collision.positions(&vertices);
-            let tree = world.collision.tree(pos, indices, &bvh);
-            let collision = world.collision.world_new(tree, -1, -1);
-            crate::units::f3::f3_init_in(&mut world, collision, f64::NAN, 0);
-            let unchanged = [2., 0., 0.];
-            assert_eq!(super::clear_spawn_in(&mut world, unchanged, 0.), Some(unchanged));
-            let repaired = super::clear_spawn_in(&mut world, [0.; 3], 0.);
-            if deck {
-                let repaired = repaired.expect("clear ground near the wall");
-                assert!(repaired[0].abs() >= 0.35 && repaired[1].abs() < 1e-6);
-                assert_eq!(super::clear_spawn_in(&mut world, repaired, 0.), Some(repaired));
-            } else {
-                assert_eq!(repaired, None);
-            }
+        let mut w = crate::world::owner::World::new();
+        let verts = [0., 0., -2., 0., 0., 2., 0., 2., 2., 0., 2., -2.];
+        let indices = [0, 1, 2, 0, 2, 3];
+        let bvh = bfe_content::bvh::build(bfe_content::bvh::Positions::F32(&verts), &indices);
+        let pos = w.collision.positions(&verts);
+        let tree = w.collision.tree(pos, &indices, &bvh);
+        let world = w.collision.world_new(tree, -1, -1);
+        crate::units::f3::f3_init_in(&mut w, world, f64::NAN, 0);
+        for x in [-0.2, 0., 0.2] {
+            assert!(super::spawn_intersects_wall(&mut w, [x, 0., 0.]));
         }
+        assert!(!super::spawn_intersects_wall(&mut w, [0.6, 0., 0.]));
+        assert!(!super::spawn_intersects_wall(&mut w, [0., 2., 0.]));
     }
 
     #[test]

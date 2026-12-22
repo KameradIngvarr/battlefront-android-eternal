@@ -215,7 +215,11 @@ Patch (col, row) sits at x = col × 64 − 1024 and z = row × 64 − 1024 + 8: 
 
 `CUTS` holds `CUTR` volumes, each a list of planes (normal, d); terrain inside all of them (n·p + d < 0) is removed. The munger has already applied them: the patches under a cutter carry their own `VBUF` and `IBUF`, re-tessellated around the hole.
 
-The patch colour is baked light at half strength: the renderer doubles it. Its alpha is the second texture layer's weight. `LTEX` names the layer textures, `SCAL` gives each layer's meters per repeat (UVs are x and z over it), and `DTLX` names the detail texture. `LUMI` is 256 x 256 bytes, indexed x-major (`x * 256 + z`, in grid units from the patch origin), that darkens soldiers standing on the terrain.
+The renderer doubles the patch colour to recover baked light. Each patch's `INFO` names one to four `LTEX` slots in paint order. For a two-layer blend, byte 11 in the compact kind-20770 vertex gives the second layer's weight. Without a compact stream, the colour alpha supplies that blend. For three or four layers, bytes 15 and 11 give the first two weights. The fourth weight is the alpha of the last kind-130 pass, matched by patch-local position and zero where that sparse pass omits a vertex. The third weight fills the remainder to 255.
+
+Each prepared terrain mesh binds up to eight slots. Larger palettes split along patch boundaries. `layerSlots` maps the local indices back to `LTEX`, and `terrainBounds` keeps the same whole-map overview coordinates across draws. The mesh's `weights` file has eight bytes per vertex in local slot order. Collision retains the original patches in their original order.
+
+`SCAL` gives meters per repeat. Both renderers select world coordinates from `AXIS` (XZ, XY, YZ, ZX, YX, ZY, then the same pairs negated) and apply `ROTN` to each slot independently. BFE treats the stored angles as radians. The original game's rotation convention remains unverified. `DTLX` names the detail texture. `LUMI` is 256 x 256 bytes, indexed x-major (`x * 256 + z`, in grid units from the patch origin), that darkens soldiers standing on the terrain.
 
 ## Terrain water (`WATR`)
 
@@ -1384,6 +1388,50 @@ The gameplay fingerprint includes the map's ordered records, each
 referenced script manifest as canonical JSON, and the actual bytes of
 each distinct referenced body. A missing body is fingerprinted as missing.
 
+### Scripted asteroid fields in 2005 missions
+
+Starting with generation 22, preparation follows `FillAsteroidRegion` and
+`FillAsteroidPath` calls in mission setup. Each map packs the requested
+asteroid classes, models, collision ranges, materials and effects. The map
+does not bake their placements into the terrain. When an asteroid has no
+collision mesh, preparation uses the model's triangles. A missing class or
+model produces a diagnostic and leaves that request empty.
+
+At load time the mission selects an active region or path. A region call
+takes the region name, class and count. A path call takes the path name,
+maximum offset, class and count. Both take optional XYZ velocity maxima
+followed by XYZ minima. Missing components default to zero. Setup accepts
+at most 64 calls and 512 requested objects. Authored animated objects and
+the generated placements share the 512-object limit.
+
+The engine samples oriented boxes, cylinders and spheres in local space.
+It spaces objects along the path by approximate arc length, then applies
+an offset within the requested radius. A separate random stream for each
+request keeps later fields stable if one mesh is missing. The authority
+and client derive position and orientation from the battle clock. The
+six values in each generated `asteroidMotion` are world velocity in metres
+per second and angular velocity in radians per second.
+
+The original game's exact units, path interpolation and pool exhaustion
+rules are unverified. This implementation treats the asteroid memory pool
+as a hint and uses the requested count within the limits above. Objects
+drift freely. Destroyed objects cannot be repaired or respawned. A
+`ChildAsteroid` reference alone does not spawn fragments.
+
+### Ambient birds in 2005 missions
+
+During setup, `SetNumBirdTypes(n)` reserves up to eight slots and
+`SetBirdType(index, scale, name)` fills a slot, starting at zero. The
+scale must be positive and no greater than four. The client draws a
+flock only when the script also calls `SetBirdFlockMinHeight(y)`.
+Naboo's `nab2g_ctf` sets this lower bound to −28 metres in world coordinates.
+The client keeps the flight path above nearby terrain and rooftops as well.
+Aircraft limits, collision and game rules are unchanged.
+
+The local scene reads the resolved `birdFlock` settings and a joining client
+gets them from the same mission scripts. The eight birds use procedural
+silhouettes with moving wings. Their shape and flight pattern are approximations.
+
 ### Prepared 2005 vehicle collision and hardpoints
 
 Each map names its `vehicles/vehicles.json` and records its `vehiclePackSha256`.
@@ -1605,7 +1653,7 @@ names to PNG paths. Where enabled, preparation also encodes KTX2.
   A hint's `type` is the original `TYPE` string, including `"7"` and `"8"`. Each
   authored hint contributes one record regardless of its radius.
 - Both base and layer `instances` preserve every `{name,class,matrix,properties}` in file order. Matrices are 16 column-major floats. `placedObjects` is the live subset with `base`, `position` and optional `model`. `classes[id]` has the engine base, root-first parent names, and ordered inherited property pairs for classes placed anywhere. Unresolved class ids appear in `missingClasses`. `missingModels`, when present, counts unrepresented static model references.
-- Paths have `name`, `pathType`, `spline` and ordered `nodes` with `position`, `rotation` and optional `properties`. A 2005 path name carries its editor type in front: `type_EntityPath ` marks a flyer path (launch paths out of a hangar among them) and `type_entityformation ` a squadron formation template; the paths' own properties (class, direction, variance) are not kept. `spawns[name]` holds `[x,y,z,yaw]` nodes, with yaw in radians. `boundaryPaths` names the base paths referenced by the boundary config, retaining an unresolved FNV id as eight hex digits. A region stores `type,name,matrix,size`. A post carries its class, label, team, transform, references to paths/regions, ally count, bleed value and ordered instance properties.
+- Paths have `name`, `pathType`, `spline` and ordered `nodes` with `position`, `rotation` and optional `properties`. The editor prefixes flyer paths with `type_EntityPath ` or `entitypath ` and squadron formation templates with `type_entityformation `. Path-level `properties` retain `Name`, `Class` and `Direction` when present. Several paths can share the `Name` that a mission passes to `EnableFlyerPath`. `spawns[name]` holds `[x,y,z,yaw]` nodes, with yaw in radians. `boundaryPaths` names the base paths referenced by the boundary config, retaining an unresolved FNV id as eight hex digits. A region stores `type,name,matrix,size`. A post carries its class, label, team, transform, references to paths/regions, ally count, bleed value and ordered instance properties.
 - Lights carry a name and the authored fields when present. These include `type`, `typeCode`, `position`, `rotation`, `direction`, `color`, `range`, `cone`, `castShadow`, `castSpecular`, `static`, `region` and `texture`. `globalLights` names the two lights and stores top/bottom RGB. Individual and global colors are in 0..1. The existing `lighting` block uses 0..255.
 - `portals` holds `sectors` (name, base, height, 2D polygon points, member objects) and `portals` (name, position, rotation, width, height, optional sector1/sector2). `plan` contains hub, arc and branch counts, `hubs` (name, position, radius, slots, weightCounts, weights) and `arcs` (name, start, end, filterFlags, typeFlags, oneWay, jump, jetJump). `planningGroups` has `groupCounts`, `connectionHashes` (eight-digit FNV ids), `data` naming `planning.bin` and `blocks` with byte `offset`, compressed `size` and `unpackedSize`. The semantics of decompressed routing bytes are unknown.
 - `worldAnimations.clips[name]` has `duration` in seconds, `loop`, `localTranslation`, `positions` and `rotations`. Each key has time, a vec3 value, interpolation type and six tangent values. Position is in metres, rotation in radians, in the authored animation frame. `groups[name]` has `defaultOn`, `stopWhenControlled`, `disableHierarchies` and ordered `{clip,object}` bindings. `hierarchies` contains `{parent,children}` instance names. Bound props remain available as individual meshes.
@@ -1696,6 +1744,13 @@ carried and non-actor meshes, including explicitly requested model-only
 packages. An actor uses the existing 36-byte vertex (position, normal,
 UV, dominant joint index), file-relative indices and bind skeleton.
 Each bone stores its name, parent index (-1 at a root) and local matrix.
+
+The optional `actors/<model>.skin` file stores one byte per actor part in
+mesh order. A segment named `override_texture` in `MNAM` takes the class's
+`OverrideTexture` (1), and `override_texture2` takes `OverrideTexture2` (2).
+All other parts keep their original texture (0). Parts sharing a texture
+can have different settings. The client reads this file only for drawing.
+Older preparations still work without it.
 
 A weapon with visible saber blades has `saberHilts` in its unit's weapon
 record. Each entry names a lowercase `model` in this side's `weapons.json`,

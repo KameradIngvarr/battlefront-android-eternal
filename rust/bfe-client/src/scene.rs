@@ -59,6 +59,8 @@ pub struct MapCamera {
     flight_mode: bool,
     flight_first_person: bool,
     far_plane: f64,
+    // Authored near-scene end and fog end, kept across graphics setting changes.
+    extended_fog: Option<(f64, f64)>,
     /// How far this frame's drawn view stands above where the camera phase placed it (`draw_lifted`).
     lift: f64,
 }
@@ -122,6 +124,7 @@ impl MapCamera {
             flight_mode: false,
             flight_first_person: false,
             far_plane: 20000.0,
+            extended_fog: None,
             lift: 0.0,
         })
     }
@@ -152,6 +155,12 @@ impl MapCamera {
     pub fn set_view_range(&mut self, fade: [f64; 2], far: f64) {
         self.far_plane = far;
         set(&mut self.view, "fade", &fade);
+        if let Some((original, fog_end)) = self.extended_fog {
+            // At Maximum the near scene alone reaches past Hoth's original opaque fog.
+            // Extend the endpoint with the view, keeping the onset and short views intact.
+            let scale = (fade[1] / original).max(1.);
+            self.view.values[bfe_render::cameras::layout::shader_frame::FOG_RANGE + 1] = fog_end * scale;
+        }
         self.view.values[10] = -(far + 0.3) / (far - 0.3);
         self.view.values[14] = -0.6 * far / (far - 0.3);
     }
@@ -385,25 +394,29 @@ fn texture_capabilities(has:impl Fn(&str)->bool,renderer:&str,embedded:bool)->u3
     if bfe_render::texture_format::unpacks_bc7(renderer){capabilities|=64;}
     capabilities
 }
-/// A 2005 near ground's mean colour (0 to 1): each layer picture's mean, by that layer's
-/// weight summed over the ground's vertices (eight weight bytes a vertex, one a layer).
-/// None when there are no weights or a weighted layer's pixels cannot be read.
-fn ground_mean(textures: &bfe_content_native::textures::Library, layers: &[usize], weights: &[u8]) -> Option<[f64; 3]> {
-    let (rows, rest) = weights.as_chunks::<8>();
-    if layers.is_empty() || rows.is_empty() || !rest.is_empty() {
-        return None;
-    }
-    let mut share = [0f64; 8];
-    for row in rows {
-        for (k, w) in row.iter().enumerate() {
-            share[k] += f64::from(*w);
+/// Combine all near palettes into one reference for the far picture.
+/// Identical pictures can share the mean even when their projections differ.
+fn ground_mean<'a>(
+    textures: &bfe_content_native::textures::Library,
+    palettes: impl Iterator<Item = (&'a [usize], &'a [u8])>,
+) -> Option<[f64; 3]> {
+    let mut shares = std::collections::BTreeMap::<usize, usize>::new();
+    for (layers, weights) in palettes {
+        let (rows, []) = weights.as_chunks::<8>() else { return None };
+        let mut share = [0usize; 8];
+        for row in rows {
+            for (k, w) in row.iter().enumerate() {
+                share[k] += usize::from(*w);
+            }
+        }
+        for (&id, weight) in layers.iter().zip(share) {
+            if weight > 0 {
+                *shares.entry(id).or_default() += weight;
+            }
         }
     }
     let (mut sum, mut total) = ([0.; 3], 0.);
-    for (k, &id) in layers.iter().take(8).enumerate() {
-        if share[k] <= 0. {
-            continue;
-        }
+    for (id, weight) in shares {
         let rgba = textures.cpu_pixels(id).ok()?;
         let texels = rgba.as_chunks::<4>().0;
         if texels.is_empty() {
@@ -416,9 +429,9 @@ fn ground_mean(textures: &bfe_content_native::textures::Library, layers: &[usize
             }
         }
         for (s, m) in sum.iter_mut().zip(mean) {
-            *s += share[k] * m / (texels.len() as f64 * 255.);
+            *s += weight as f64 * m / (texels.len() as f64 * 255.);
         }
-        total += share[k];
+        total += weight as f64;
     }
     (total > 0.).then(|| sum.map(|v| v / total))
 }
@@ -570,6 +583,7 @@ pub(crate) struct Prepared {
     canopy_leaf: Option<usize>,
     lamps:crate::lamps::Lamps,
     placed: bfe_content_native::placed::Placements,
+    bird_flock: Option<bfe_content_native::placed::birds::Flock>,
     water: crate::water_host::Images,
     features: [u32; L::FEATURES_LENGTH],
     prepared_views: Option<infantry::Prepared>,
@@ -1110,12 +1124,12 @@ impl Scene {
         size: [i32; 2],
         mut load: impl FnMut() -> glow::Context,
     ) -> Result<(Self, MapCamera), String> {
-        let prepared = Self::prepare_online(root, query,TextureOptions::discover(&load(),true))?;
+        let prepared = Self::prepare_online(root, query, TextureOptions::discover(&load(), true), "")?;
         crate::loading_work::finish(Self::open_prepared(prepared, size, load))
     }
     /// The scene of a 2005 battle's content a join plays.
-    pub(crate) fn prepare_online_content(content: bfe_content_native::BattleContent, map: &str) -> Result<Prepared, String> {
-        Self::prepare_scene(content, map, None, true)
+    pub(crate) fn prepare_online_content(content: bfe_content_native::BattleContent, map: &str, audio_language: &str) -> Result<Prepared, String> {
+        Self::prepare_scene(content, map, None, true, audio_language)
     }
     /// A 2005 battle's content as a join plays it: the files its offered
     /// digest was computed from as that reading saw them (`pinned`), every
@@ -1126,20 +1140,28 @@ impl Scene {
         loader.compressed = textures.compressed;
         loader.max_texture_size = textures.max_size;
         loader.texture_capabilities = textures.capabilities;
-        let setup = Self::online_mission_setup(root, map, query, pinned.as_deref());
+        let setup = Self::online_mission_setup(root, map, query, pinned.as_deref())?;
         let mut shots = None;
+        let mut bird_flock = None;
         if let Some(setup) = setup {
+            loader.skin_requests = Some(setup.skin_requests);
+            loader.asteroid_fills = setup.asteroid_fills;
             loader.vehicle_teams = Some(bfe_content::vehicle_swbf2::TeamSetup { factions: setup.factions });
             shots = Some(setup.camera_shots);
+            bird_flock = setup.bird_flock;
+        } else {
+            // A joined battle without a verified setup cannot claim any scripted looks.
+            loader.skin_requests = Some(Vec::new());
         }
         loader.pinned = pinned;
         let mut content = loader.load_for_family(bfe_family::GameFamily::Swbf2, map, query)?;
         content.mission_camera_shots = shots;
+        content.mission_bird_flock = bird_flock;
         Ok(content)
     }
     /// Joined play reads the mission's factions and deployment shots from the files used for admission.
     fn online_mission_setup(root: &Path, map: &str, query: &str, pinned: Option<&bfe_content::files::Pinned>)
-        -> Option<bfe_sim::world::admit::mission::SceneSetup> {
+        -> Result<Option<bfe_sim::world::admit::mission::SceneSetup>, String> {
         let fields = bfe_content::mission::Query::parse(query);
         let mode = Some(fields.get("mode")).filter(|mode| !mode.is_empty()).unwrap_or(bfe_family::DEFAULT_MODE);
         let era = match fields.get("era") {
@@ -1152,13 +1174,19 @@ impl Scene {
         };
         let disk = bfe_content::files::DirFiles::from_resolved_root(root, bfe_family::GameFamily::Swbf2);
         let files = bfe_content::files::PinnedFiles::new(pinned, &disk);
-        { use bfe_content::files::Files; files.read(&format!("maps/{map}/scripts/{era}-{mode}.json"))?; }
-        bfe_sim::world::admit::mission::scene_setup(&files, &selection).ok()
+        use bfe_content::files::Files;
+        if files.read(&format!("maps/{map}/scripts/{era}-{mode}.json")).is_none() {
+            return Ok(None);
+        }
+        // A failed load would leave a joined pilot flying through a different asteroid field.
+        bfe_sim::world::admit::mission::scene_setup(&files, &selection)
+            .map(Some)
+            .map_err(|err| format!("mission setup for {map}/{era}-{mode} failed: {err}"))
     }
     /// The scene of a 2004 battle, from its query as written. A `family=` key
     /// in it names nothing: a server copies a rotation entry's side field into
     /// its query verbatim.
-    pub(crate) fn prepare_online(root: &Path, query: &str, textures:TextureOptions) -> Result<Prepared, String> {
+    pub(crate) fn prepare_online(root: &Path, query: &str, textures: TextureOptions, audio_language: &str) -> Result<Prepared, String> {
         let selection = bfe_content::mission::Query::parse(query);
         let map = if selection.get("map").is_empty() {
             "nab2"
@@ -1167,26 +1195,26 @@ impl Scene {
         };
         // A qualified selection names its family; a bare id belongs to the root.
         let (loader, map) = Loader::for_map(root, map);
-        Self::prepare_loaded(loader, map, query, textures, true)
+        Self::prepare_loaded(loader, map, query, textures, true, audio_language)
     }
     pub(crate) fn prepare_characters(root:&Path,query:&str,textures:TextureOptions,live:bool)->Result<Prepared,String>{
         let selection=bfe_content::mission::Query::parse(query);
         let map=selection.get("map").strip_prefix("swbf2/").unwrap_or(selection.get("map"));
-        Self::prepare_selected(root, bfe_content_native::GameFamily::Swbf2, map, query, textures, live)
+        Self::prepare_selected(root, bfe_content_native::GameFamily::Swbf2, map, query, textures, live, "")
     }
     pub(crate) fn prepare_selected(
         root: &Path, family: bfe_content_native::GameFamily, map: &str, query: &str,
-        textures: TextureOptions, live: bool,
+        textures: TextureOptions, live: bool, audio_language: &str,
     ) -> Result<Prepared,String> {
-        Self::prepare_loaded(Loader::from_resolved_root(root, family), map, query, textures, live)
+        Self::prepare_loaded(Loader::from_resolved_root(root, family), map, query, textures, live, audio_language)
     }
-    fn prepare_loaded(mut loader: Loader, map: &str, query: &str, textures: TextureOptions, live: bool)
+    fn prepare_loaded(mut loader: Loader, map: &str, query: &str, textures: TextureOptions, live: bool, audio_language: &str)
         -> Result<Prepared,String> {
         loader.compressed = textures.compressed;
         loader.max_texture_size = textures.max_size;
         loader.texture_capabilities = textures.capabilities;
         let family = loader.family();
-        Self::prepare_scene(loader.load_for_family(family, map, query)?, map, None, live)
+        Self::prepare_scene(loader.load_for_family(family, map, query)?, map, None, live, audio_language)
     }
     /// Open the map and active layers selected by an admitted developer mission.
     pub fn load_developer_mission(
@@ -1205,17 +1233,17 @@ impl Scene {
         resources: &bfe_sim::world::admit::mission::MissionResources,
         textures: TextureOptions,
     ) -> Result<Prepared, String> {
-        Self::prepare_scripted(root, &resources.selection.map, &resources.query, &resources.mission_json, textures, false)
+        Self::prepare_scripted(root, &resources.selection.map, &resources.query, &resources.mission_json, textures, false, "")
     }
 
     pub(crate) fn prepare_scripted(
-        root: &Path, map: &str, query: &str, mission: &str, textures: TextureOptions, live: bool,
+        root: &Path, map: &str, query: &str, mission: &str, textures: TextureOptions, live: bool, audio_language: &str,
     ) -> Result<Prepared, String> {
         let mut loader = Loader::detect(root);
         loader.compressed = textures.compressed;
         loader.max_texture_size = textures.max_size;
         loader.texture_capabilities = textures.capabilities;
-        Self::prepare_scene(loader.load_scripted_mission(map, query, mission)?, map, None, live)
+        Self::prepare_scene(loader.load_scripted_mission(map, query, mission)?, map, None, live, audio_language)
     }
     fn admit(
         content: bfe_content_native::BattleContent,
@@ -1225,7 +1253,7 @@ impl Scene {
         live: bool,
         mut load: impl FnMut() -> glow::Context,
     ) -> Result<(Self, MapCamera), String> {
-        let prepared = Self::prepare_scene(content, map, random_values, live)?;
+        let prepared = Self::prepare_scene(content, map, random_values, live, "")?;
         crate::loading_work::finish(Self::open_prepared(prepared, size, load))
     }
     fn prepare_scene(
@@ -1233,6 +1261,7 @@ impl Scene {
         map: &str,
         random_values: Option<&[f64]>,
         live: bool,
+        audio_language: &str,
     ) -> Result<Prepared, String> {
         let characters=crate::characters::assets::prepare(&mut content)?;
         let spawn_screen = content.content.battle.world.get("spawnScreen");
@@ -1406,6 +1435,7 @@ impl Scene {
         } else {
             bfe_content_native::placed::admit(&content)?
         };
+        let bird_flock = bfe_content_native::placed::birds::Flock::admit(&mut content, &mut placed)?;
         if content.attached_props.is_some() {
             let mode = if live { 1 } else if content.static_inspection { 3 } else { 0 };
             let extra = bfe_content_native::placed::admit_attached(&content, mode)?;
@@ -1475,11 +1505,11 @@ impl Scene {
         let prepared_sound = if live {
             if is_swbf2 {
                 Some(PreparedSound::Pending(
-                    crate::online::sound_data_swbf2::spawn_prepare(&content)?,
+                    crate::online::sound_data_swbf2::spawn_prepare_with_language(&content, audio_language)?,
                 ))
             } else {
                 Some(PreparedSound::Ready(
-                    crate::online::sound_data::Prepared::new(&content)?,
+                    crate::online::sound_data::Prepared::new_with_language(&content, audio_language)?,
                 ))
             }
         } else {
@@ -1548,6 +1578,8 @@ impl Scene {
                 .texture
                 .into_iter()
                 .chain(mesh.material.bump)
+                .chain(mesh.material.detail)
+                .chain(mesh.material.environment())
                 .chain(details[i])
                 .chain(layer_ids[i].iter().copied())
             {
@@ -1566,12 +1598,12 @@ impl Scene {
             let Some(mesh) = crate::static_scene::placed_part(&content, &part.model, part.source) else {
                 continue;
             };
-            if let Some(id) = mesh.material.texture {
+            for id in mesh.material.texture.into_iter().chain(mesh.material.detail).chain(mesh.material.environment()) {
                 used[id] = true;
             }
         }
         for mesh in content.models.iter().filter(|m| m.name.starts_with("sky/")) {
-            if let Some(id) = mesh.material.texture { used[id] = true; }
+            for id in mesh.material.texture.into_iter().chain(mesh.material.detail) { used[id] = true; }
         }
         if live {
             used.fill(true);
@@ -1591,6 +1623,7 @@ impl Scene {
             foliage,
             foliage_images, canopy_leaf, lamps,
             placed,
+            bird_flock,
             water,
             features,
             prepared_views,
@@ -1643,6 +1676,7 @@ impl Scene {
             foliage,
             foliage_images, canopy_leaf, lamps,
             placed,
+            bird_flock,
             water,
             features,
             prepared_views,
@@ -1799,12 +1833,20 @@ impl Scene {
             )?
         };
         if is_swbf2 {
+            if let Some(flock) = bird_flock {
+                flock.apply(&mut static_content.records, 0.);
+                static_content.bird_flock = Some(flock);
+            }
             static_content.animations = crate::world_anim::WorldAnimations::new(
                 &content.map["worldAnimations"],
                 &static_content.record_names,
                 &static_content.records,
             );
-            if !is_space {
+            // A terrain map can use a long Space-style projection while
+            // the simulation still publishes ground animation clocks.
+            if !is_space || (content.content.collision.has_terrain
+                && bfe_sim::wire::world_anim::asteroids::count(&content.content.battle) != 0)
+            {
                 static_content.ground_anims = crate::world_anim::GroundAnimView::new(
                     &content.content.battle,
                     &static_content.record_instances,
@@ -1840,9 +1882,9 @@ impl Scene {
         // A 2005 far ground's target colour: its near ground's layers (Enhanced terrain brings
         // the far picture to it in ext-world.frag).
         let far_ground_mean = if is_swbf2 && content.world.iter().any(|m| m.material.far && m.material.kind == MaterialKind::Terrain) {
-            content.world.iter().zip(&layer_ids)
-                .find(|(m, ids)| m.material.kind == MaterialKind::Terrain && !m.material.far && !ids.is_empty())
-                .and_then(|(m, ids)| ground_mean(&content.textures, ids, m.geometry.buffers.get(1).map_or(&[][..], |w| w.as_slice())))
+            ground_mean(&content.textures, content.world.iter().zip(&layer_ids)
+                .filter(|(m, ids)| m.material.kind == MaterialKind::Terrain && !m.material.far && !ids.is_empty())
+                .map(|(m, ids)| (ids.as_slice(), m.geometry.buffers.get(1).map_or(&[][..], |w| w.as_slice()))))
         } else {
             None
         };
@@ -1869,6 +1911,7 @@ impl Scene {
                         (
                             mesh.material.texture.map_or(empty, |t| textures[t]),
                             mesh.material.texture.map(|t| mirrored[t]).filter(|&m| m != u32::MAX),
+                            mesh.material.detail.map(|id| textures[id]),
                         ),
                         sky_modes[mesh_index],
                         sky_scale,
@@ -1891,6 +1934,17 @@ impl Scene {
                 .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
                 .collect::<Vec<_>>();
             let mut authored = mesh.material.record.clone();
+            // The painted GL program has a spare second-layer sampler.
+            // Use it for the adjacent far material only on empty paint rows.
+            let overview = content.world.get(mesh_index + 1).filter(|far| {
+                mesh.material.kind == MaterialKind::Terrain && !mesh.material.far
+                    && far.material.far && far.name == "far-terrain" && far.material.texture.is_some()
+                    && mesh.geometry.buffers.get(1).is_some_and(|w| w.iter().any(|&v| v != 0))
+            });
+            if let Some(far) = overview {
+                let repeat = far.material.record["lowResScale"].as_f64().filter(|v| *v > 0.).unwrap_or(1.);
+                authored["overviewRepeat"] = serde_json::json!(repeat);
+            }
             if let Some(mean) = far_ground_mean.filter(|_| mesh.material.far && mesh.material.kind == MaterialKind::Terrain) {
                 authored["groundMean"] = serde_json::json!(mean);
             }
@@ -1942,8 +1996,16 @@ impl Scene {
             }
             let mut samplers = [-1; L::SAMPLERS_LENGTH];
             samplers[L::SAMPLERS_EMPTY] = empty as i32;
-            samplers[L::SAMPLERS_LAYER1] = neutral as i32;
-            samplers[L::SAMPLERS_DETAIL] = neutral as i32;
+            samplers[L::SAMPLERS_LAYER1] = if mesh.material.kind == MaterialKind::Terrain {
+                neutral as i32
+            } else {
+                mesh.material.environment().map_or(-1, |id| textures[id] as i32)
+            };
+            samplers[L::SAMPLERS_DETAIL] = if mesh.material.kind == MaterialKind::Terrain {
+                neutral as i32
+            } else {
+                mesh.material.detail.map_or(-1, |id| textures[id] as i32)
+            };
             if let Some(id) = canopy_texture {
                 samplers[L::SAMPLERS_TREE] = id as i32;
             }
@@ -1958,6 +2020,9 @@ impl Scene {
                 if let Some(id) = layer_ids.first() {
                     samplers[L::SAMPLERS_MAP] = textures[*id] as i32;
                     samplers[L::SAMPLERS_LAYER1] = textures[*layer_ids.get(1).unwrap_or(id)] as i32;
+                }
+                if let Some(id) = overview.and_then(|far| far.material.texture) {
+                    samplers[L::SAMPLERS_LAYER1] = textures[id] as i32;
                 }
                 if let Some(id) = details[mesh_index] {
                     samplers[L::SAMPLERS_DETAIL] = textures[id] as i32;
@@ -2588,6 +2653,11 @@ impl Scene {
             for (program,key) in [(pp::COPY,"post-hud/copy"),(pp::EXTRACT,"post-hud/bloom-extract"),(pp::BLUR,"post-hud/bloom-blur"),(pp::BILINEAR,"post-hud/bilinear"),(pp::SPATIAL,"post-hud/spatial"),(pp::COMPOSITE,"post-hud/composite"),(pp::FXAA,"post-hud/fxaa"),(pp::FXAA_FAST,"post-hud/fxaa-fast"),(pp::MOTION,"post-hud/motion"),(pp::RESOLVE,"post-hud/resolve"),(pp::SHARPEN,"post-hud/sharpen"),(pp::HDR_EXTRACT,"post-hud/hdr-extract"),(pp::HDR_BLUR,"post-hud/hdr-blur")]{
                 self.bridge.r.post_chain.input[pf::PROGRAMS+program]=self.bridge.add_owned_program(key)? as f64;
             }
+        } else if self.bridge.r.post_chain.scene_grade() != [0.; 2] {
+            // The plain scene usually blits. Only its final shader is needed
+            // for brightness and contrast, with no intermediate targets.
+            self.bridge.r.post_chain.input[pf::PROGRAMS + pp::COMPOSITE] =
+                self.bridge.add_owned_program("post-hud/composite")? as f64;
         }
         let mut wanted=Vec::new();
         // The blur and bloom targets are low-frequency screen effects: their
@@ -3015,6 +3085,15 @@ impl Scene {
     pub(crate) fn present_network_timed(&mut self, receiver:&crate::online::receiver::Receiver,
         replay:&crate::online::replay::Replay, history:&crate::online::replay::History,
         camera:&mut MapCamera,dt:f64, camera_dt:f64) {
+        if let Some(flock) = &self.static_content.bird_flock {
+            flock.apply(&mut self.static_content.records, receiver.clock.shown / 60.);
+        }
+        if let Some(resources) = self.online.as_mut().filter(|_| receiver.space.is_none()) {
+            self.static_content.update_battle_animations(receiver.world_anim_clocks.as_deref(), receiver.clock.shown);
+            if let Some(view) = &self.static_content.ground_anims {
+                resources.buildings.place_ground_asteroids(&view.ground);
+            }
+        }
         (self.infantry.present)(self, receiver, replay, history, camera, dt, camera_dt);
         if let Some(resources) = &mut self.online {
             resources.rumble_feed.frame(receiver, replay, &resources.hud, dt);
@@ -3060,18 +3139,9 @@ impl Scene {
             let mut piloting = false;
             resources.hidden_crew.clear();
             if let Some(characters) = &mut self.characters {
-                characters.set_hidden_crew(&[]);
                 characters.set_chair_riders(&[]);
                 characters.set_saber_enhanced(self.saber_enhanced);
                 characters.set_arrivals(self.arrivals_enhanced);
-            }
-            // A ground battlefield's animated props (fans, spinners, swaying
-            // lamps, the bridges and gates its mission moves) stand where the
-            // battle's group clocks put them at its shown tick, so every client
-            // draws them where the server has them. Space moves
-            // its animated props from the battle's own frames below.
-            if receiver.space.is_none() {
-                self.static_content.update_battle_animations(receiver.world_anim_clocks.as_deref(), receiver.clock.shown);
             }
             // Energy materials pulse on every map: the Death Star's and
             // Kamino's, maps without terrain, as much as Utapau's.
@@ -3080,7 +3150,7 @@ impl Scene {
                 // Online: the predicted own craft or chair stands in for the
                 // replicated one.
                 let own_override = replay.space.as_ref().and_then(|s| s.override_pose.as_ref());
-                fleet.sample(history, receiver.clock.shown, camera, dt.min(8. / 60.), own_override);
+                fleet.sample(history, receiver.clock.shown, camera, dt.min(8. / 60.), own_override, None);
                 if let Some((frame, alpha)) = history.sample(receiver.clock.shown) {
                     piloting = frame.mount.is_some()
                         || own_override.is_some()
@@ -3103,7 +3173,6 @@ impl Scene {
                         }
                     }
                     if let Some(characters) = &mut self.characters {
-                        characters.set_hidden_crew(&resources.hidden_crew);
                         characters.set_chair_riders(&frame.chair_riders);
                     }
                     let mount_class = match own_override {
@@ -3124,6 +3193,9 @@ impl Scene {
             } else {
                 crate::app::bench::apply_camera(camera)
             };
+            if fixed || piloting {
+                resources.hulls.hidden = None;
+            }
             world.elements.copy_from_slice(&camera.snapshot().values[16..32]);world.invert();
             resources.first_person.enabled = resources.cameras.eye_view && !piloting && self.spectator.is_none();
             if let Some(characters) = &mut self.characters {
@@ -3165,7 +3237,7 @@ impl Scene {
                 resources.present_swbf2_arcs(
                     receiver,
                     characters,
-                    false,
+                    None,
                     dt.min(8. / 60.),
                     &world,
                     &camera.snapshot().values[..16],
@@ -3186,7 +3258,8 @@ impl Scene {
             let hud_timer = self.bridge.r.core.profile.clock();
             resources.lights.frame(dt.min(8./60.), camera.position, camera.far());
             camera.set_lights(&resources.lights.packed, resources.lights.count);
-            let mounted = resources.cameras.mounted_aim(camera).or_else(|| {
+            let classic_gunship = resources.hulls.uses_classic_gunship_reticle(receiver);
+            let mounted = resources.cameras.mounted_aim(camera, classic_gunship).or_else(|| {
                 resources
                     .space_fleet
                     .as_ref()
@@ -3199,13 +3272,13 @@ impl Scene {
                 None => resources.aim_ray(receiver, replay),
             });
             resources.hud.target(&mut self.bridge, receiver, replay, ray);
-            let reticle = mounted.or_else(||
-                resources.reticle_point(receiver, replay).map(|point| crate::online::hud::Aim { point, project_x: false }));
+            let reticle = resources.aircraft_impact_aim(receiver, replay).or(mounted).or_else(||
+                resources.reticle_point(receiver, replay).map(|point| crate::online::hud::Aim::new(point, false)));
             let fixed_y = resources.fixed_vehicle_reticle_y(receiver);
             let vehicle_y = fixed_y.or_else(|| resources.cameras.ground_reticle_y(receiver, camera));
             resources.hud.aim(&mut self.bridge, camera.snapshot(), reticle, &resources.hulls, fixed_y.is_some(), vehicle_y);
             if let Some((frame, alpha)) = receiver.space.as_ref().and_then(|s| s.sample(receiver.clock.shown)) {
-                frame.draw_lock(alpha, camera.snapshot(), &mut self.bridge);
+                frame.draw_lock(alpha, camera.snapshot(), &mut self.bridge, &mut None);
             }
             // A mission's voice-overs play from the same view the screens read, whoever made it.
             if let Some(view) = &receiver.mission_view {
@@ -3238,6 +3311,22 @@ impl Scene {
     pub fn draw(&mut self, view: &View) -> Result<(), String> {
         self.draw_selected(view, Component::All)
     }
+    /// Space in the current GL view after reserving the live draws that
+    /// follow the static scenery. Mirrors do not publish hidden casters.
+    fn static_record_limit(&self, shadows: bool) -> usize {
+        let mut available = bfe_render::instances::MAX_RECORDS;
+        if let Some(characters) = &self.characters {
+            available = available.saturating_sub(characters.visible_budget(&self.bridge));
+        }
+        if let Some(online) = &self.online {
+            if shadows {
+                available = available.saturating_sub(online.hidden_shadow_budget().0);
+            }
+            available = available.saturating_sub(online.record_budget(&self.bridge, available));
+        }
+        available
+    }
+
     fn draw_selected(&mut self, view: &View, component: Component) -> Result<(), String> {
         if self.profile_start.is_none() && self.frame.is_some() && std::env::var_os("BFE_GRAPHICS_TRACE").is_some() {
             self.bridge.r.core.start_profile();
@@ -3259,6 +3348,8 @@ impl Scene {
         set(view, "terrainShade", &[self.terrain_detail as u8 as f64]);
         set(view, "resolution", &[self.render_size[0] as f64, self.render_size[1] as f64]);
         self.bridge.frame_begin_frame();
+        // OpenGL publishes the near and distant banks separately. Cull
+        // each against the active pass even after a modern frame.
         self.bridge.r.frames.plan.facts.fill(0.);
         self.bridge.r.frames.plan.facts[f::MAIN] = 1.;
         if self.online.is_some(){self.bridge.r.frames.plan.facts[f::HUD_KINDS]=k::HUD as f64;}
@@ -3424,9 +3515,11 @@ impl Scene {
         if self.is_space && matches!(component, Component::All | Component::Props) {
             // The far band holds every ship part reaching past where the near
             // scene starts to fade, so nothing thins out to an empty sky.
+            let live = self.online.as_ref().filter(|_| component == Component::All)
+                .map_or(0, |online| online.ship_record_budget(&self.bridge, bfe_render::instances::MAX_RECORDS));
             let mut far_records = self.static_content.select_range(
                 &mut self.bridge,
-                bfe_render::instances::MAX_RECORDS,
+                bfe_render::instances::MAX_RECORDS.saturating_sub(live),
                 (self.near_band[0] - 30.).max(0.),
                 f64::INFINITY,
                 false,
@@ -3453,23 +3546,24 @@ impl Scene {
         self.bridge.r.core.input[..shader::FRAME_FLOATS].copy_from_slice(&view.values);
         let cull_timer=self.bridge.r.core.profile.clock();
         let mut records = if matches!(component, Component::All | Component::Props) {
-            let room=if component==Component::All{self.online.as_ref().map_or(0,|r|(r.record_budget()+r.hidden_shadow_budget()).min(bfe_render::instances::MAX_RECORDS))}else{0};
-            let room = self.characters.as_ref().filter(|_| component == Component::All).map_or(room, |characters| {
-                (room + characters.visible_budget(&self.bridge)).min(bfe_render::instances::MAX_RECORDS)
-            });
+            let limit = if component == Component::All {
+                self.static_record_limit(self.shadows_enabled)
+            } else {
+                bfe_render::instances::MAX_RECORDS
+            };
             if self.is_space {
                 // Every ship part the near scene reaches, so a hull hides the
                 // craft and shots behind it.
                 self.static_content.select_range(
                     &mut self.bridge,
-                    bfe_render::instances::MAX_RECORDS - room,
+                    limit,
                     0.,
                     self.near_band[1],
                     true,
                     self.static_content.portals.is_active(),
                 )
             } else {
-                self.static_content.select_limit(&mut self.bridge,bfe_render::instances::MAX_RECORDS-room)
+                self.static_content.select_limit(&mut self.bridge, limit)
             }
         } else {
             0
@@ -3602,8 +3696,13 @@ impl Scene {
                 let arms = online.cameras.arms_scale;
                 let top = 0.3 / (view.values[5] * arms);
                 let right = 0.3 / (view.values[0] * arms);
-                projection.make_perspective(-right, right, top, -top, 0.3, 10., CoordinateSystem::WebGL);
-                projection.elements[8]=view.values[8];projection.elements[9]=view.values[9];
+                if self.infantry.cockpit_active() {
+                    // Hull windows and wings can extend well beyond the arms' far plane.
+                    projection.elements.copy_from_slice(&view.values[..16]);
+                } else {
+                    projection.make_perspective(-right, right, top, -top, 0.3, 10., CoordinateSystem::WebGL);
+                    projection.elements[8]=view.values[8];projection.elements[9]=view.values[9];
+                }
                 let source=&self.online;self.lamps.instances(&mut self.bridge.r.core,view_records,true,&mut |from,to|source.as_ref().is_none_or(|online|online.lamp_visible(from,to)));
                 if let Some(native)=&mut self.temporal_motion{use bfe_render::motion as M;self.bridge.r.motion.input[M::IN_VIEW_PROJECTION..M::IN_VIEW_PROJECTION+16].copy_from_slice(&projection.elements);let dropped_view_motion = native.view(&self.bridge.r.core,&mut self.bridge.r.motion,view_records);if dropped_view_motion > 0 { self.bridge.r.instances.overflow.note_motion_drop(dropped_view_motion); }}
                 self.bridge.r.core.input[..16].copy_from_slice(&projection.elements);self.bridge.r.frames.plan.facts[f::VIEW_SHOWN]=1.;
@@ -3778,11 +3877,8 @@ impl Scene {
         self.bridge.set_far_map(texture);
         let count = self.bridge.r.effects.input[fx::IN_DRAWS] as usize;
         self.bridge.r.effects.input[fx::IN_DRAWS] = self.water.as_ref().map_or(count, |host| host.draws_before_water(count)) as f64;
-        let room = self.online.as_ref().map_or(0, |online| online.record_budget()).min(i::MAX_RECORDS);
-        let room = self.characters.as_ref().map_or(room, |characters| {
-            (room + characters.visible_budget(&self.bridge)).min(i::MAX_RECORDS)
-        });
-        let mut records = self.static_content.select_limit(&mut self.bridge, i::MAX_RECORDS - room);
+        let limit = self.static_record_limit(false);
+        let mut records = self.static_content.select_limit(&mut self.bridge, limit);
         let mut bones = self.bridge.r.core.input[i::IN_RECORDS..].chunks_exact(i::REC_STRIDE).take(records)
             .map(|row| (row[i::REC_BONE_AT] + row[i::REC_BONES]) as usize).max().unwrap_or(0);
         if let Some(online) = &mut self.online { (records, bones) = online.append(&mut self.bridge, records, bones); }
@@ -3907,10 +4003,11 @@ impl Scene {
     // list, when the eye is under the surface.
     fn water_screens(&mut self, component: Component) {
         use bfe_render::frame_plan::layout::{binding as b, kind as k, meta as m, role as r};
-        let Some(host) = self.water.as_ref().filter(|_| matches!(component, Component::All | Component::Water)) else {
-            return;
-        };
-        let (underwater, fog, time) = (host.plan.underwater, host.plan.fog, host.time());
+        let host = self.water.as_ref().filter(|_| matches!(component, Component::All | Component::Water));
+        let tint = host.filter(|h| h.plan.underwater).map(|h| h.underwater_tint());
+        let folded = self.bridge.r.post_chain.fold_underwater_tint(tint);
+        let Some(host) = host else { return };
+        let (underwater, fog, time) = (host.plan.underwater && !folded, host.plan.fog, host.time());
         for (role, active, with_fog) in [(r::UNDERWATER, underwater, false), (r::FOG, fog, true)] {
             if !active {
                 continue;
@@ -4887,7 +4984,7 @@ mod online_scene_tests {
         let root = std::env::temp_dir().join(format!("bfe-online-scene-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let textures = || TextureOptions { compressed: false, max_size: 256, capabilities: 0 };
-        let refused = |query: &str| Scene::prepare_online(&root, query, textures()).err().unwrap();
+        let refused = |query: &str| Scene::prepare_online(&root, query, textures(), "").err().unwrap();
         let released = refused("?map=kam1&side=all&ai=enhanced&seed=1");
         assert!(released.contains("kam1") && !released.contains("swbf2"), "{released}");
         assert_eq!(refused("?map=kam1&side=all&family=swbf2&ai=enhanced&seed=1"), released);

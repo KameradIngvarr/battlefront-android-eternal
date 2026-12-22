@@ -73,10 +73,20 @@ class FamilyProfile:
                 return found
         return base / self.program_name
 
+    def numbered_mission(self, map_id):
+        """A numbered 2004 battle has its own map: abc_c2 plays the abcc2 script."""
+        if self.id == SWBF1:
+            match = re.fullmatch(r"(.+)_([rcai])([0-9]+)", map_id)
+            if match:
+                return "".join(match.groups()), match[2]
+        return None
+
     def mission_pattern(self, map_id):
         if self.id == SWBF2:
-            return re.escape(map_id) + r"[cg]_[a-z0-9_]+"
-        return re.escape(map_id) + r"[a-z](_h)?"
+            return re.escape(map_id) + r"[a-z0-9]_[a-z0-9_]+"
+        variant = self.numbered_mission(map_id)
+        usual = re.escape(map_id) + r"[a-z](_h)?"
+        return f"(?:{usual}|{re.escape(variant[0])})" if variant else usual
 
     def archives(self, game):
         """The archives the front end and preparation read under game."""
@@ -315,7 +325,7 @@ def read_addon_listing(addme_script, tool=None):
     return listing
 
 
-def read_mission_manifest(mission_archive, script_name, tool=None):
+def read_mission_manifest(mission_archive, script_name, tool=None, *, present_files=None):
     """Run `bfe-script-tool manifest <mission.lvl> <script>` and return its
     parsed JSON manifest. Raises FileNotFoundError when BFE_SCRIPT_TOOL is
     not set or missing, and RuntimeError when the tool fails."""
@@ -326,8 +336,9 @@ def read_mission_manifest(mission_archive, script_name, tool=None):
         )
     prefix = script_tool_args() if tool is None else []
     try:
+        flags = ["--present-files", str(present_files)] if present_files else []
         run = subprocess.run(
-            [str(exe), *prefix, "manifest", str(mission_archive), str(script_name)],
+            [str(exe), *prefix, "manifest", *flags, str(mission_archive), str(script_name)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=RECORDER_TIMEOUT_SECONDS,
         )

@@ -74,7 +74,14 @@ pub fn spawn_points(s: &Store, post: Ref<MobilePost>, into: &mut Vec<[f64; 4]>,
     let mut matrix = Matrix4::default(); matrix.elements = v.matrix;
     let center = Vector3::new(v.center[0], v.center[1], v.center[2]);
     for &point in &p.ai.points {
-        into.push(mobile::command_spawn_point(&matrix, center, v.yaw, point, |from, direction, span| cast(from, direction, span, v.body)));
+        let mut at = mobile::command_spawn_point(&matrix, center, v.yaw, point, |from, direction, span| cast(from, direction, span, v.body));
+        // An authored offset can be below the deck. Only lift to a nearby
+        // surface, so an airborne transport keeps its intended spawn height.
+        let origin = Vector3::new(at[0], at[1] + 2.0, at[2]);
+        if let Some(hit) = cast(origin, Vector3::new(0.0, -1.0, 0.0), 2.0, v.body) {
+            at[1] = hit.y;
+        }
+        into.push(at);
     }
 }
 

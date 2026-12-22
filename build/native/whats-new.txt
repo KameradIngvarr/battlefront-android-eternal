@@ -4,5 +4,6 @@
 # The game shows them once after it updates (What's new), in the update notice, and in Options,
 # UPDATES under separate NEW and BUG FIXES headings. Lines starting with # are comments and are
 # not shown. Write them for each preview in the change that merges it; no dashes between words.
-New: The Battlefront II energy bar turns red while you are too tired to sprint, roll or jump, as in the original game
-Fixed: The Battlefront II energy bar no longer stays its normal colour when you are exhausted
+New: Battlefront II bots now check how far across they need to fly before using a jetpack to chase a target on another floor.
+New: Mods prepared for Preview 481 are ready to play. If you skipped 481, let the game refresh, then open Mods → Installed and choose Prepare Again for each mod marked Out of Date.
+Fixed: Hero Assault could crash mid-battle on Space Bespin and Bespin: Platforms in Harrisonfog’s November Remaster.

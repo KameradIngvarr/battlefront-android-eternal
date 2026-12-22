@@ -159,8 +159,17 @@ impl Guns {
             if let (Some(round), Some(class)) = (ordnance.and_then(|o| defs.combat_id(o)), defs.classes.get(weapon.owner).and_then(|c| c.registry_id)) {
                 guns.shooters[round as usize].push((class as usize, id));
             }
-            let effect = ordnance.and_then(|o| o.get("LightningEffect")).and_then(Value::as_str);
-            guns.colors[id] = effect.and_then(|name| bolts.iter().find(|(known, _, _)| known == name)).and_then(|(_, bolt, _)| bolt.color);
+            // A charged gun can name its lightning only on a charge level.
+            let caster = ordnance.into_iter().chain(
+                weapon.record.get("charges").and_then(Value::as_array).into_iter().flatten()
+                    .filter_map(|level| level.get("ordnance"))
+            ).find_map(|o| {
+                let effect = o.get("LightningEffect")?.as_str()?;
+                let cone = o.get("ConeLength").and_then(Value::as_f64).unwrap_or(30.);
+                Some((effect, cone))
+            });
+            guns.colors[id] = caster.and_then(|(name, _)| bolts.iter().find(|(known, _, _)| known.eq_ignore_ascii_case(name)))
+                .and_then(|(_, bolt, _)| bolt.color);
             // `weapon.levels[0].MaxPressedTime`.
             guns.holds[id] = weapon.record.get("MaxPressedTime").and_then(Value::as_f64).unwrap_or(0.);
             if content.content.battle.family == bfe_family::GameFamily::Swbf2 {
@@ -190,13 +199,27 @@ impl Guns {
                     }
                 }
             }
-            // The first weapon of the class whose ordnance throws lightning.
-            if let (Some(_), Some(class)) = (effect, defs.classes.get(weapon.owner).and_then(|c| c.registry_id)) {
-                let cone = ordnance.and_then(|o| o.get("ConeLength")).and_then(Value::as_f64).unwrap_or(30.);
-                guns.casters[class as usize].get_or_insert((id, cone));
+            // A hero's secondary Force power originates at the hand, never the gun.
+            if let (Some((_, cone)), Some(class)) = (caster, defs.classes.get(weapon.owner).and_then(|c| c.registry_id)) {
+                let secondary = weapon.record.get("channel").and_then(Value::as_f64) == Some(1.);
+                if content.family != bfe_family::GameFamily::Swbf2 || !secondary {
+                    guns.casters[class as usize].get_or_insert((id, cone));
+                }
             }
         }
         Ok(guns)
+    }
+
+    /// The weapon a soldier of registry `class` fires the round of wire class
+    /// `round` from, for the gun its bolt is drawn leaving: 0 (whatever he
+    /// holds) when no weapon of his class is listed for it. None for a round
+    /// past the combat registry: a 2005 deployable's (an auto turret's, a
+    /// recon droid's, numbered after the registry), which no soldier's gun
+    /// fires even though its wire owner is the soldier who placed it. Such a
+    /// bolt keeps the point the battle launched it from.
+    pub fn drawn_weapon(&self, round: usize, class: usize) -> Option<usize> {
+        let listed = self.shooters.get(round)?;
+        Some(listed.iter().find(|(c, _)| *c == class).map_or(0, |(_, w)| *w))
     }
 }
 // The world's collision as the owner asks for it: the distance to the first
@@ -450,7 +473,7 @@ impl Arcs {
     /// LightningBolt, or lacking an end, draws nothing. The Enhanced look
     /// finds its shooter and the soldier it strikes among the units listed
     /// last frame, and tests the bolt's end against `casts`.
-    pub fn receive(&mut self, receiver: &Receiver, known: impl Fn(u32, u32) -> Option<Option<[f64; 3]>>, casts: &mut Casts) {
+    pub fn receive(&mut self, receiver: &Receiver, mut known: impl FnMut(u32, u32) -> Option<Option<[f64; 3]>>, casts: &mut dyn Collision) {
         // Another battle's bolts never cross into this one.
         if self.epoch != receiver.epoch {
             self.epoch = receiver.epoch;
@@ -467,7 +490,7 @@ impl Arcs {
             if source.kind != "lightning" {
                 continue;
             }
-            let definition = source.name.and_then(|name| self.names.iter().find(|(known, _)| known == name));
+            let definition = source.name.and_then(|name| self.names.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)));
             let (Some((_, definition)), Some(from), Some(to)) = (definition, source.from, source.to) else {
                 continue;
             };
@@ -762,5 +785,27 @@ mod tests {
         assert_eq!((held.charge, held.channel, held.owner_id, held.owner_generation), (Some(0.5), Some(0), 7, 2));
         let loose: Input = serde_json::from_str(r#"{"kind":"lightning","name":"arc","from":[1,2,3],"to":null,"charge":1}"#).unwrap();
         assert_eq!((loose.to, loose.channel, loose.owner_id), (None, None, 0));
+    }
+}
+
+pub(super) fn effect_light(
+    lights: &mut super::lights::SceneLights,
+    position: [f64; 3],
+    color: [f64; 3],
+    radius: f64,
+    amount: f64,
+    flash: bool,
+) {
+    let finite = |v: f64| (v as f32).is_finite();
+    if !position.into_iter().all(finite) || !finite(radius) || radius <= 0. || !finite(amount) || amount <= 0.
+        || !color.into_iter().all(|v| v >= 0. && finite(v) && (flash || finite(v * amount)))
+        || color == [0.; 3]
+    {
+        return;
+    }
+    if flash {
+        lights.flash(position, color, radius, amount);
+    } else {
+        lights.add(position, color, radius, amount);
     }
 }

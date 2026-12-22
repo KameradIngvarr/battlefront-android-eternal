@@ -673,6 +673,7 @@ impl SlintHost {
         });
         let (pending, quit) = android_platform::install_adapter(adapter.clone())?;
         let root = GameUi::new().map_err(|e| e.to_string())?;
+        root.global::<BattleModel>().set_touch_spectator(true);
         let shared = install_shared_ui_callbacks(&root);
         let underlay: Rc<Cell<Option<(glow::Framebuffer, [i32; 2])>>> = Rc::new(Cell::new(None));
         let gl = Rc::new(gl);

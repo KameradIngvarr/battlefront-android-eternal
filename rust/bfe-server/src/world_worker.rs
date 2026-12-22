@@ -1539,32 +1539,30 @@ impl NativeWorldHost {
             bfe_family::GameFamily::split_id(id).1.to_owned()
         } else { map };
         let files = DirFiles::from_resolved_root(root, family);
+        let mut admit_options = AdmitOptions { family, ..parse_admit_options(query, &map) };
+        let scripted = if family == GameFamily::Swbf2 {
+            let fields = bfe_content::mission::Query::parse(query);
+            admit_options.map.clone_from(&map);
+            if !fields.get("mode").is_empty() { admit_options.mode = fields.get("mode").to_owned(); }
+            // Check the composed map and the multiplayer list again at load:
+            // later rotations and direct hosts can bypass initial playlist checks.
+            let era = match fields.get("era") {
+                "" => bfe_content::mission::era_of_side(&admit_options.side).unwrap_or("cw"),
+                era => era,
+            };
+            let entry = bfe_family::swbf2::Entry::from_fields(&map, Some(era), Some(&admit_options.mode))
+                .ok_or("invalid Battlefront II battle selection")?;
+            bfe_content_native::missions::hosted(root, &files, &entry)?
+        } else { false };
         let fp = fingerprint::hash_for_family(&files, family, query)?;
         let script = match family {
             GameFamily::Swbf1 => None,
             GameFamily::Swbf2 => swbf2_mission(&files, &map, query)?,
         };
-        let mut admit_options = AdmitOptions { family, ..parse_admit_options(query, &map) };
-        if family == bfe_family::GameFamily::Swbf2 {
-            let fields = bfe_content::mission::Query::parse(query);
-            admit_options.map.clone_from(&map);
-            if !fields.get("mode").is_empty() { admit_options.mode = fields.get("mode").to_owned(); }
-            // A battle with a mission (every mode of the game's own maps, not only the
-            // two opening battles' Assault) is admitted through its mission selection,
-            // so a dedicated authority runs the same script, rosters, scoring and
-            // ending as Instant Action does. Only content with no mission manifest for
-            // the battle (invented test battles) keeps the plain admission.
-            let era = match fields.get("era") {
-                "" => bfe_content::mission::era_of_side(&admit_options.side).unwrap_or("cw"),
-                era => era,
-            };
-            let manifest = format!("maps/{map}/scripts/{era}-{}.json", admit_options.mode);
-            let has_mission = { use bfe_content::files::Files; files.read(&manifest).is_some() };
-            if has_mission || matches!(admit_options.mode.as_str(), "eli" | "ass") {
-                let host = Self::load_scripted(&files, root, query, epoch, admit_options, script.as_deref(), fp, gate)?;
-                files.check_budget()?;
-                return Ok(host);
-            }
+        if scripted {
+            let host = Self::load_scripted(&files, root, query, epoch, admit_options, script.as_deref(), fp, gate)?;
+            files.check_budget()?;
+            return Ok(host);
         }
         let (defs, registry_descriptor, registry_content) =
             load_entity_registry(&files, &map, query, epoch, family)?;
@@ -1694,6 +1692,9 @@ impl NativeWorldHost {
         let DeveloperMission { options, selection, preferences } = slot;
         let context = Context::new();
         let files = DirFiles::from_resolved_root(root, selection.family);
+        let entry = bfe_family::swbf2::Entry::from_fields(&selection.map, Some(&selection.era), Some(&selection.mode))
+            .ok_or_else(|| Error::host("invalid Battlefront II battle selection"))?;
+        bfe_content_native::missions::hosted(root, &files, &entry).map_err(Error::host)?;
         let (world, resources) = context.world_network_mission_content(&files, options, selection, *preferences)?;
         let fingerprint = fingerprint::hash_for_family(&files, selection.family, &resources.query).map_err(Error::host)?;
         let descriptor = world.registry.clone();
@@ -2193,14 +2194,27 @@ impl NativeWorldHost {
         self.notices.send(self.tick, send);
     }
 
-    /// The welcome a player admitted to this battle is sent: the released
-    /// welcome, and for a 2005 battle its flight ceiling (`flightCeiling`).
+    /// A 2005 battle also tells prediction its flight ceiling and which of
+    /// the map's boxes the mission registered as landing regions.
     pub fn welcome_message(&self, info: &Value, server_id: &str, player: &PlayerWelcome) -> Value {
         let mut welcome = build_welcome_message(info, server_id, player);
         if let (Some(ceiling), Some(fields)) = (self.flight_ceiling, welcome.as_object_mut()) {
             fields.insert("flightCeiling".to_string(), json!(ceiling));
+            if let Ok(Some(indices)) = self.context.owned(|w| {
+                w.space().map(|space| space.bounds.landing_region_indices())
+            }) {
+                fields.insert("landingRegions".to_string(), json!(indices));
+            }
         }
         welcome
+    }
+
+    /// The records of this 2005 admission, shared by the signed hello and
+    /// recordings. An unavailable source has no usable record table.
+    pub(crate) fn record_table(&self) -> Option<bfe_sim::wire::revisions::Table> {
+        if !self.world_admitted || self.family != GameFamily::Swbf2 { return None; }
+        self.context.owned(|w| bfe_sim::wire::revisions::Table::for_admitted(w, self.admitted_handles.store_source))
+            .ok().flatten()
     }
 
     /// Whether the admitted battle carries a 2005 Space Assault battlefield.

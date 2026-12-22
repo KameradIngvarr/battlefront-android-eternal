@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! list <archive.lvl>
-//! manifest [--global NAME=VALUE]... [--answer NAME=VALUE]... <mission.lvl> <script>
+//! manifest [--present-files FILE] [--global NAME=VALUE]... [--answer NAME=VALUE]... <mission.lvl> <script>
 //! globals <archive.lvl> <script> <NAME>...
 //! addon <addme.script>
 //! ```
@@ -31,10 +31,205 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  bfe-script-tool list <archive.lvl>");
     eprintln!(
-        "  bfe-script-tool manifest [--global NAME=VALUE]... [--answer NAME=VALUE]... <mission.lvl> <script>"
+        "  bfe-script-tool manifest [--present-files FILE] [--preload SCRIPT]... [--global NAME=VALUE]... [--answer NAME=VALUE]... <mission.lvl> <script>"
     );
-    eprintln!("  bfe-script-tool globals <archive.lvl> <script> <NAME>...");
-    eprintln!("  bfe-script-tool addon <addme.script>");
+    eprintln!(
+        "  bfe-script-tool globals [--preload SCRIPT]... [--global NAME=VALUE]... [--answer NAME=VALUE]... <archive.lvl> <script> <NAME>..."
+    );
+    eprintln!(
+        "  bfe-script-tool addon [--global NAME=VALUE]... [--answer NAME=VALUE]... <addme.script>"
+    );
+    eprintln!("  bfe-script-tool userscripts <spec.json>");
+}
+
+fn parse_recorder_flags(args: &[String]) -> Result<(RecorderOptions, Vec<String>), String> {
+    let mut options = RecorderOptions::default();
+    let mut positional = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--present-files" => {
+                let path = it.next().ok_or("`--present-files` expects a JSON file list")?;
+                let files: Vec<String> = serde_json::from_slice(&read_bounded_file(path, 16 * 1024 * 1024)?)
+                    .map_err(|e| format!("invalid file list '{path}': {e}"))?;
+                options.present_files = Some(files.iter().map(|p| crate::recorder::user_scripts::normalize_game_path(p)).collect());
+            }
+            "--global" | "--answer" => {
+                let spec = it
+                    .next()
+                    .ok_or_else(|| format!("`{a}` expects NAME=VALUE"))?;
+                let (name, value) = parse_answer(spec)?;
+                options.answers.push(if a == "--global" {
+                    ProfileAnswer::Global { name, value }
+                } else {
+                    ProfileAnswer::Call { name, value }
+                });
+            }
+            "--preload" => {
+                let script = it
+                    .next()
+                    .ok_or_else(|| "`--preload` expects a script name".to_string())?;
+                if script.is_empty() {
+                    return Err("empty script name in `--preload`".to_string());
+                }
+                options.preload_scripts.push(script.clone());
+            }
+            _ => positional.push(a.clone()),
+        }
+    }
+    Ok((options, positional))
+}
+
+/// `userscripts`: each mission's setup replayed with the user scripts, once per configuration
+/// of files present (see `recorder::user_scripts`).
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UserScriptsSpec {
+    user_scripts: Vec<UserScriptSpec>,
+    /// Game files visible in every configuration. Each choice adds its own flag files.
+    #[serde(default)]
+    present: Vec<String>,
+    #[serde(default)]
+    record: Vec<String>,
+    missions: Vec<UserScriptsMission>,
+    configurations: Vec<UserScriptsConfiguration>,
+}
+
+#[derive(serde::Deserialize)]
+struct UserScriptSpec {
+    archive: String,
+    script: String,
+}
+
+#[derive(serde::Deserialize)]
+struct UserScriptsMission {
+    id: String,
+    archive: String,
+    script: String,
+    #[serde(default)]
+    campaign: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct UserScriptsConfiguration {
+    id: String,
+    #[serde(default)]
+    present: Vec<String>,
+}
+
+/// The most replays one `userscripts` spec asks for (missions times configurations).
+const MAX_USER_SCRIPT_RUNS: usize = 100_000;
+/// The most `userscripts` prints for one spec, all runs together.
+const MAX_USER_SCRIPTS_OUTPUT: usize = 256 * 1024 * 1024;
+
+/// Refuses a spec asking for more replays than [`MAX_USER_SCRIPT_RUNS`].
+fn user_script_runs(missions: usize, configurations: usize) -> Result<usize, String> {
+    match missions.checked_mul(configurations) {
+        Some(runs) if runs <= MAX_USER_SCRIPT_RUNS => Ok(runs),
+        _ => Err(format!(
+            "the spec asks for {missions} missions by {configurations} configurations, more than {MAX_USER_SCRIPT_RUNS} replays"
+        )),
+    }
+}
+
+/// Prints `{"runs": [...]}`: per mission and configuration, the replay's manifest, `"same"`
+/// naming the mission's first configuration when its calls are the same, or `"error"`. At most
+/// [`MAX_USER_SCRIPT_RUNS`] replays and [`MAX_USER_SCRIPTS_OUTPUT`] bytes, else nothing is printed.
+fn run_user_scripts(spec_path: &str) -> Result<(), String> {
+    use crate::recorder::user_scripts::{
+        normalize_game_path, replay_host_functions, replay_with_user_scripts, ReplayOptions, UserScript,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let archive_limits = ArchiveLimits::default();
+    let recorder_limits = RecorderLimits::default();
+    let spec: UserScriptsSpec = serde_json::from_slice(&read_bounded_file(spec_path, 16 * 1024 * 1024)?)
+        .map_err(|e| format!("invalid spec '{spec_path}': {e}"))?;
+    user_script_runs(spec.missions.len(), spec.configurations.len())?;
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for path in spec
+        .user_scripts
+        .iter()
+        .map(|u| &u.archive)
+        .chain(spec.missions.iter().map(|m| &m.archive))
+    {
+        if !files.contains_key(path) {
+            files.insert(path.clone(), read_bounded_file(path, archive_limits.max_input_bytes)?);
+        }
+    }
+    let mut archives = BTreeMap::new();
+    for (path, data) in &files {
+        let archive = ScriptArchive::parse_with_limits(data, archive_limits)
+            .map_err(|e| format!("failed to parse '{path}': {e}"))?;
+        archives.insert(path.clone(), archive);
+    }
+    let users: Vec<UserScript<'_>> = spec
+        .user_scripts
+        .iter()
+        .map(|u| UserScript { archive: &archives[&u.archive], script: u.script.clone() })
+        .collect();
+    let recorder = RecorderOptions::default();
+    let user_archives: Vec<&ScriptArchive<'_>> = users.iter().map(|u| u.archive).collect();
+    // Every call of a host function the user scripts name is recorded, with those asked for.
+    let mut record: BTreeSet<String> = replay_host_functions(&user_archives, &recorder);
+    record.extend(spec.record.iter().cloned());
+    let present: BTreeSet<_> = spec.present.iter().map(|p| normalize_game_path(p)).collect();
+    let limit = recorder_limits.max_output_bytes;
+    let mut out = String::from("{\"runs\": [");
+    let mut first_run = true;
+    let mut scans: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for mission in &spec.missions {
+        let archive = &archives[&mission.archive];
+        let host_functions = scans.entry(mission.archive.as_str()).or_insert_with(|| {
+            let mut scanned = user_archives.clone();
+            scanned.push(archive);
+            replay_host_functions(&scanned, &recorder)
+        });
+        let mut first: Option<(String, Vec<crate::recorder::RecordedCall>)> = None;
+        for configuration in &spec.configurations {
+            let mut options = ReplayOptions {
+                present_files: present.clone(),
+                campaign: mission.campaign,
+                record: record.clone(),
+            };
+            options.present_files.extend(configuration.present.iter().map(|p| normalize_game_path(p)));
+            let mut entry = format!(
+                "{{\"mission\": {}, \"configuration\": {}, ",
+                serde_json::Value::String(mission.id.clone()),
+                serde_json::Value::String(configuration.id.clone())
+            );
+            match replay_with_user_scripts(archive, &mission.script, &users, host_functions, &options, &recorder) {
+                Ok(manifest) => match &first {
+                    Some((id, calls)) if *calls == manifest.calls => {
+                        entry.push_str(&format!("\"same\": {}}}", serde_json::Value::String(id.clone())));
+                    }
+                    _ => {
+                        let json = manifest
+                            .to_json_pretty_bounded(limit)
+                            .map_err(|e| format!("failed to serialize '{}': {e}", mission.id))?;
+                        entry.push_str(&format!("\"manifest\": {json}}}"));
+                        if first.is_none() {
+                            first = Some((configuration.id.clone(), manifest.calls));
+                        }
+                    }
+                },
+                Err(e) => {
+                    entry.push_str(&format!("\"error\": {}}}", serde_json::Value::String(e.to_string())));
+                }
+            }
+            if out.len().saturating_add(entry.len()) > MAX_USER_SCRIPTS_OUTPUT {
+                return Err(format!("the replays print more than {MAX_USER_SCRIPTS_OUTPUT} bytes"));
+            }
+            if !first_run {
+                out.push_str(",\n");
+            }
+            first_run = false;
+            out.push_str(&entry);
+        }
+    }
+    out.push_str("]}\n");
+    print!("{out}");
+    Ok(())
 }
 
 /// The shell's lists an add-on's `addme` script appends its maps to.

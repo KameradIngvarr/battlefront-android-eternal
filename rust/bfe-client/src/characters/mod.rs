@@ -1,8 +1,10 @@
 //! Live Battlefront II characters, sampled from the battle's published unit records.
+mod addon;
 pub(crate) mod assets;
 mod body;
 pub(crate) mod cloth;
 mod drape;
+mod environment;
 pub(crate) mod highlight;
 pub(crate) mod near;
 mod network;
@@ -271,10 +273,20 @@ struct Model {
     aim_bones: [Option<usize>; 5],
     /// Ends with one skinned rest-shape row per cloth piece.
     body: Vec<Row>,
+    addon: Option<addon::Mount>,
     /// The cloth pieces and their rows for the moving surface.
     cloth: Vec<cloth::Piece>,
     cloth_rows: Vec<Row>,
     weapons: Vec<Weapon>,
+}
+impl Model {
+    fn body_parts(&self) -> usize {
+        self.body.len() + self.addon.as_ref().map_or(0, |a| a.rows.len())
+    }
+
+    fn weapon_index(&self, registry: usize) -> Option<usize> {
+        self.weapons.iter().position(|w| registry != 0 && w.registry == registry)
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WeaponPose {
@@ -379,9 +391,10 @@ impl Slot {
     }
     /// Where the soldier stands: its seat's place when seated.
     fn feet(&self, state: &State) -> [f64; 3] {
-        match (state.seat, self.seat) {
-            (Some(_), Some(seat)) => [seat.frame.elements[12], seat.frame.elements[13], seat.frame.elements[14]],
-            _ => state.position,
+        // A remote terminal has a placed chair but no vehicle seat lease.
+        match self.seat {
+            Some(seat) => [seat.frame.elements[12], seat.frame.elements[13], seat.frame.elements[14]],
+            None => state.position,
         }
     }
     fn place(&mut self, model: &Model, shown: f64, pose: &mut bfe_content_native::animation2::player::Pose<'_>) -> Matrix4 {
@@ -475,6 +488,7 @@ fn material_row(
     row[draw::REC_FLAGS] = (8
         | if material.double_sided { 2 } else { 0 }
         | if material.cutout { 4 } else { 0 }) as f64;
+    crate::static_scene::model_uv_row(&mut row, &material, textures);
     if let Some(id) = material.bump {
         row[draw::REC_BUMP] = (textures[id] + 1) as f64;
     }
@@ -645,6 +659,7 @@ impl Characters {
                 head,
                 aim_bones,
                 body,
+                addon: m.addon.map(|a| a.register(bridge, textures)).transpose()?,
                 cloth: m.cloth,
                 cloth_rows,
                 weapons,
@@ -698,6 +713,7 @@ impl Characters {
                 head,
                 aim_bones,
                 body: Vec::new(),
+                addon: None,
                 cloth: m.cloth,
                 cloth_rows: Vec::new(),
                 weapons,
@@ -809,10 +825,6 @@ impl Characters {
         self.ribbons.enhanced = enhanced;
         self.preview.saber_enhanced = enhanced;
     }
-    pub fn set_hidden_crew(&mut self, crew: &[(u32, u32)]) {
-        self.hidden_crew.clear();
-        self.hidden_crew.extend_from_slice(crew);
-    }
     /// The soldiers working an exposed remote turret chair this frame.
     pub(crate) fn set_chair_riders(&mut self, riders: &[crate::local::space::ChairRider]) {
         self.chair_riders.clear();
@@ -848,7 +860,7 @@ impl Characters {
                 }
                 let state = body_state.unwrap_or_else(|| s.actor.state_at(shown));
                 let mut records = if body_state.is_some() {
-                    model.body.len()
+                    model.body_parts()
                 } else {
                     0
                 };
@@ -887,7 +899,7 @@ impl Characters {
     pub fn max_bones(&self) -> usize {
         self.models
             .iter()
-            .map(|m| m.class.animation.rig.mesh_joints)
+            .map(|m| m.class.animation.rig.mesh_joints.max(m.addon.as_ref().map_or(0, addon::Mount::count)))
             .max()
             .unwrap_or(1)
     }
@@ -1042,18 +1054,20 @@ impl Characters {
         // soldier from the records at one clock, as released.
         let predicted = replay
             .filter(|_| receiver.control_family == bfe_family::GameFamily::Swbf2 && receiver.infantry_view.is_none())
-            .and_then(|replay| Some((replay.body.as_ref()?, replay.predicted_ticks()?, replay.shots.len(), replay.smoother.offset)));
+            .and_then(|replay| Some((replay.body.as_ref()?, replay.predicted_ticks()?, replay.smoother.offset)));
         let own_life = (receiver.own.id as u32, receiver.own.generation as u32);
         let in_prediction = replay.is_some_and(|_| receiver.control_family == bfe_family::GameFamily::Swbf2 && receiver.infantry_view.is_none());
         self.ahead = in_prediction.then(|| network::Ahead::frame(self.ahead, receiver.epoch, own_life, receiver.own.tick, receiver.clock.shown,
-            predicted.map(|(_, (tick, displayed), rounds, _)| network::Predicted { tick, displayed, root: Matrix4::default(), rounds, reloading: false }))).flatten();
-        // A local 2005 battle draws his body from the world's ticks but his
-        // shots from his own trigger (`Replay::present_local`): his gun fires
-        // at those, on the clock his soldier is drawn at, and the world's word
-        // of the same rounds is not played a second time.
-        let local_shots = replay
-            .filter(|replay| receiver.infantry_view.is_some() && replay.shots_ahead())
-            .map(|replay| replay.shots.iter().map(|shot| shot.button).collect::<Vec<_>>());
+            predicted.map(|(_, (tick, displayed), _)| network::Predicted { tick, displayed, root: Matrix4::default() }))).flatten();
+        // Share the shot policy with muzzle flashes and sounds. In particular,
+        // an arc caster is an emitter: the world supplies its release even
+        // when the client is replaying other weapons on the same soldier.
+        let shots = replay.filter(|r| receiver.control_family == bfe_family::GameFamily::Swbf2 && r.shots_ahead()).zip(resources)
+            .map(|(replay, resources)| {
+                let guns = resources.shot_weapons();
+                network::ShotReplay { rounds: &replay.shots, ids: &guns.ids, ahead: &guns.ahead }
+            })
+            .unwrap_or_default();
         // Where the camera follows him: the prediction and its smoothing offset.
         let (ahead_body, ahead_offset) = (predicted.map(|(body, ..)| body), predicted.map_or([0.; 3], |(.., offset)| offset));
         for s in &mut self.slots {
@@ -1120,6 +1134,11 @@ impl Characters {
             self.lease((row[r::ID] as u32, row[r::GENERATION] as u32), model);
         }
         for field in receiver.publications.iter() {
+            if let Some((life, awarded)) = field.awarded_hero() {
+                if let Some(&i) = self.leases.get(&life) {
+                    self.slots[i].clocks.awarded_hero = awarded;
+                }
+            }
             if let Some((life, display)) = network::hero_display(field) {
                 if let Some(&i) = self.leases.get(&life) {
                     let clocks = &mut self.slots[i].clocks;
@@ -1146,56 +1165,17 @@ impl Characters {
                     self.slots[i].clocks.contact_impact(tick, dir);
                 }
             }
-            if let Some(e) = network::action_event(field) {
-                // The own soldier ahead fires from his prediction's rounds. His
-                // prediction counts the round a throw lets go of, not the press
-                // that starts the throw, so the server's word of the press is kept.
-                let fired = matches!(e.action, Action::Fire | Action::FireSecondary | Action::FireSecondary2);
-                if fired && !e.prepare && self.ahead.is_some_and(|ahead| ahead.id == e.owner) {
-                    continue;
+            if let Some(mut e) = network::action_event(field) {
+                let Some(&i) = self.leases.get(&e.owner) else { continue };
+                let slot = &mut self.slots[i];
+                let model = &self.models[slot.model];
+                let weapon = model.weapon_index(e.weapon_id);
+                let predicted = e.owner == own_life && shots.predicts(e.weapon_id);
+                if let Some(ahead) = self.ahead.filter(|a| a.id == e.owner && e.shot) {
+                    // A world-only round must begin on the clock used by the body.
+                    e.tick = ahead.newest(f64::from(e.tick));
                 }
-                if fired && !e.prepare && local_shots.is_some() && e.owner == own_life {
-                    continue;
-                }
-                if let Some(&i) = self.leases.get(&e.owner) {
-                    if e.prepare {
-                        self.slots[i].clocks.throw_pressed(e.tick);
-                        continue;
-                    }
-                    let model = &self.models[self.slots[i].model];
-                    let action = if e.action == Action::Fire && e.weapon_id != 0 {
-                        if let Some(w_idx) = model
-                            .weapons
-                            .iter()
-                            .position(|w| w.registry == e.weapon_id)
-                        {
-                            let tables = &model.class.tables;
-                            if tables.offhand_weapon(w_idx) {
-                                // InstantPlayFireAnim offhand guns already began at trigger press
-                                // through PowerFrame, and a thrown weapon at its press; do not
-                                // restart them on round release.
-                                if tables.instant_anim(w_idx) || self.slots[i].clocks.throwing(e.tick) {
-                                    None
-                                } else if tables.fire_anim(w_idx) == 1 {
-                                    Some(Action::FireSecondary2)
-                                } else {
-                                    Some(Action::FireSecondary)
-                                }
-                            } else {
-                                Some(Action::Fire)
-                            }
-                        } else if e.channel == 1 {
-                            Some(Action::FireSecondary)
-                        } else {
-                            Some(Action::Fire)
-                        }
-                    } else {
-                        Some(e.action)
-                    };
-                    if let Some(action) = action {
-                        self.slots[i].clocks.event(action, e.tick);
-                    }
-                }
+                slot.clocks.published(e, &model.class, weapon, predicted);
             }
         }
         for row in receiver
@@ -1227,24 +1207,24 @@ impl Characters {
                 None => row[r::TICK],
             };
             let record_tick = time as u32;
+            let model = &self.models[slot.model];
+            let held = row[r::WEAPON] as usize;
+            let weapon = model.weapon_index(held).unwrap_or(0);
+            if own {
+                // A render frame can fire between two publications of the same
+                // body tick. Record it before the duplicate pose is skipped.
+                shots.apply(
+                    &mut slot.clocks,
+                    &model.class,
+                    |id| model.weapon_index(id),
+                    row,
+                    record_tick.max(snapshot_tick),
+                    ahead.is_some(),
+                );
+            }
             let Some(tick) = slot.clocks.sample_tick(row, record_tick, snapshot_tick) else {
                 continue;
             };
-            if let Some(buttons) = local_shots.as_ref().filter(|_| own) {
-                slot.clocks.fired_elsewhere(row[r::FIRE_COUNTER]);
-                for &button in buttons {
-                    // A thrown round is the throw already playing from its press.
-                    if !slot.clocks.throwing(tick) {
-                        slot.clocks.event(if button == 1 { Action::FireSecondary } else { Action::Fire }, tick);
-                    }
-                }
-            }
-            let model = &self.models[slot.model];
-            let weapon = model
-                .weapons
-                .iter()
-                .position(|w| w.registry == row[r::WEAPON] as usize)
-                .unwrap_or(0);
             let local = receiver.infantry.filter(|s| s.id == id.0 && s.generation == row[r::GENERATION]);
             let ahead_swbf2 = if local.is_none() && ahead.is_some() {
                 replay.and_then(|r| r.swbf2_state())
@@ -1261,7 +1241,13 @@ impl Characters {
             } else if let Some(swbf2) = ahead_swbf2 {
                 slot.clocks.note_jump_count(swbf2.jump_count, tick, row[r::STATE] as u8);
             }
-            let mut state = slot.clocks.state(row, tick, weapon, &model.class);
+            // Damage and melee records keep world time even when prediction
+            // has put the player's animation clock several ticks ahead.
+            let world_tick = snapshot_tick.max(if own { receiver.own.tick as u32 } else { row[r::TICK] as u32 });
+            if let Some(contacts) = receiver.contacts.as_deref() {
+                slot.clocks.local_contacts(contacts.since(0), row, world_tick);
+            }
+            let mut state = slot.clocks.state_at(row, tick, world_tick, weapon, &model.class);
             // Stances without alert rows stay relaxed at all times. Ordinary weapons hold the
             // player's own soldier alert only in the eye view; in the chase view everyone
             // relaxes 2.5 s plus the weapon's shot delay after their last round.
@@ -1304,8 +1290,7 @@ impl Characters {
                     state.roll_seconds = Some(local.roll_seconds);
                 }
                 state.combo = local.combo.map(usize::from);
-                // A combo row plays on its own clip clock; `elapsed` stays the clock of the
-                // presenter's action (a hit flinch or a death) and of nothing else.
+                // A combo row plays on its own clip clock. Hits and death keep theirs.
                 if state.combo.is_some() { state.anim_time = local.anim_time; state.blades_off = local.blades_off; state.swing_turn = local.swing_turn; }
                 if let Some((clip,time)) = local.saber.and_then(|s| s.reaction) {
                     state.contact_clip = Some(clip);
@@ -1324,24 +1309,6 @@ impl Characters {
                 network::published_combo(&mut state, &pose);
                 if state.contact_clip.is_none() {
                     state.anim_time = slot.clocks.swing.time(&pose, state.tick, state.anim_time);
-                }
-            }
-            if let Some(contacts) = receiver.contacts.as_deref() {
-                use bfe_sim::units::infantry::contact::Outcome;
-                use bfe_sim::combat::combo::DeflectDirection as D;
-                use bfe_content_native::animation2::state::{Action,Direction};
-                if let Some(e) = contacts.since(0).filter(|e| e.target.slot == id.0 &&
-                    e.target.generation == id.1 && e.tick <= tick && e.outcome == Outcome::Hit).last() {
-                    if matches!(state.action,Action::Hit | Action::Death) {
-                        state.impact = Some(match e.direction {
-                            D::Left | D::FrontLeft => Direction::Left, D::Right | D::FrontRight => Direction::Right,
-                            D::Back => Direction::Backward, D::Forward => Direction::Forward,
-                        });
-                    }
-                }
-            } else if matches!(state.action, Action::Hit | Action::Death) {
-                if let Some(dir) = slot.clocks.recent_contact_direction(tick) {
-                    state.impact = Some(dir);
                 }
             }
             let mut choked_active = false;
@@ -1460,13 +1427,8 @@ impl Characters {
             if !choked_active {
                 slot.clocks.choke_elapsed(None, tick);
             }
-            if let Some((clip, time)) = state
-                .seat
-                .and_then(|id| rider::seat(resources?, id))
-                .and_then(|seat| seat.pose(&model.class))
-            {
-                state.seat_clip = Some(clip);
-                state.seat_time = time;
+            if let Some(seat) = state.seat.and_then(|id| rider::seat(resources?, id)) {
+                seat.pose(&model.class, &mut state, &mut slot.clocks.rider_heading);
             } else if state.seat.is_none() && state.action != Action::Death {
                 if let Some(clip) = self.chair_riders.iter().find(|r| r.0 == id)
                     .and_then(|r| rider::chair_clip(&model.class, &self.chairs[r.2].pose))
@@ -1499,8 +1461,19 @@ impl Characters {
         }
         self.shown = receiver.clock.shown;
         let chairs = &self.chair_riders;
-        for slot in self.slots.iter_mut().filter(|s| s.id.is_some()) {
+        // Visibility follows the displayed seat on every camera change. Keep
+        // sampling its pose so chase view can show it again on the same tick.
+        self.hidden_crew.clear();
+        if let Some(resources) = resources {
+            self.hidden_crew.extend_from_slice(&resources.hidden_crew);
+        }
+        let cockpit = resources.map(|r| r.hulls.cockpit()).unwrap_or_default();
+        for slot in &mut self.slots {
+            let Some(id) = slot.id else { continue };
             let displayed = slot.actor.state_at(clock_of(self.ahead, self.shown, slot.id));
+            if cockpit.hides(displayed.seat) {
+                self.hidden_crew.push(id);
+            }
             slot.seat = displayed
                 .seat
                 .and_then(|id| rider::seat(resources?, id))
@@ -1534,6 +1507,9 @@ impl Characters {
         let s = &self.slots[i];
         (s.id == Some(id)).then(|| self.models[s.model].registry)
     }
+    pub(crate) fn body_hidden(&self, id: (u32, u32)) -> bool {
+        self.hidden_own == Some(id) || self.hidden_crew.contains(&id) || self.blown.contains(&id)
+    }
     pub(crate) fn weapon_fire_matrix(
         &mut self,
         id: (u32, u32),
@@ -1549,7 +1525,7 @@ impl Characters {
         }
         let shown = clock_of(self.ahead, self.shown, self.slots[i].id);
         let state = self.slots[i].actor.state_at(shown);
-        if state.action == Action::Death || state.seat.is_some() {
+        if state.action == Action::Death || state.seat.is_some() || self.slots[i].seat.is_some() {
             return None;
         }
         let m_idx = self.slots[i].model;
@@ -1639,12 +1615,7 @@ impl Characters {
             return None;
         }
         let state = s.actor.state_at(clock_of(self.ahead, self.shown, s.id));
-        if let Some(seat) = s.seat.filter(|_| state.seat.is_some()) {
-            let e = &seat.frame.elements;
-            Some([e[12], e[13], e[14]])
-        } else {
-            Some(state.position)
-        }
+        Some(s.feet(&state))
     }
     /// How far below where the simulation has him the soldier is drawn now (metres, never positive): non-zero only
     /// while his jump's take-off holds him on the ground he left. The player's drawn view follows it.
@@ -1785,10 +1756,13 @@ impl Characters {
     }
     pub(crate) fn list_for_arcs(
         &mut self,
-        own: (u32, u32),
+        receiver: &Receiver,
+        guns: &crate::online::lightning::Guns,
+        arms: Option<&crate::online::first_person2::Views>,
         cone_of: impl Fn(usize) -> Option<f64>,
         arcs: &mut crate::online::lightning::Arcs,
     ) {
+        let own = (receiver.own.id as u32, receiver.own.generation as u32);
         for i in 0..self.slots.len() {
             let Some(id) = self.slots[i].id else {
                 continue;
@@ -1800,44 +1774,42 @@ impl Characters {
             }
             let state = self.slots[i].actor.state_at(clock_of(self.ahead, self.shown, self.slots[i].id));
             let dead = state.action == Action::Death;
-            let mounted = state.seat.is_some();
-            let root = if let Some(seat) = self.slots[i].seat.filter(|_| mounted) {
-                let e = &seat.frame.elements;
-                [e[12], e[13], e[14]]
-            } else {
-                state.position
-            };
-            let cone = cone_of(self.models[m_idx].registry);
-            let hand = (!dead && !mounted && cone.is_some()).then(|| {
-                let joint = self.models[m_idx]
-                    .bone_l_hand
-                    .or(self.models[m_idx].bone_ribcage);
-                if let Some(joint) = joint {
-                    self.place_slot(i);
-                    let joints = self.models[m_idx].class.animation.rig.joints.len();
-                    let pose = self.poses.slot(i, joints);
-                    let e = &pose.world[joint].elements;
-                    [e[12], e[13], e[14]]
-                } else {
-                    [root[0], root[1] + 1.35, root[2]]
+            let mounted = state.seat.is_some() || self.slots[i].seat.is_some();
+            let root = self.slots[i].feet(&state);
+            let class = self.models[m_idx].registry;
+            let caster = guns.casters.get(class).copied().flatten();
+            let cone = caster.map(|(_, length)| length).or_else(|| cone_of(class));
+            let muzzle = match caster {
+                _ if dead || mounted || cone.is_none() => None,
+                Some((weapon, _)) if id == own && arms.is_some_and(|a| a.is_visible()) => {
+                    arms.and_then(|a| a.fire_point_world(weapon))
                 }
-            });
+                Some((weapon, _)) => self.weapon_fire_point_world(id, weapon, guns.muzzles[weapon]),
+                None => self.hand_world(id),
+            };
+            let charge = caster.and_then(|(weapon, _)| {
+                let row = receiver.record(k::SOLDIER, id.0.into(), id.1.into())?;
+                (row[r::WEAPON] as usize == weapon && guns.holds[weapon] > 0.)
+                    .then_some(row[r::CHARGE] / 63.)
+            }).unwrap_or(0.);
+            let hidden = self.hidden_own == Some(id) || self.hidden_crew.contains(&id) || self.blown.contains(&id)
+                || (mounted && (state.seat_clip.is_none() || self.slots[i].seat.is_none()));
             let facts = crate::online::lightning::Unit {
-                generation: id.1 as f64,
+                generation: id.1.into(),
                 dead,
                 mounted,
                 walker: false,
-                first_person: false,
+                first_person: id == own && self.hidden_own == Some(id),
                 own: id == own,
-                shown: self.hidden_own != Some(id),
+                shown: !hidden,
                 root,
-                origin: hand,
-                muzzle: hand,
-                current_muzzle: hand,
+                origin: muzzle,
+                muzzle,
+                current_muzzle: muzzle,
                 cone,
-                color: None,
-                charging: false,
-                pressed: 0.,
+                color: caster.and_then(|(weapon, _)| guns.colors[weapon]),
+                charging: charge > 0. && muzzle.is_some(),
+                pressed: charge,
                 max_pressed: 1.,
                 shield: None,
             };
@@ -1853,13 +1825,8 @@ impl Characters {
             let m = &self.models[self.slots[i].model];
             let joints = m.class.animation.rig.joints.len();
             let pose = self.poses.slot(i, joints);
-            arcs.pose(i, &m.bone_names, |bone| {
-                pose.world
-                    .get(bone)
-                    .map_or([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.], |w| {
-                        w.elements
-                    })
-            });
+            let names = &m.bone_names[..joints.min(m.bone_names.len())];
+            arcs.pose(i, names, |bone| pose.world[bone].elements);
         }
     }
     pub fn own_clip(
@@ -1957,7 +1924,8 @@ impl Characters {
             let state = body_visible.unwrap_or_else(|| s.actor.state_at(shown));
             if body_visible.is_some() {
                 let count = m.class.animation.rig.mesh_joints;
-                if bones + count <= draw::MAX_BONES && records + m.body.len() <= draw::MAX_RECORDS {
+                let extra = m.addon.as_ref().map_or(0, addon::Mount::count);
+                if bones + count + extra <= draw::MAX_BONES && records + m.body_parts() <= draw::MAX_RECORDS {
                     let mut pose = self.poses.slot(i, m.class.animation.rig.joints.len());
                     let world = s.place(m, shown, &mut pose);
                     if self.telemetry {
@@ -1989,7 +1957,7 @@ impl Characters {
                     let start = bones;
                     let first = records;
                     drawn.bodies += 1;
-                    drawn.body_parts += m.body.len();
+                    drawn.body_parts += m.body_parts();
                     bones += count;
                     // Moving cloth replaces the skinned rest shape of the same pieces.
                     let moved = if m.cloth.is_empty() {
@@ -2044,7 +2012,7 @@ impl Characters {
                         .get(state.weapon)
                         .filter(|_| state.action != Action::Death && state.seat.is_none())
                     {
-                        let mut part = m.body.len();
+                        let mut part = m.body_parts();
                         let mut index = 0;
                         for (mount_idx, mount) in w.mounts.iter().enumerate() {
                             if mount_idx == 0 && hide_primary_in_hand {
@@ -2121,7 +2089,7 @@ impl Characters {
                     .and_then(|w| w.mounts.first())
                 {
                     let thrown_first = records;
-                    let mut part = m.body.len();
+                    let mut part = m.body_parts();
                     for r in &mount.parts {
                         drawn.held_parts += usize::from(records < draw::MAX_RECORDS);
                         emit(bridge, &mut records, r, &tm, None, id, part);
@@ -2605,6 +2573,7 @@ mod thrown_tests {
             tumble: None,
         };
         let delayed_server = SoldierDisplay {
+            max_health: None,
             energy: 100.0,
             sprint: false,
             exhausted: false,
@@ -2732,6 +2701,7 @@ mod thrown_tests {
                 materials: Vec::new(),
                 parts: Vec::new(),
                 cloth: Vec::new(),
+                addon: None,
                 gear: vec![assets::Loadout {
                     registry: 11,
                     mounts: Vec::new(),
@@ -2757,6 +2727,17 @@ mod thrown_tests {
         chars.hidden_own = Some(unit);
         assert!(chars.weapon_fire_point_world(unit, 11, None).is_none());
         chars.hidden_own = None;
+
+        // An exposed remote terminal places the body at the chair without
+        // assigning a network vehicle seat. Its soldier gun is stowed.
+        let i = *chars.leases.get(&unit).unwrap();
+        let mut frame = Matrix4::default();
+        frame.make_translation(25., 4., -7.);
+        chars.slots[i].seat = Some(SeatPlacement { frame, animal: false, quaternion: Quaternion::default() });
+        assert_eq!(chars.feet_world(unit), Some([25., 4., -7.]));
+        assert!(chars.weapon_fire_point_world(unit, 11, None).is_none());
+        chars.slots[i].seat = None;
+        assert_eq!(chars.feet_world(unit), Some(state.position));
 
         // Dead soldier suppresses 3P fire point.
         state.tick = 11;
@@ -2834,6 +2815,7 @@ mod thrown_tests {
                 materials: Vec::new(),
                 parts: Vec::new(),
                 cloth: Vec::new(),
+                addon: None,
                 gear: Vec::new(),
             }],
         };

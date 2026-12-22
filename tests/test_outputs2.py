@@ -197,9 +197,29 @@ class InventoryTests(unittest.TestCase):
             index.unlink()
             self.assertFalse(products.first_person_complete(root, products.inventory(root)["common"]))
 
+    def test_remaster_generation_refreshes_all_related_products_together(self):
+        from zero_mission2 import still_done, REMASTER_VERSION
+        keep = ["audio:voice", "movies:shell", "reticles:hud"]
+        done = keep + ["map:alpha", "common", "side:rep", "effects:alpha", "water:alpha",
+                       "energy:alpha", "pieces:rep", "attached:alpha", "haze:alpha"]
+        for previous in (13, 19, 20):
+            self.assertEqual(still_done(done, previous), keep)
+        self.assertEqual(still_done(done, REMASTER_VERSION), done)
+
+    def test_scripted_fields_refresh_space_maps_and_their_effects_once(self):
+        from zero_mission2 import REMASTER_VERSION, SCRIPTED_FIELDS_VERSION, still_done
+        keep = ["map:geo1", "effects:geo1", "map:spa10", "side:all", "common",
+                "audio:spa1gcw", "water:spa1", "movies:shell", "reticles:hud"]
+        changed = [f"{step}:spa{n}" for n in (1, 3, 6, 7, 8, 9) for step in ("map", "effects")]
+        self.assertEqual(still_done(keep + changed, REMASTER_VERSION), keep)
+        self.assertEqual(still_done(keep + changed, SCRIPTED_FIELDS_VERSION), keep + changed)
+        self.assertEqual(still_done(keep + changed, REMASTER_VERSION - 1),
+                         ["audio:spa1gcw", "movies:shell", "reticles:hud"])
+
+    @mock.patch("zero_mission2.PREPARED_VERSION", 20)
     def test_an_older_generation_prepares_again_only_what_each_later_generation_changed(self):
         from zero_mission2 import (COLLISION_LISTS_VERSION, CYLINDERS_VERSION, HULL_RIGS_VERSION, MAPS_CURRENT_VERSION,
-                                   OWN_SOUND_VERSION, PREPARED_VERSION, still_done)
+                                   MOD_MISSIONS_VERSION, OWN_SOUND_VERSION, PREPARED_VERSION, still_done)
         done = ["map:alpha", "map:spa6", "map:spa60", "side:north", "effects:alpha", "common", "audio:alphabank"]
         kept = ["effects:alpha", "common", "audio:alphabank"]
         self.assertEqual(still_done(done, MAPS_CURRENT_VERSION - 1), kept)
@@ -213,7 +233,9 @@ class InventoryTests(unittest.TestCase):
         # 16 -> 17: every map again (large cylinders in its and its props' collision), and only the maps.
         self.assertEqual(still_done(done, COLLISION_LISTS_VERSION), ["side:north"] + kept)
         self.assertEqual(CYLINDERS_VERSION, COLLISION_LISTS_VERSION + 1)
-        if PREPARED_VERSION == CYLINDERS_VERSION:
+        # 17 -> 18 updates the mod mission list only.
+        self.assertEqual(MOD_MISSIONS_VERSION, CYLINDERS_VERSION + 1)
+        if PREPARED_VERSION == MOD_MISSIONS_VERSION:
             self.assertEqual(still_done(done, CYLINDERS_VERSION), done)
 
     def test_every_generation_the_tools_step_to_names_its_rule(self):
